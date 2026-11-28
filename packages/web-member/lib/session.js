@@ -285,7 +285,10 @@
 //
 // The Espiadinha (web only, docs/rpc.md 5.22): peek.read is answered by
 // ./peek.js from a dedicated short-lived seeder link and memory cores, in
-// browser memory only (a snapshot of at most 5 minutes, nothing written).
+// browser memory (a snapshot of at most 5 minutes); the one write is, while
+// the identity is unlocked, the `peekKept` entry of verified records a
+// later read may reuse (./peek-kept.js), erased on lock, Sair, reset and a
+// new block (forgetPeekKept).
 // That link is ALWAYS its own (an ephemeral Noise key that announces
 // nothing), whatever the sync state: browsing unfollowed diaries over the
 // sync link, which announced the member's diary and follows, would let the
@@ -1327,9 +1330,30 @@ function createBrowserSession ({
     seederUrl: cfg.seederUrl,
     createSocket,
     ownKey: cachedOwnKey,
+    // `peekKept` is read and written only while keyPair is set: null when
+    // locked, after Sair and between setKeyPair's lock and its new pair.
+    unlocked: () => keyPair !== null,
     log: (text) => warning(safe(text)),
     limits: syncOptions.peek
   })
+  // Erased on lock, Sair, reset and a new block (here or from another
+  // device), never on setKeyPair: targetKey starts null, so every cold
+  // resume reads as another key and would erase the copy on exactly the
+  // reopen it speeds up (the copy is owner-bound, so another key ignores
+  // it). Detach and follow.add keep it too: every read applies the current
+  // follows and blocks.
+  async function forgetPeekKept () {
+    try {
+      await peeker.forgetKept()
+    } catch {
+      // The lock, reset or block already happened; only the copy remains,
+      // and an unlock under another key never reuses it.
+      warning('aviso: cópia da espiadinha não apagada')
+    }
+  }
+  // An expired entry needs no key to go, so it goes while locked too; off
+  // the chain, so it never delays the first request. close() awaits it.
+  const keptSweep = peeker.sweepKept().catch(noop)
 
   // page.feed (docs/rpc.md 5.86): its own short-lived link, like the peeker.
   const pageFeeder = createPageFeeder({
@@ -4882,6 +4906,7 @@ function createBrowserSession ({
     'seen.merge': listWrite(serial(async ({ blob, avisos, unchanged }) => {
       const own = await seenOwn()
       const r = await seenSync.merge({ blob, avisos, unchanged }, keyPair, own)
+      if (r.blocksChanged) await forgetPeekKept()
       if (r.dmChanged || r.groupChanged) seenChanged()
       return r
     })),
@@ -5898,6 +5923,7 @@ function createBrowserSession ({
         await store.writeMemberBlocks(storage, r.entries)
         seenChanged()
       }
+      if (on) await forgetPeekKept()
       if (on && (await store.readFollows(storage)).includes(key)) {
         try {
           const f = await withStore((c) => member.followChange(c, key, false))
@@ -6661,7 +6687,8 @@ function createBrowserSession ({
       dm.release()
     }
     return identityChange(() => serial(async () => {
-      // A peek in flight belongs to the previous identity.
+      // A peek in flight belongs to the previous identity. The kept copy
+      // stays: see forgetPeekKept for why an unlock never erases it.
       peeker.abort()
       peeking = null
       noticer.abort()
@@ -7267,6 +7294,7 @@ function createBrowserSession ({
     const dm = supersedeDmUnlock()
     return identityChange(() => serial(async () => {
       zeroKeyPair()
+      await forgetPeekKept()
       // A pending DM unlock was stopped by the lock above; it settles before
       // the cache goes and before any later unlock starts.
       await dm.previous
@@ -7333,6 +7361,7 @@ function createBrowserSession ({
   const resetChain = listWrite(serial(async ({ previous }) => {
     peeker.abort()
     peeking = null
+    await forgetPeekKept()
     noticer.abort()
     noticing = null
     syncIntent = null
@@ -7447,6 +7476,7 @@ function createBrowserSession ({
     closing = (async () => {
       await stopRun('stopped')
       await chain
+      await keptSweep
       // Every read still unwinding, also one a detach (node.close closes the
       // port first) already released the slot of.
       await Promise.allSettled([...unwinding])
