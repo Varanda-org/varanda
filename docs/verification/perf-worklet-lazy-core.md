@@ -12,7 +12,7 @@ O `require` da sessão sai do topo e vai para dentro de `main()`, depois do reto
 
 ## Testes
 
-`apps/app/test/workletLazyCore.test.js` (novo) falha com o `main.js` da base: "worklet/main.js does not require the core session at load", "the core session require is a string literal after the web return, before createSession", "mainWeb does not name the core session module" e "bare fs stays a module-level require before diagnostics".
+`apps/app/test/workletLazyCore.test.js` (novo). Com o `main.js` da base falham "worklet/main.js does not require the core session at load", "the core session require is a string literal after the web return, before createSession" e "the web path starts without ever requiring the core session" (este roda o worklet com todos os `require` simulados). "the core path with diagnostics starts and sends one diag line after the first answer" roda o caminho do core com `diagnostics: true` e confere a linha de diagnóstico, que lê o `fs` do topo. "mainWeb does not name the core session module" e "bare fs stays a module-level require before diagnostics" passam também na base: guardam o que não pode mudar.
 
 A partir da raiz, um comando por linha:
 
