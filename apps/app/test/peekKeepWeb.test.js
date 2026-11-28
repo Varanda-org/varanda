@@ -31,6 +31,7 @@ function swapIn (backend) {
     async setBinding (b) { db.binding = { ...b }; return true },
     async list () { return [...db.meta.values()].map((r) => ({ ...r })) },
     async get (name) { const b = db.bytes.get(name); return b ? b.slice() : null },
+    async entry (name, binding) { if (!same(db.binding, binding || null)) return false; const r = db.meta.get(name); const b = db.bytes.get(name); return { row: r ? { ...r } : null, bytes: b ? b.slice() : null } },
     async put (row, bytes, binding) {
       if (!same(db.binding, binding || null)) return false
       db.puts++
