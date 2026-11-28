@@ -1,0 +1,3 @@
+### Alterado
+
+- O fluxo `android-release` envia o app para a faixa de produção do Google Play quando a versão de `apps/app/app.json` sobe em relação à do último build com sucesso, e para o teste interno quando a versão é a mesma. A versão não pode descer, e o `versionName` do `build.gradle` precisa ser igual a ela, ou o passo falha sem build. Na produção, a execução espera o build e o envio e fica vermelha se a Play recusar. As notas da versão não são enviadas, e o `app-release.json` continua manual (PR `ci/android-production-on-version-bump`). Verificação em `docs/verification/ci-android-production-on-version-bump.md`.

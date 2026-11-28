@@ -1,16 +1,29 @@
 # Sends a new Android build to Google Play through EAS on every push to main
 # that touches the app (or a manual run on main). EAS builds the production
 # profile of apps/app/eas.json (an app bundle) on its own machines and submits
-# it to the internal testing track, rolled out to the internal testers
-# (releaseStatus completed), with the submit profile of the same name.
-# Promoting it to another track stays a manual step in the Play Console.
+# it to Google Play, rolled out to everyone on the track (releaseStatus
+# completed).
+#
+# A version bump ships it: when expo.version of apps/app/app.json is higher
+# than the version of the last run whose build step succeeded,
+# scripts/android-release-track.js picks the production track and the build
+# is submitted with the play-production submit profile. The runner then waits
+# for the build and its submission, and the run goes red if either fails or
+# Play refuses the release. A merge that keeps the version goes to the
+# internal testing track with the production submit profile, and the runner
+# only queues the build (--no-wait): the result shows on expo.dev and in the
+# Play Console, not here. A lower version, or a versionName in
+# apps/app/android/app/build.gradle that differs from expo.version, fails the
+# track step before any build.
+# Release notes are not sent: EAS Submit has no field for them, so a
+# production release goes out without "What's new" unless someone writes it
+# in the Play Console.
 #
 # Skipped until the repository variable VARANDA_ANDROID_RELEASE is
 # true (GitHub compares it ignoring case).
 #
-# This runner only queues the build and its submission (--no-wait): the result
-# shows on expo.dev and in the Play Console, not here. EAS raises the version
-# code on every build (appVersionSource remote, autoIncrement).
+# EAS raises the version code on every build (appVersionSource remote,
+# autoIncrement).
 #
 # The production build fails in its post-install hook when the Firebase config
 # is missing or does not describe app.varanda (scripts/check-firebase-config.js):
@@ -28,6 +41,9 @@
 #   - An Expo access token of a robot user of the varanda-org account, lowest
 #     role that builds and submits, separate from the app-store one
 #     (docs/google-play.md, step 5)
+#   - In the Play Console, Users and permissions: the service account of
+#     EAS Submit may also release to the production track, not only to
+#     testing tracks (docs/google-play.md, step 5)
 #   - Settings > Environments > google-play: deployment branches main only;
 #     required reviewer; secret EXPO_TOKEN
 #   - Settings > Secrets and variables > Actions > Variables:
@@ -100,8 +116,9 @@ jobs:
     needs: supersede
     if: github.repository == 'Varanda-org/varanda' && github.ref == 'refs/heads/main' && vars.VARANDA_ANDROID_RELEASE == 'true' && needs.supersede.outputs.go == 'true'
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
-    # actions: read is for the fresh step; contents: read for the checkout.
+    timeout-minutes: 180
+    # actions: read is for the fresh and track steps; contents: read for the
+    # checkout and for app.json at an earlier commit (track step).
     permissions:
       actions: read
       contents: read
@@ -145,6 +162,14 @@ jobs:
         with:
           node-version: '24'
           package-manager-cache: false
+      # Before any install: the choice needs only the checkout and the GitHub
+      # API, and the job's token reaches no dependency.
+      - if: steps.fresh.outputs.go == 'true'
+        id: track
+        name: Choose the Google Play track from the app version
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: node scripts/android-release-track.js
       # eas reads app.json and its config plugins from node_modules.
       # --ignore-scripts: no dependency install script runs in CI (supply chain).
       - if: steps.fresh.outputs.go == 'true'
@@ -159,11 +184,26 @@ jobs:
         working-directory: apps/app
         env:
           EXPO_TOKEN: ${{ secrets.EXPO_TOKEN }}
+          TRACK: ${{ steps.track.outputs.track }}
           DISABLE_EAS_ANALYTICS: '1'
           EXPO_NO_TELEMETRY: '1'
+        # The step name is what scripts/android-release-track.js looks for in
+        # earlier runs: keep the two equal. On production, eas waits for the
+        # build and its submission and fails if either does.
         run: |
           if [ -z "$EXPO_TOKEN" ]; then
             echo "::error::EXPO_TOKEN ausente: veja os passos no início de .github/workflows/android-release.yml"
             exit 1
           fi
-          "$GITHUB_WORKSPACE"/.github/eas-cli/node_modules/.bin/eas build --platform android --profile production --auto-submit --non-interactive --no-wait
+          case "$TRACK" in
+            production)
+              "$GITHUB_WORKSPACE"/.github/eas-cli/node_modules/.bin/eas build --platform android --profile production --auto-submit-with-profile play-production --non-interactive
+              ;;
+            internal)
+              "$GITHUB_WORKSPACE"/.github/eas-cli/node_modules/.bin/eas build --platform android --profile production --auto-submit --non-interactive --no-wait
+              ;;
+            *)
+              echo "::error::faixa do Google Play desconhecida: veja o passo anterior"
+              exit 1
+              ;;
+          esac
