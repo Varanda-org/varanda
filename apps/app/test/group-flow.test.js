@@ -542,7 +542,7 @@ test('Grupo marks only what shows: visible, on top, a reader, the latest read pa
   t.ok(effect.length > 0, 'mark effect found, keyed on the cursor and the landing')
   t.ok(effect.includes('if (asPage.page) return'), 'reading as a page never marks')
   t.ok(effect.includes('visible,\n      top: isTop,\n      reader,\n      hasKey: seenKey !== null') && effect.includes('loaded: loadedAt !== null') && effect.includes("error: loadError !== ''"), 'hidden, buried, non-reader, empty, unloaded, failed or not landed: no new mark')
-  t.ok(effect.includes('setTimeout(() => flushSeen.current(), 400)'), 'a scroll sends one trailing mark')
+  t.ok(effect.includes('setTimeout(() => flushSeen.current(), Math.min(400, SEEN_MAX_WAIT_MS - waited))'), 'a scroll sends one trailing mark, never past the cap')
   const cut = src.slice(src.indexOf('const seenAt = seenCut(rawItems)'), src.indexOf('const seenKey = '))
   t.ok(cut.includes('if (!placed) cutRef.current = null'), 'before the landing markSeen has no cut-off')
   t.ok(cut.includes('else if (endShown) cutRef.current = seenAt'), 'the end on screen marks the newest raw item')
@@ -557,9 +557,10 @@ test('Grupo marks only what shows: visible, on top, a reader, the latest read pa
 
 // Runs the seen effect from Grupo.js. The screen stays mounted after it stops
 // being top, until the pop animation ends, so the mark has to leave on that
-// change. The sandbox clock stands in for Date.now, and the 400 ms debounce
-// is never fired: a cursor that keeps moving clears it first.
-function mountGroupSeen (src, seenStep) {
+// change. The sandbox clock stands in for Date.now. at() only moves it, so a
+// cursor that keeps moving clears the debounce first; tick() also fires the
+// timers that came due.
+function mountGroupSeen (src, seenStep, SEEN_MAX_WAIT_MS) {
   const { createContext, runInContext } = require('node:vm')
   const start = src.indexOf('  const visible = node.visible !== false')
   const end = src.indexOf('  olderLive.current = {')
@@ -569,8 +570,11 @@ function mountGroupSeen (src, seenStep) {
   let effects = []
   let marks = 0
   const clock = { now: 0 }
+  const timers = new Map()
+  let timerId = 0
   const sandbox = createContext({
     seenStep,
+    SEEN_MAX_WAIT_MS,
     node: { visible: true },
     asPage: { page: false },
     isTop: true,
@@ -583,8 +587,12 @@ function mountGroupSeen (src, seenStep) {
     paintedRef: { current: 1 },
     seqRef: { current: 1 },
     markSeen () { marks++ },
-    setTimeout () { return 1 },
-    clearTimeout () {},
+    setTimeout (fn, ms) {
+      timerId++
+      timers.set(timerId, { fn, due: clock.now + ms })
+      return timerId
+    },
+    clearTimeout (id) { timers.delete(id) },
     Date: { now () { return clock.now } },
     useRef (value) {
       const i = cursor++
@@ -619,13 +627,27 @@ function mountGroupSeen (src, seenStep) {
       }
     },
     at (now) { clock.now = now },
+    tick (now) {
+      for (;;) {
+        let next = null
+        for (const [id, timer] of timers) {
+          if (timer.due <= now && (next === null || timer.due < timers.get(next).due)) next = id
+        }
+        if (next === null) break
+        const { fn, due } = timers.get(next)
+        timers.delete(next)
+        clock.now = due
+        fn()
+      }
+      clock.now = now
+    },
     get marks () { return marks }
   }
 }
 
 test('Grupo sends a pending seen mark when it stops being the top screen, once', async (t) => {
-  const { seenStep } = await import('../src/readPosition.js')
-  const h = mountGroupSeen(screen('Grupo.js'), seenStep)
+  const { seenStep, SEEN_MAX_WAIT_MS } = await import('../src/readPosition.js')
+  const h = mountGroupSeen(screen('Grupo.js'), seenStep, SEEN_MAX_WAIT_MS)
   h.render()
   t.is(h.marks, 0, 'the mark is armed, not sent')
   h.render({ isTop: false })
@@ -638,7 +660,7 @@ test('Grupo sends a pending seen mark when it stops being the top screen, once',
 test('Grupo sends a seen mark by 1500 ms when the cursor changes every 300 ms', async (t) => {
   const { seenStep, SEEN_MAX_WAIT_MS } = await import('../src/readPosition.js')
   t.is(SEEN_MAX_WAIT_MS, 1500)
-  const h = mountGroupSeen(screen('Grupo.js'), seenStep)
+  const h = mountGroupSeen(screen('Grupo.js'), seenStep, SEEN_MAX_WAIT_MS)
   h.render()
   t.is(h.marks, 0, 'the first arm waits')
   for (let at = 300; at < SEEN_MAX_WAIT_MS; at += 300) {
@@ -649,6 +671,21 @@ test('Grupo sends a seen mark by 1500 ms when the cursor changes every 300 ms', 
   h.at(SEEN_MAX_WAIT_MS)
   h.render({ seenKey: 'w:cap', loadedAt: SEEN_MAX_WAIT_MS })
   t.is(h.marks, 1, 'a flush by 1500 ms')
+  h.unmount()
+  t.is(h.marks, 1, 'the later unmount does not send it again')
+})
+
+test('Grupo sends a seen mark by 1500 ms when the cursor changes every 350 ms', async (t) => {
+  const { seenStep, SEEN_MAX_WAIT_MS } = await import('../src/readPosition.js')
+  const h = mountGroupSeen(screen('Grupo.js'), seenStep, SEEN_MAX_WAIT_MS)
+  h.render()
+  for (let at = 350; at < SEEN_MAX_WAIT_MS; at += 350) {
+    h.tick(at)
+    t.is(h.marks, 0, at + ' ms: the cursor moved before the wait ended')
+    h.render({ seenKey: 'w:' + at, loadedAt: at })
+  }
+  h.tick(SEEN_MAX_WAIT_MS)
+  t.is(h.marks, 1, 'the last wait ends at 1500 ms, before the next change at 1750 ms')
   h.unmount()
   t.is(h.marks, 1, 'the later unmount does not send it again')
 })

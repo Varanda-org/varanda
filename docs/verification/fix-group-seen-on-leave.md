@@ -9,14 +9,14 @@ O efeito da marca de leitura em `apps/app/src/screens/Grupo.js` (por volta das l
 ## Mudança
 
 - `apps/app/src/readPosition.js`: função pura `seenStep` e `SEEN_MAX_WAIT_MS = 1500`. Ela decide entre descartar, enviar, segurar e esperar.
-- `Grupo.js`: ao perder o topo ou a visibilidade com uma marca pendente, envia na hora. A espera de 400 ms continua, limitada a 1,5 s desde a primeira vez que armou. `markSeen` não muda.
+- `Grupo.js`: ao perder o topo ou a visibilidade com uma marca pendente, envia na hora. A espera de 400 ms continua, limitada a 1,5 s desde a primeira vez que armou: a última espera termina no limite, mesmo com o cursor mudando a cada 350 ms. `markSeen` não muda.
 
 ## Testes
 
 Cada teste novo falha com o `Grupo.js` e o `readPosition.js` da `origin/main` (conferido trocando os dois pela versão da `origin/main`):
 
 - `apps/app/test/readPosition.test.js`: "seenStep drops, flushes, holds or waits, and flushes at 1500 ms".
-- `apps/app/test/group-flow.test.js`: "Grupo sends a pending seen mark when it stops being the top screen, once" e "Grupo sends a seen mark by 1500 ms when the cursor changes every 300 ms". O pino de "Grupo marks only what shows: visible, on top, a reader, the latest read painted" foi atualizado.
+- `apps/app/test/group-flow.test.js`: "Grupo sends a pending seen mark when it stops being the top screen, once", "Grupo sends a seen mark by 1500 ms when the cursor changes every 300 ms" e "Grupo sends a seen mark by 1500 ms when the cursor changes every 350 ms" (este último com temporizadores que disparam). O pino de "Grupo marks only what shows: visible, on top, a reader, the latest read painted" foi atualizado.
 - `apps/app/test/chatGestures.test.js`: pino do efeito atualizado.
 
 A partir da raiz, um comando por linha:
@@ -33,9 +33,10 @@ npm run demo
 
 Falta, e é manual. Build de debug do Android, depois o simulador iOS, depois a web e o PWA:
 
-1. Abrir o grupo geral de uma comunidade com mensagens não lidas, rolar até o fim e voltar logo em seguida.
-2. Reabrir o grupo: ele abre no fim, não na mensagem antiga.
-3. Num grupo com mensagens chegando a cada poucos segundos, rolar até o fim e ficar parado: em até 1,5 s a conversa sai das não lidas em Conversas.
+1. Abrir o grupo geral de uma comunidade com várias mensagens não lidas. Ele abre na primeira não lida.
+2. Rolar algumas mensagens para baixo, sem chegar ao fim, e voltar em menos de meio segundo.
+3. Reabrir o grupo: ele abre depois das mensagens vistas no passo 2, não na mesma mensagem antiga.
+4. Rolar devagar e sem parar por uma conversa longa: a contagem de não lidas em Conversas cai enquanto a rolagem continua, sem esperar a rolagem parar.
 
 ## Termos
 
@@ -43,4 +44,4 @@ Conferidos, sem mudança.
 
 ## Não coberto
 
-O pulo ao abrir (a lista guardada pinta no fim e depois rola até a primeira não lida) fica para outro PR. Se o app morre antes do envio, a marca se perde como antes.
+O pulo ao abrir (a lista guardada pinta no fim e depois rola até a primeira não lida) fica para outro PR. Se o app morre antes do envio, a marca se perde como antes. Se o cursor anda enquanto uma leitura está em andamento e a pessoa sai logo depois, essa última marca se perde, como na `origin/main`.

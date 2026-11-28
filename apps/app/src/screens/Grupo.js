@@ -66,7 +66,7 @@ import { countChars } from '../format'
 import { groupRows, replyPreview } from '../group-screen'
 import { chatView, seenCut, topicList } from '../forum'
 import { heldBubble, pageDmClient, pinToEnd } from '../dm-screen'
-import { GROWTH_PLACES, atEnd, awayAfterFrame, groupTarget, jumpState, landingAway, latchOpen, openPlan, readCursor, seenStep, settleStep, unreadBelow } from '../readPosition'
+import { GROWTH_PLACES, atEnd, awayAfterFrame, groupTarget, jumpState, landingAway, latchOpen, openPlan, readCursor, SEEN_MAX_WAIT_MS, seenStep, settleStep, unreadBelow } from '../readPosition'
 import { UNNAMED, readsAs, whoOf } from '../who'
 import { copyText } from '../share'
 import { shareNav } from '../shareNav'
@@ -1972,6 +1972,7 @@ function GrupoScreen ({ group, onBack, onOpenCommunity, onOpenMember, onMessage,
   useEffect(() => () => { if (flushSeen.current) flushSeen.current() }, [])
   useEffect(() => {
     if (asPage.page) return
+    const waited = seenArmed.current === null ? 0 : Date.now() - seenArmed.current
     const step = seenStep({
       visible,
       top: isTop,
@@ -1983,7 +1984,7 @@ function GrupoScreen ({ group, onBack, onOpenCommunity, onOpenMember, onMessage,
       painted: paintedRef.current === seqRef.current,
       pending: seenPending.current,
       endShown,
-      waitedMs: seenArmed.current === null ? 0 : Date.now() - seenArmed.current
+      waitedMs: waited
     })
     if (step === 'hold') return
     if (step === 'drop') {
@@ -2001,7 +2002,9 @@ function GrupoScreen ({ group, onBack, onOpenCommunity, onOpenMember, onMessage,
     seenPending.current = true
     if (seenArmed.current === null) seenArmed.current = Date.now()
     clearTimeout(seenTimer.current)
-    seenTimer.current = setTimeout(() => flushSeen.current(), 400)
+    // The last wait ends at the cap: a cursor moving just under 400 ms apart
+    // would otherwise push the mark up to 400 ms past it.
+    seenTimer.current = setTimeout(() => flushSeen.current(), Math.min(400, SEEN_MAX_WAIT_MS - waited))
   }, [asPage.page, visible, isTop, reader, seenKey, loadedAt, loadError, placed, endShown, markSeen])
   olderLive.current = { hasNext: reader && !!store.next, loading: loadingMore, failed: moreError !== '', loadOlder }
 
