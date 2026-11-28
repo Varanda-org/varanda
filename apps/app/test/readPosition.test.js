@@ -156,3 +156,51 @@ test('jumpState shows the button whenever away, with the count capped at 99+', a
     if (typeof value === 'string') t.absent(value.includes('\u2014'), 'no em dash')
   }
 })
+
+test('seenStep drops, flushes, holds or waits, and flushes at 1500 ms', async (t) => {
+  const { seenStep, SEEN_MAX_WAIT_MS } = await import('../src/readPosition.js')
+  t.is(SEEN_MAX_WAIT_MS, 1500)
+  const ready = {
+    visible: true,
+    top: true,
+    reader: true,
+    hasKey: true,
+    loaded: true,
+    error: false,
+    placed: true,
+    painted: true,
+    pending: false,
+    endShown: false,
+    waitedMs: 0
+  }
+  const rows = [
+    [{ reader: false }, 'drop', 'no reader'],
+    [{ hasKey: false }, 'drop', 'no key'],
+    [{ loaded: false }, 'drop', 'not loaded'],
+    [{ error: true }, 'drop', 'a load error'],
+    [{ placed: false }, 'drop', 'not placed'],
+    [{ placed: false, top: false, pending: true, endShown: true, waitedMs: SEEN_MAX_WAIT_MS }, 'drop', 'not placed wins over a covered pending mark'],
+    [{ reader: false, visible: false, pending: true }, 'drop', 'no reader wins over covered'],
+    [{ loaded: false, top: false, pending: true }, 'drop', 'not loaded wins over covered'],
+    [{ error: true, visible: false, pending: true, endShown: true }, 'drop', 'a load error wins over flush'],
+    [{ visible: false, pending: true }, 'flush', 'hidden with a pending mark'],
+    [{ top: false, pending: true }, 'flush', 'not top with a pending mark'],
+    [{ visible: false, top: false, pending: true }, 'flush', 'hidden and not top, pending'],
+    [{ visible: false, pending: false }, 'drop', 'hidden arms nothing'],
+    [{ top: false, pending: false }, 'drop', 'not top arms nothing'],
+    [{ top: false, painted: false, pending: true }, 'flush', 'leaving wins over an unpainted read'],
+    [{ top: false, painted: false, pending: false }, 'drop', 'leaving with nothing pending'],
+    [{ painted: false }, 'hold', 'a read in flight'],
+    [{ painted: false, pending: true, endShown: true, waitedMs: SEEN_MAX_WAIT_MS }, 'hold', 'unpainted holds over flush'],
+    [{ endShown: true }, 'flush', 'the end on screen'],
+    [{ endShown: true, waitedMs: 1, pending: true }, 'flush', 'the end flushes before the cap'],
+    [{ waitedMs: SEEN_MAX_WAIT_MS - 1 }, 'wait', 'just under the cap'],
+    [{ waitedMs: SEEN_MAX_WAIT_MS }, 'flush', 'the 1500 ms cap'],
+    [{ waitedMs: SEEN_MAX_WAIT_MS + 1 }, 'flush', 'past the cap'],
+    [{ waitedMs: 400, pending: true }, 'wait', 'under the cap the short debounce still waits'],
+    [{}, 'wait', 'a fresh eligible read waits']
+  ]
+  for (const [patch, wanted, label] of rows) {
+    t.is(seenStep({ ...ready, ...patch }), wanted, label)
+  }
+})

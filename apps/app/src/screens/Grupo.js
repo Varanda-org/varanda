@@ -66,7 +66,7 @@ import { countChars } from '../format'
 import { groupRows, replyPreview } from '../group-screen'
 import { chatView, seenCut, topicList } from '../forum'
 import { heldBubble, pageDmClient, pinToEnd } from '../dm-screen'
-import { GROWTH_PLACES, atEnd, awayAfterFrame, groupTarget, jumpState, landingAway, latchOpen, openPlan, readCursor, settleStep, unreadBelow } from '../readPosition'
+import { GROWTH_PLACES, atEnd, awayAfterFrame, groupTarget, jumpState, landingAway, latchOpen, openPlan, readCursor, seenStep, settleStep, unreadBelow } from '../readPosition'
 import { UNNAMED, readsAs, whoOf } from '../who'
 import { copyText } from '../share'
 import { shareNav } from '../shareNav'
@@ -1944,34 +1944,62 @@ function GrupoScreen ({ group, onBack, onOpenCommunity, onOpenMember, onMessage,
     }
   }, [])
 
-  // A buried screen keeps re-reading but never marks; a failed or unfinished
-  // read marks nothing. Keyed on the newest message on screen, so any paint
-  // marks it; uncovering the screen or bringing the app back marks what
-  // already shows, without a reload that would drop the older pages.
+  // A buried screen keeps re-reading but never arms a new mark. One already
+  // pending is sent when the screen leaves the top: it stays mounted through
+  // the pop, and the unmount flush only sends a mark still pending.
+  // A failed or unfinished read marks nothing. Keyed on the newest message on
+  // screen, so any paint marks it; uncovering the screen or bringing the app
+  // back marks what already shows, without a reload that would drop the older
+  // pages.
   // Reading as a page never moves the person's own seen mark.
   // Nothing is marked before the landing; after it the mark follows the read
-  // cursor with a short wait, so a scroll sends one mark.
+  // cursor with a short wait, so a scroll sends one mark. Past the cap a
+  // moving cursor still sends that one mark.
   const visible = node.visible !== false
   const seenTimer = useRef(null)
   const seenPending = useRef(false)
+  // First arm of this pending mark. Later reads move loadedAt; the cap stays
+  // on this moment so a moving cursor still sends one mark.
+  const seenArmed = useRef(null)
   const flushSeen = useRef(null)
   flushSeen.current = () => {
     clearTimeout(seenTimer.current)
     if (!seenPending.current) return
     seenPending.current = false
+    seenArmed.current = null
     markSeen()
   }
   useEffect(() => () => { if (flushSeen.current) flushSeen.current() }, [])
   useEffect(() => {
     if (asPage.page) return
-    if (!visible || !isTop || !reader || seenKey === null || loadedAt === null || loadError !== '' || !placed) {
+    const step = seenStep({
+      visible,
+      top: isTop,
+      reader,
+      hasKey: seenKey !== null,
+      loaded: loadedAt !== null,
+      error: loadError !== '',
+      placed,
+      painted: paintedRef.current === seqRef.current,
+      pending: seenPending.current,
+      endShown,
+      waitedMs: seenArmed.current === null ? 0 : Date.now() - seenArmed.current
+    })
+    if (step === 'hold') return
+    if (step === 'drop') {
       clearTimeout(seenTimer.current)
       seenPending.current = false
+      seenArmed.current = null
       return
     }
-    if (paintedRef.current !== seqRef.current) return
+    if (step === 'flush') {
+      // The end flushes on the first paint, before the short wait armed the mark.
+      seenPending.current = true
+      flushSeen.current()
+      return
+    }
     seenPending.current = true
-    if (endShown) return flushSeen.current()
+    if (seenArmed.current === null) seenArmed.current = Date.now()
     clearTimeout(seenTimer.current)
     seenTimer.current = setTimeout(() => flushSeen.current(), 400)
   }, [asPage.page, visible, isTop, reader, seenKey, loadedAt, loadError, placed, endShown, markSeen])

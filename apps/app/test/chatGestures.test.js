@@ -923,7 +923,7 @@ test('group marks seen only after the landing, and the viewability handler stays
   const cut = src.slice(src.indexOf('  const seenAt = seenCut(rawItems)'), src.indexOf('  const seenKey ='))
   t.ok(cut.includes('if (!placed) cutRef.current = null'), 'no cut-off before the landing')
   const effect = src.slice(src.indexOf('  const visible = node.visible !== false'), src.indexOf('  olderLive.current = {'))
-  t.ok(effect.includes("loadError !== '' || !placed) {"), 'group.seen waits for placed')
+  t.ok(effect.includes("error: loadError !== ''") && effect.includes('placed,\n      painted: paintedRef.current === seqRef.current'), 'group.seen waits for placed')
   t.ok(effect.includes('setTimeout(() => flushSeen.current(), 400)'))
   t.is(src.split("request('group.seen'").length, 2, 'one group.seen call, in markSeen')
   const scroll = src.slice(src.indexOf('  const userScroll ='), src.indexOf('  useEffect(', src.indexOf('  const userScroll =')))

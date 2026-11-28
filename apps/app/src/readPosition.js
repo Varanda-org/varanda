@@ -131,3 +131,18 @@ export function jumpState ({ away, unread }) {
 export function settleStep (count, max = SETTLE_TRIES) {
   return { again: count < max, next: count + 1, wait: Math.min(1000, 50 * 2 ** count) }
 }
+
+// A moving cursor re-arms the short seen wait. Past this the mark is sent
+// anyway, so a scroll that never rests still marks and the next open moves
+// forward. A covered screen flushes a mark already armed and never arms a
+// new one: the group screen stays mounted until the pop ends.
+export const SEEN_MAX_WAIT_MS = 1500
+
+export function seenStep ({ visible, top, reader, hasKey, loaded, error, placed, painted, pending, endShown, waitedMs }) {
+  if (!reader || !hasKey || !loaded || error || !placed) return 'drop'
+  if (!visible || !top) return pending ? 'flush' : 'drop'
+  if (!painted) return 'hold'
+  if (endShown) return 'flush'
+  if (waitedMs >= SEEN_MAX_WAIT_MS) return 'flush'
+  return 'wait'
+}

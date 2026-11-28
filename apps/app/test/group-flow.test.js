@@ -541,18 +541,116 @@ test('Grupo marks only what shows: visible, on top, a reader, the latest read pa
   const effect = src.slice(src.indexOf('const visible = node.visible !== false'), src.indexOf('}, [asPage.page, visible, isTop, reader, seenKey, loadedAt, loadError, placed, endShown, markSeen])'))
   t.ok(effect.length > 0, 'mark effect found, keyed on the cursor and the landing')
   t.ok(effect.includes('if (asPage.page) return'), 'reading as a page never marks')
-  t.ok(effect.includes("if (!visible || !isTop || !reader || seenKey === null || loadedAt === null || loadError !== '' || !placed) {"), 'hidden, buried, non-reader, empty, unloaded, failed or not landed: no mark')
+  t.ok(effect.includes('visible,\n      top: isTop,\n      reader,\n      hasKey: seenKey !== null') && effect.includes('loaded: loadedAt !== null') && effect.includes("error: loadError !== ''"), 'hidden, buried, non-reader, empty, unloaded, failed or not landed: no new mark')
   t.ok(effect.includes('setTimeout(() => flushSeen.current(), 400)'), 'a scroll sends one trailing mark')
   const cut = src.slice(src.indexOf('const seenAt = seenCut(rawItems)'), src.indexOf('const seenKey = '))
   t.ok(cut.includes('if (!placed) cutRef.current = null'), 'before the landing markSeen has no cut-off')
   t.ok(cut.includes('else if (endShown) cutRef.current = seenAt'), 'the end on screen marks the newest raw item')
   t.ok(src.indexOf('const seenKey = ') < src.indexOf('const visible = node.visible !== false'), 'keyed on the newest message of the read, so any new one marks')
-  t.ok(effect.includes('if (paintedRef.current !== seqRef.current) return'), 'a read in flight: no mark')
-  t.ok(effect.indexOf('seenPending.current = true') > effect.indexOf('if (paintedRef.current !== seqRef.current) return'), 'marks after both gates')
+  t.ok(effect.includes('painted: paintedRef.current === seqRef.current'), 'a read in flight: no mark')
+  t.ok(effect.indexOf("if (step === 'hold') return") < effect.indexOf('seenPending.current = true'), 'marks after both gates')
   t.ok(effect.indexOf('markSeen()') < effect.indexOf('useEffect('), 'only the flush calls markSeen')
   t.absent(effect.includes('loadRef.current()'), 'no reload on uncover: the older pages stay')
   const app = fs.readFileSync(path.join(__dirname, '../App.js'), 'utf8')
   t.ok(/<Grupo group=\{entry\.key\} isTop=\{i === stack\.length - 1\}/.test(app), 'App passes isTop to Grupo')
+})
+
+// Runs the seen effect from Grupo.js. The screen stays mounted after it stops
+// being top, until the pop animation ends, so the mark has to leave on that
+// change. The sandbox clock stands in for Date.now, and the 400 ms debounce
+// is never fired: a cursor that keeps moving clears it first.
+function mountGroupSeen (src, seenStep) {
+  const { createContext, runInContext } = require('node:vm')
+  const start = src.indexOf('  const visible = node.visible !== false')
+  const end = src.indexOf('  olderLive.current = {')
+  if (start < 0 || end <= start) throw new Error('seen slice not found')
+  let cursor = 0
+  const slots = []
+  let effects = []
+  let marks = 0
+  const clock = { now: 0 }
+  const sandbox = createContext({
+    seenStep,
+    node: { visible: true },
+    asPage: { page: false },
+    isTop: true,
+    reader: true,
+    seenKey: 'w:1',
+    loadedAt: 1,
+    loadError: '',
+    placed: true,
+    endShown: false,
+    paintedRef: { current: 1 },
+    seqRef: { current: 1 },
+    markSeen () { marks++ },
+    setTimeout () { return 1 },
+    clearTimeout () {},
+    Date: { now () { return clock.now } },
+    useRef (value) {
+      const i = cursor++
+      if (!slots[i]) slots[i] = { current: value }
+      return slots[i]
+    },
+    useEffect (fn, deps) {
+      const i = cursor++
+      const prev = slots[i]
+      if (!prev || deps.some((value, j) => !Object.is(value, prev.deps[j]))) {
+        slots[i] = { deps, cleanup: prev && prev.cleanup }
+        effects.push(() => {
+          if (typeof slots[i].cleanup === 'function') slots[i].cleanup()
+          slots[i].cleanup = fn()
+        })
+      }
+    }
+  })
+  const invoke = runInContext('(function () {\n' + src.slice(start, end) + '\n})', sandbox)
+  return {
+    render (patch) {
+      if (patch) Object.assign(sandbox, patch)
+      cursor = 0
+      const queued = []
+      effects = queued
+      invoke()
+      for (const effect of queued) effect()
+    },
+    unmount () {
+      for (const slot of slots) {
+        if (slot && typeof slot.cleanup === 'function') slot.cleanup()
+      }
+    },
+    at (now) { clock.now = now },
+    get marks () { return marks }
+  }
+}
+
+test('Grupo sends a pending seen mark when it stops being the top screen, once', async (t) => {
+  const { seenStep } = await import('../src/readPosition.js')
+  const h = mountGroupSeen(screen('Grupo.js'), seenStep)
+  h.render()
+  t.is(h.marks, 0, 'the mark is armed, not sent')
+  h.render({ isTop: false })
+  t.is(h.marks, 1, 'leaving the top flushes it')
+  h.render({ seenKey: 'w:9' })
+  h.unmount()
+  t.is(h.marks, 1, 'the later unmount does not send it again')
+})
+
+test('Grupo sends a seen mark by 1500 ms when the cursor changes every 300 ms', async (t) => {
+  const { seenStep, SEEN_MAX_WAIT_MS } = await import('../src/readPosition.js')
+  t.is(SEEN_MAX_WAIT_MS, 1500)
+  const h = mountGroupSeen(screen('Grupo.js'), seenStep)
+  h.render()
+  t.is(h.marks, 0, 'the first arm waits')
+  for (let at = 300; at < SEEN_MAX_WAIT_MS; at += 300) {
+    h.at(at)
+    h.render({ seenKey: 'w:' + at, loadedAt: at })
+    t.is(h.marks, 0, at + ' ms, loadedAt moved, still under the cap')
+  }
+  h.at(SEEN_MAX_WAIT_MS)
+  h.render({ seenKey: 'w:cap', loadedAt: SEEN_MAX_WAIT_MS })
+  t.is(h.marks, 1, 'a flush by 1500 ms')
+  h.unmount()
+  t.is(h.marks, 1, 'the later unmount does not send it again')
 })
 
 test('Grupo tells the caller after every group.seen attempt, failed ones too', async (t) => {
