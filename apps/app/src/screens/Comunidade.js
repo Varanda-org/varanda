@@ -215,6 +215,8 @@ export function Comunidade ({ community, afterGroup, isTop, seenTick, onBack, on
   const [info, setInfo] = useState(null)
   const [loadError, setLoadError] = useState('')
   const [loading, setLoading] = useState(false)
+  // Background reloads set loading too. The spinner tracks only a pull.
+  const [refreshing, setRefreshing] = useState(false)
   const [shareNote, setShareNote] = useState('')
   const [createNote, setCreateNote] = useState(null)
   const [joinNote, setJoinNote] = useState('')
@@ -254,6 +256,15 @@ export function Comunidade ({ community, afterGroup, isTop, seenTick, onBack, on
       if (mine === gen.current) setLoading(false)
     }
   }, [community])
+
+  const refresh = useCallback(async () => {
+    setRefreshing(true)
+    try {
+      await load()
+    } finally {
+      setRefreshing(false)
+    }
+  }, [load])
 
   const needIndex = hosted && ((info !== null && info.state === 'pending') || (info === null && loadError !== ''))
   const wantNames = hosted && needNames(info)
@@ -304,6 +315,8 @@ export function Comunidade ({ community, afterGroup, isTop, seenTick, onBack, on
   useEffect(() => {
     if (!hosted || version === lastVersion.current) return
     lastVersion.current = version
+    // Covered: record the change. Coming back reloads once.
+    if (isTop === false) return
     load()
   }, [hosted, version, load])
 
@@ -319,6 +332,8 @@ export function Comunidade ({ community, afterGroup, isTop, seenTick, onBack, on
   useEffect(() => {
     if (lastGroupVersions.current === groupVersions) return
     lastGroupVersions.current = groupVersions
+    // Covered: record the change. Coming back reloads once.
+    if (isTop === false) return
     if (hosted) load()
   }, [hosted, groupVersions, load])
 
@@ -334,6 +349,8 @@ export function Comunidade ({ community, afterGroup, isTop, seenTick, onBack, on
   useEffect(() => {
     if (seenTick === lastSeen.current) return
     lastSeen.current = seenTick
+    // Covered: record the change. Coming back reloads once.
+    if (isTop === false) return
     if (hosted) load()
   }, [hosted, seenTick, load])
 
@@ -718,7 +735,7 @@ export function Comunidade ({ community, afterGroup, isTop, seenTick, onBack, on
       <ScrollView
         contentContainerStyle={{ paddingBottom: bottomPad }}
         keyboardShouldPersistTaps='handled'
-        refreshControl={<RefreshControl refreshing={loading && info !== null} onRefresh={load} tintColor={colors.accent} colors={[colors.accent]} progressBackgroundColor={colors.card} />}
+        refreshControl={<RefreshControl refreshing={refreshing} onRefresh={refresh} tintColor={colors.accent} colors={[colors.accent]} progressBackgroundColor={colors.card} />}
       >
         {about ? <View style={styles.block}><Text style={styles.about} numberOfLines={2}>{about}</Text></View> : null}
         {body}

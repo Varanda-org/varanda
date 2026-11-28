@@ -546,6 +546,8 @@ export function Comunidades ({ onBack, onOpenGroup, onOpenCommunity }) {
   const [query, setQuery] = useState('')
   const [creating, setCreating] = useState(false)
   const [createdNotice, setCreatedNotice] = useState(null)
+  // Background reloads set list.loading too. The spinner tracks only a pull.
+  const [refreshing, setRefreshing] = useState(false)
   const blocks = useBlocks()
   const rawSearch = useGroupSearch(node, hosted ? query : '')
   const search = shownSearch(rawSearch, blocks, list, pageKey === null)
@@ -752,8 +754,8 @@ export function Comunidades ({ onBack, onOpenGroup, onOpenCommunity }) {
   }
 
   const refresh = () => {
-    load()
-    reloadShelves()
+    setRefreshing(true)
+    Promise.all([load(), reloadShelves()]).finally(() => setRefreshing(false))
   }
 
   const renderItem = ({ item }) => {
@@ -795,7 +797,7 @@ export function Comunidades ({ onBack, onOpenGroup, onOpenCommunity }) {
           ListEmptyComponent={empty}
           contentContainerStyle={{ paddingBottom: bottomPad }}
           onRefresh={refresh}
-          refreshing={list.loading && list.loaded}
+          refreshing={refreshing}
           atEnd
         />
       </KeyboardForm>
