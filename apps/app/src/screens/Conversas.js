@@ -43,7 +43,7 @@ import { SEARCH_PAGES_MAX, SEARCH_PAGE_GAP_MS, mergeFirstPage, readDepth, settle
 import { groupsUnread, showNaoLidasEmpty } from '../conversasDot'
 import { groupReadState } from '../noticeReads'
 import { planRowPeeks, runRowPeeks } from '../rowPeek'
-import { FILTERS, FILTER_LABELS, RECENT_MAX, applyFilter, conversasReadsAllowed, communitiesRow, mergeRows, oldKeyRow, requestsRow, rowsForStorage } from '../conversas'
+import { FILTERS, FILTER_LABELS, RECENT_MAX, applyFilter, conversasReadsAllowed, listSkeleton, communitiesRow, mergeRows, oldKeyRow, requestsRow, rowsForStorage } from '../conversas'
 import { Btn, ErrorText, Soft, errorText, useBottomPad, useNow } from '../ui'
 import { Badge } from '../ui/Badge'
 import { ConversationRow, personTitle } from '../ui/ConversationRow'
@@ -1134,7 +1134,7 @@ export function Conversas ({
   // A failed older page comes first: under a chip that leaves no loaded row,
   // the older (maybe unread) conversations are only reachable through it.
   let footer = null
-  if (!loaded) footer = <View>{[0, 1, 2].map((key) => <SkeletonRow key={key} />)}</View>
+  if (listSkeleton({ loaded, count: data.length })) footer = <View>{[0, 1, 2].map((key) => <SkeletonRow key={key} />)}</View>
   else if (inbox.pageError) {
     footer = (
       <View style={styles.pad}>
