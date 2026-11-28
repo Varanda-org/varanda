@@ -64,8 +64,9 @@ function author (assoc, name, ats, { text = null } = {}) {
   ]
 }
 
-// Advertises every core with its length at connection time and replicates it.
-async function fakeSeeder (t, { signer, cores }) {
+// Advertises every core with its length at connection time and replicates
+// it, unless `serve` is false (advertised, no block ever answered).
+async function fakeSeeder (t, { signer, cores, serve = true }) {
   const keyPair = crypto.keyPair()
   const cert = createSeederCert({ seeder: hex(keyPair.publicKey) }, signer)
   const wss = new WebSocketServer({ host: '127.0.0.1', port: 0 })
@@ -81,7 +82,7 @@ async function fakeSeeder (t, { signer, cores }) {
     noise.once('connect', () => {
       seeder.connections++
       Hypercore.createProtocolStream(noise)
-      for (const core of cores) core.replicate(noise)
+      if (serve) for (const core of cores) core.replicate(noise)
       attachAdmission(noise, { role: 'seeder', cert, have: cores.map((core) => ({ key: hex(core.key), length: core.length })) })
     })
   })
@@ -670,4 +671,33 @@ test('(o) a kept edit of a post the association hid clears the copy even when th
   await tick()
   t.alike(spy.ops.filter((o) => o.op === 'write').map((o) => o.value), [null], 'cleared')
   t.is(await inner.readJson(KEPT_KEY), null)
+})
+
+test('(p) an incomplete first page that selects nothing keeps the entry; a complete empty one replaces it', async (t) => {
+  t.timeout(90000)
+  const assoc = association()
+  const now = Date.now()
+  const A = await diary(t, author(assoc, 'A', [now - 1000]))
+  const Z = await diary(t, author(assoc, 'Z', [now - 2000]))
+  const good = await fakeSeeder(t, { signer: assoc.kp, cores: [A] })
+  const storage = memoryNodeStorage()
+  await peeker(t, assoc, good, storage).read({ limit: 30 })
+  await tick()
+  const before = await storage.readJson(KEPT_KEY)
+  t.alike(await keptKeys(storage), [hex(A.key)])
+
+  // A seeder that names a diary and never serves it: like a lost seeder or
+  // a candidate page that never came, the read ends incomplete with nothing.
+  const lost = await fakeSeeder(t, { signer: assoc.kp, cores: [Z], serve: false })
+  const page = await peeker(t, assoc, lost, storage, { limits: { fetchTimeoutMs: 300 } }).read({ limit: 30 })
+  t.is(page.incomplete, true)
+  t.is(page.items.length, 0)
+  await tick()
+  t.alike(await storage.readJson(KEPT_KEY), before, 'the entry is kept')
+
+  const empty = await fakeSeeder(t, { signer: assoc.kp, cores: [] })
+  const none = await peeker(t, assoc, empty, storage).read({ limit: 30 })
+  t.is(none.incomplete, false)
+  await tick()
+  t.alike(await keptKeys(storage), [], 'a complete read with nothing replaces the set')
 })

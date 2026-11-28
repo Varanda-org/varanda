@@ -417,10 +417,15 @@ function createPeeker ({ storage, association, seederUrl, createSocket, ownKey, 
   // holds exactly them. Called without awaiting: the reply
   // does not wait for it. The generation and lock check and the write are
   // in the same tick, so a forget issued after it is applied after it.
-  function saveKept (snap, ctx, gen) {
+  // incomplete: the read's page was incomplete. An incomplete read that
+  // selects nothing (a lost seeder, no candidate page) says nothing about
+  // the diaries, so it keeps the entry instead of wiping it; a complete one
+  // replaces the whole set, even with an empty one.
+  function saveKept (snap, ctx, gen, incomplete) {
     try {
       if (closed || keptGen !== gen || !isUnlocked()) return
       const selected = selectKept(snap.order, { follows: ctx.follows, blocked: ctx.mod.blocked, hidden: ctx.mod.hidden, hiddenPosts: ctx.mod.hiddenPosts, association, owner: snap.own })
+      if (selected.length === 0 && incomplete) return
       if (sameKept(keptMap, selected)) return
       const map = keptMapOf(selected)
       keptMap = map
@@ -1301,7 +1306,7 @@ function createPeeker ({ storage, association, seederUrl, createSocket, ownKey, 
       (d.reason !== null && d.reason !== 'followed' && d.reason !== 'short' && d.reason !== 'hidden') ||
       (d.reason === null && d.posts.length === 0 && (d.capped || d.failed))).length
     // Off the reply path: issued now, never awaited.
-    if (first) saveKept(snap, ctx, gen)
+    if (first) saveKept(snap, ctx, gen, incomplete)
     return { items: page.items, next: page.next, diaries: shown.length, skipped, incomplete }
   }
 
