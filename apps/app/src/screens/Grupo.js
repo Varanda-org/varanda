@@ -674,8 +674,8 @@ function GrupoScreen ({ group, onBack, onOpenCommunity, onOpenMember, onMessage,
   // post and a message that lands after the paint stays unread. group.seen emits nothing,
   // and a lost answer may have written it, so the caller hears of every
   // attempt, even after a quick back. No cut-off: nothing is sent or told.
-  // A read that painted without marks (info failed, then arrived) still
-  // gets one marked pass. A read that already asked sets this and skips it.
+  // load() sets this from the info its read used. Info learned outside
+  // load(), as after a verify join, still starts one marked load below.
   const markedOnce = useRef(false)
   const markSeen = useCallback(async () => {
     // A cached paint is not a read: nothing is marked before a live one.

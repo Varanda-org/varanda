@@ -44,7 +44,7 @@ async function openHarness (opts) {
   let api = null
   const hosted = opts.hosted !== false
   const asPage = opts.page ? { page: true, key: PAGE } : { page: false, key: null }
-  const marksRef = { current: false }
+  const marksRef = { current: opts.marks === true }
   const infoRef = { current: null }
   const storeRef = { current: EMPTY_PAGES }
   const walksRef = { current: reloadWalks() }
@@ -263,6 +263,9 @@ test('info fails then succeeds: exactly one marked reread', async (t) => {
 test('a page group is unchanged: one read, no marks, no group.info', async (t) => {
   const h = await openHarness({
     page: true,
+    // Left set by a read as the person on the same mounted screen: only the
+    // page guard keeps marks off a page read.
+    marks: true,
     onRequest () {
       return { items: [], visibility: 'public' }
     },
