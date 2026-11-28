@@ -45,10 +45,10 @@ test('the stored page is read and written only with a member binding', (t) => {
   t.ok(init.includes('seeded: true') && init.includes('unconfirmed: new Set(rows.map(peekKey))'), 'every stored row starts unconfirmed')
   t.absent(/loadedAt: (?!null)/.test(init), 'loadedAt stays null, so the warm and first read still run')
   const flush = section(PEEK, 'const flushSave = useCallback(', 'const armSave = useCallback(')
-  t.ok(flush.includes('sameSnapshotBinding(armed.binding, bindingRef.current)'), 'the write needs the identity read before the request')
+  t.ok(flush.includes('sameSnapshotBinding(pending.binding, bindingRef.current)'), 'the write needs the identity read before the request')
   const arm = section(PEEK, 'const armSave = useCallback(', 'const resave = useCallback(')
   t.ok(arm.includes('if (b === null) return'), 'no binding arms nothing')
-  t.ok(arm.includes('armTimer(armedSave({ gen, generation: cacheGeneration(), wipe, refresh, deletions, binding: b, rows, meta }))'), 'a purge since the request arms a re-armed save at the current generation')
+  t.ok(arm.includes('armTimer(armedSave({ gen, generation: cacheGeneration(), wipe, refresh, deletions, binding: b, rows, meta, empty }))'), 'a purge since the request arms a re-armed save at the current generation')
   t.absent(arm.includes('cacheGeneration() !== gen) return'), 'a purge during the read no longer leaves the page unsaved')
 })
 
@@ -101,13 +101,13 @@ test('the generation and the binding are read in the tick of the request, and a 
   const hidden = section(load, 'if (quiet && !activeRef.current) {', 'return\n')
   t.ok(/at: Date\.now\(\),\s*stamp\s*\}/.test(hidden), 'a hidden warm page keeps its stamp')
   t.absent(hidden.includes('armSave') || hidden.includes('noteShown'), 'and is never stored by itself')
-  t.ok(load.includes('noteShown(stamp, rows, pageMeta)'), 'a visible page is stored')
+  t.ok(load.includes('noteShown(stamp, rows, pageMeta, empty)'), 'a visible page is stored')
   const show = section(PEEK, 'const held = heldRef.current\n    if (held !== null && stateRef.current.loadedAt === null) {', 'const current = stateRef.current')
-  t.ok(show.includes('noteShown(held.stamp, rows, held.meta)'), 'a warm page is stored when first shown')
+  t.ok(show.includes('noteShown(held.stamp, rows, held.meta, held.empty)'), 'a warm page is stored when first shown')
   const note = section(PEEK, 'const noteShown = useCallback(', '}, [armSave])')
   t.ok(note.includes('if (stamp === null || stamp.binding === null) return'))
-  t.ok(note.includes('lastLiveRef.current = { rows, meta, binding: stamp.binding, wipe: stamp.wipe, deletions: stamp.deletions }'))
-  t.ok(note.includes('armSave(stamp.gen, stamp.binding, rows, meta, stamp.wipe, stamp.refresh, stamp.deletions)'))
+  t.ok(note.includes('lastLiveRef.current = { rows, meta, binding: stamp.binding, wipe: stamp.wipe, deletions: stamp.deletions, empty }'))
+  t.ok(note.includes('armSave(stamp.gen, stamp.binding, rows, meta, stamp.wipe, stamp.refresh, stamp.deletions, empty)'))
   const resave = section(PEEK, 'const resave = useCallback(', '}, [armSave])')
   t.ok(resave.includes('sameSnapshotBinding(last.binding, bindingRef.current)'), 'a re-save needs the same identity')
   t.ok(resave.includes('last.wipe === wipeEpoch()'), 'and no wipe since its read')
@@ -227,8 +227,10 @@ async function helpers () {
     storedRowAuthors: pure('storedRowAuthors', { peekRowAuthors: peek.peekRowAuthors, peekOriginalsOf: peek.peekOriginalsOf }),
     liveOriginalAt: pure('liveOriginalAt'),
     saveStep: pure('saveStep'),
+    // Read on use: a missing helper fails only the tests that need it.
+    get flushPlan () { return pure('flushPlan', { saveStep: pure('saveStep') }) },
     purgedRows: pure('purgedRows', { peekRowAuthors: peek.peekRowAuthors }),
-    rowsToWrite: pure('rowsToWrite', { purgedRows: pure('purgedRows', { peekRowAuthors: peek.peekRowAuthors }) }),
+    rowsToWrite: pure('rowsToWrite', { peekRowAuthors: peek.peekRowAuthors, purgedRows: pure('purgedRows', { peekRowAuthors: peek.peekRowAuthors }) }),
     seedGuard: pure('seedGuard'),
     originalsMoved: pure('originalsMoved')
   }
@@ -350,22 +352,22 @@ test('a re-save follows an enriched original, never over an armed save', async (
   t.ok(flush.includes('savedRef.current = { rows, originals }'), 'each flush records what it stored')
 })
 
-test('a purge since the request arms the save once more; a wipe or another identity drops it', async (t) => {
+test('a purge since the request arms the save again; a wipe or another identity drops it', async (t) => {
   const { saveStep } = await helpers()
   const armed = { gen: 1, wipe: 0, refresh: 4, retried: false }
   t.is(saveStep({ armed, gen: 1, wipe: 0, sameBinding: true, refresh: 4 }), 'write')
   t.is(saveStep({ armed, gen: 2, wipe: 0, sameBinding: true, refresh: 4 }), 'rearm', 'a purge: once more')
-  t.is(saveStep({ armed: { ...armed, gen: 2, retried: true }, gen: 3, wipe: 0, sameBinding: true, refresh: 4 }), 'drop', 'only once')
+  t.is(saveStep({ armed: { ...armed, gen: 2, retried: true }, gen: 3, wipe: 0, sameBinding: true, refresh: 4 }), 'rearm', 'and again after each later purge')
   t.is(saveStep({ armed: { ...armed, gen: 2, retried: true }, gen: 2, wipe: 0, sameBinding: true, refresh: 4 }), 'write', 'the re-armed save writes')
   t.is(saveStep({ armed, gen: 2, wipe: 1, sameBinding: true, refresh: 4 }), 'drop', 'a wipe')
   t.is(saveStep({ armed, gen: 1, wipe: 1, sameBinding: true, refresh: 4 }), 'drop', 'a wipe even at the same generation')
   t.is(saveStep({ armed, gen: 1, wipe: 0, sameBinding: false, refresh: 4 }), 'drop', 'another identity')
   const flush = section(PEEK, 'const flushSave = useCallback(', 'const armTimer = useCallback(')
-  t.ok(flush.includes('const step = saveStep({ armed, gen: cacheGeneration(), wipe: wipeEpoch(), sameBinding: sameSnapshotBinding(armed.binding, bindingRef.current), refresh: refreshRef.current })'))
-  t.ok(flush.includes("if (step === 'rearm') armTimer({ ...armed, gen: cacheGeneration(), timer: null, due: false, retried: true })"), 'armed again with the generation now, filtered again at its flush')
+  t.ok(flush.includes('const { step, armed } = flushPlan({ armed: pending, gen: cacheGeneration(), wipe: wipeEpoch(), sameBinding: sameSnapshotBinding(pending.binding, bindingRef.current), refresh: refreshRef.current, leave: leave === true || away() })'))
+  t.ok(flush.includes("if (step === 'rearm') armTimer(armed)"), 'armed again with the generation now (flushPlan), filtered again at its flush')
   t.ok(flush.indexOf("if (step !== 'write') return") < flush.indexOf('const rows = '), 'nothing written otherwise')
   const arm = section(PEEK, 'const armSave = useCallback(', 'const resave = useCallback(')
-  t.ok(arm.includes('armTimer(armedSave({ gen, generation: cacheGeneration(), wipe, refresh, deletions, binding: b, rows, meta }))'))
+  t.ok(arm.includes('armTimer(armedSave({ gen, generation: cacheGeneration(), wipe, refresh, deletions, binding: b, rows, meta, empty }))'))
 })
 
 test('the Espiadinha marks its stored and its first live rows', (t) => {
@@ -387,20 +389,20 @@ test('a deletion since the read drops a re-armed save', async (t) => {
   const send = section(PEEK, 'const peek = useCallback(async (params, options, stamp) => {', '}, [request])')
   t.ok(send.indexOf('stamp.refresh = refreshRef.current') > 0 && send.indexOf('stamp.refresh = refreshRef.current') < send.indexOf("request('peek.read'"), 'read in the tick of the request')
   const resave = section(PEEK, 'const resave = useCallback(', '}, [armSave])')
-  t.ok(resave.includes('armSave(cacheGeneration(), last.binding, last.rows, last.meta, last.wipe, refreshRef.current, last.deletions)'), 'a re-save is never a re-armed one, and keeps the own deletions of its read')
+  t.ok(resave.includes('armSave(cacheGeneration(), last.binding, last.rows, last.meta, last.wipe, refreshRef.current, last.deletions, last.empty)'), 'a re-save is never a re-armed one, and keeps the own deletions and the emptiness of its read')
 })
 
 test('a re-armed save keeps out an author a purge removed since its read', async (t) => {
   const { purgedRows, liveOriginalAt, peek } = await helpers()
   const caches = await import('../src/localCaches.js')
   const flush = section(PEEK, 'const flushSave = useCallback(', 'const armTimer = useCallback(')
-  t.ok(flush.includes('if (rows === null) return'), 'no allowed set for a re-arm, or nothing left: not written')
+  t.ok(flush.includes('if (rows === null) return'), 'nothing left, or an empty incomplete page: not written')
   t.ok(flush.includes('const notDenied = (a) => peekKeepAllowed(a) || allowedAuthor(a)'))
   const rows = [item(STRANGER, 9), item(FOLLOWED, 8), repost(STRANGER, 7, { author: OTHER, seq: 5 }), item(STRANGER, 6, { quote: { author: BLOCKED, seq: 2 } })]
   const notDenied = (a) => caches.peekKeepAllowed(a) || caches.allowedAuthor(a)
   const keep = () => purgedRows(rows, { mayKeep: caches.peekKeepAllowed, notDenied }).map((r) => r.seq)
   caches.setAllowedAuthors(null)
-  t.ok(caches.allowedAuthor(null), 'no allowed set yet: the flush drops the re-arm')
+  t.ok(caches.allowedAuthor(null), 'no allowed set yet: rowsToWrite keeps only the denied out')
   t.alike(keep(), [], 'and nothing of a stranger could pass anyway')
   caches.noteBlocksKnown(caches.wipeEpoch())
   // The follow list this list has not reconciled: FOLLOWED was followed
@@ -452,14 +454,14 @@ test('a purge during the first read arms a re-armed save at the current generati
   const page = { gen: 3, generation: 4, wipe: 0, refresh: 2, deletions: 1, binding, rows: [item(STRANGER, 1)], meta: META }
   const armed = armedSave(page)
   t.is(armed.gen, 4, 'at the generation now')
-  t.is(armed.retried, true, 're-armed: no second chance after another purge')
+  t.is(armed.retried, true, 're-armed: a later purge arms it again at that generation')
   t.is(armed.deletions, 1)
   t.is(saveStep({ armed, gen: 4, wipe: 0, sameBinding: true, refresh: 2 }), 'write', 'it writes at the flush')
-  t.is(saveStep({ armed, gen: 5, wipe: 0, sameBinding: true, refresh: 2 }), 'drop', 'a later purge drops it')
+  t.is(saveStep({ armed, gen: 5, wipe: 0, sameBinding: true, refresh: 2 }), 'rearm', 'a later purge arms it again')
   t.is(saveStep({ armed, gen: 4, wipe: 1, sameBinding: true, refresh: 2 }), 'drop', 'a wipe drops it')
   t.is(saveStep({ armed, gen: 4, wipe: 0, sameBinding: true, refresh: 3 }), 'drop', 'an own deletion since the read (refresh) drops it')
   t.is(saveStep({ armed, gen: 4, wipe: 0, sameBinding: false, refresh: 2 }), 'drop', 'another identity drops it')
-  t.is(rowsToWrite(page.rows, { armed, allowedKnown: false, mayKeep: () => true, notDenied: () => true }), null, 'with no allowed set known it is dropped, as any re-armed save')
+  t.alike(rowsToWrite(page.rows, { armed, allowedKnown: false, mayKeep: () => true, notDenied: () => true }), page.rows, 'with no allowed set known it writes what no denied author names')
   const plain = armedSave({ ...page, generation: 3 })
   t.is(plain.retried, false, 'no purge: a plain save')
   t.is(plain.gen, 3)
@@ -506,7 +508,7 @@ test('a re-save after a follow purge does not put the followed author\'s row bac
   }
   const fresh = { retried: false }
   caches.setAllowedAuthors(null)
-  t.is(write({ retried: true }), null, 'no allowed set: a re-armed save is dropped')
+  t.alike(write({ retried: true }), [9, 8], 'no allowed set: a re-armed save writes like any other')
   t.alike(write(fresh), [9, 8], 'a first save or a re-save writes as it is')
   caches.noteBlocksKnown(caches.wipeEpoch())
   // FOLLOWED was followed elsewhere; this list reconciles it only when shown.
@@ -527,7 +529,7 @@ test('originals that answer after the first save are stored by the re-save while
   t.ok(resave.includes('armSave('), 'through armSave')
   const arm = section(PEEK, 'const armSave = useCallback(', 'const resave = useCallback(')
   const armed = { gen: 1, wipe: 0, refresh: 4, binding, rows: null, meta: META, timer: null, due: false, retried: false }
-  t.ok(arm.includes('armTimer(armedSave({ gen, generation: cacheGeneration(), wipe, refresh, deletions, binding: b, rows, meta }))'), 'this record, nothing else')
+  t.ok(arm.includes('armTimer(armedSave({ gen, generation: cacheGeneration(), wipe, refresh, deletions, binding: b, rows, meta, empty }))'), 'this record, nothing else')
   t.is(pure('armedSave')({ gen: 1, generation: 1, wipe: 0, refresh: 4, deletions: 0, binding, rows: null, meta: META }).retried, false, 'at the generation of its call: a plain save')
   caches.setAllowedAuthors(null)
   t.ok(caches.allowedAuthor(null), 'A Rua has not set the allowed set yet')
@@ -556,4 +558,138 @@ test('every own deletion drops the own originals from the stored page, mounted o
   t.ok(deleted.includes('dropOwnOriginals({ loadText: loadScreenSnapshotText, load: loadScreenSnapshot, save: saveScreenSnapshot, clear: clearScreenSnapshot }, cacheGeneration())'), 'then the stored page is rewritten at the generation now')
   t.ok(deleted.indexOf('noteDeleted()') < deleted.indexOf('dropOwnOriginals('), 'after the bump, so the write is not refused')
   t.ok(app.includes("import { dropOwnOriginals } from './src/peekSnapshot'"))
+})
+
+test('an empty page is stored only when it is complete', async (t) => {
+  const { rowsToWrite } = await helpers()
+  const opts = (meta, empty, rows = []) => ({ armed: { retried: false, rows, meta, empty }, mayKeep: () => true, notDenied: () => true })
+  for (const allowedKnown of [false, true]) {
+    t.is(rowsToWrite([], { ...opts({ ...META, incomplete: true }, true), allowedKnown }), null, 'an incomplete [] the node answered is never stored (allowed set known: ' + allowedKnown + ')')
+    t.alike(rowsToWrite([], { ...opts(META, true), allowedKnown }), [], 'a complete [] still is (allowed set known: ' + allowedKnown + ')')
+  }
+  t.alike(rowsToWrite([item(STRANGER, 1)], { ...opts({ ...META, incomplete: true }, false, [item(STRANGER, 1)]), allowedKnown: false }).map((r) => r.seq), [1], 'an incomplete page with rows is stored')
+  const armedSave = pure('armedSave')
+  const page = { gen: 1, generation: 1, wipe: 0, refresh: 0, deletions: 0, binding, rows: [], meta: { ...META, incomplete: true } }
+  t.is(armedSave({ ...page, empty: true }).empty, true, 'the armed record carries the node\'s emptiness')
+  t.is(armedSave(page).empty, false, 'unknown is not empty')
+  t.absent('empty' in armedSave({ ...page, empty: true }).meta, 'and never in the stored meta')
+})
+
+test('an incomplete page emptied by a follow made here writes [], so the stored copy loses that author', async (t) => {
+  const { rowsToWrite, peek } = await helpers()
+  const shown = [item(FOLLOWED, 8), item(FOLLOWED, 7)]
+  const filtered = peek.withoutFollowed(shown, new Map([[FOLLOWED, 1]]))
+  t.alike(filtered, [], 'every row leaves by the follow filter at the flush')
+  const incomplete = { ...META, incomplete: true }
+  for (const allowedKnown of [false, true]) {
+    const write = (rows, armed) => rowsToWrite(rows, { armed: { retried: false, meta: incomplete, ...armed }, allowedKnown, mayKeep: () => true, notDenied: () => true })
+    const k = ' (allowed set known: ' + allowedKnown + ')'
+    t.alike(write(filtered, { rows: shown, empty: false }), [], 'emptied at the flush: written as []' + k)
+    t.alike(write([], { rows: [], empty: false }), [], 'emptied by a follow made while peek.read ran (armed rows already []): written as []' + k)
+    t.is(write([], { rows: [], empty: true }), null, 'a page the node answered with no item still is not' + k)
+  }
+  const load = section(PEEK, 'const loadFirst = useCallback(', 'const loadMore = useCallback(')
+  t.ok(load.includes('const empty = !Array.isArray(page.items) || page.items.length === 0'), 'the node\'s page, before unfollowed()')
+  t.ok(load.indexOf('const empty = ') < load.indexOf('if (quiet && !activeRef.current) {'), 'read for the held warm page too')
+  const hidden = section(load, 'if (quiet && !activeRef.current) {', 'return\n')
+  t.ok(/\bempty,\s*at: Date\.now\(\)/.test(hidden), 'the held warm page keeps it')
+  t.ok(load.includes('noteShown(stamp, rows, pageMeta, empty)'), 'a visible page passes it')
+  const show = section(PEEK, 'const held = heldRef.current\n    if (held !== null && stateRef.current.loadedAt === null) {', 'const current = stateRef.current')
+  t.ok(show.includes('noteShown(held.stamp, rows, held.meta, held.empty)'), 'a held page passes it when first shown')
+  t.is((PEEK.match(/noteShown\(/g) || []).length, 2, 'no other call site')
+  const flush = section(PEEK, 'const flushSave = useCallback(', 'const armTimer = useCallback(')
+  t.absent(/meta: \{[^}]*empty/.test(flush), 'the stored meta carries no emptiness')
+})
+
+test('a save made while nobody sees the list is written at once', async (t) => {
+  const { flushPlan } = await helpers()
+  const awayFrom = pure('awayFrom')
+  t.is(awayFrom({ active: true, visible: true }), false, 'shown: the delay and the re-arm stay')
+  t.is(awayFrom({ active: false, visible: true }), true, 'the tab inactive')
+  t.is(awayFrom({ active: true, visible: false }), true, 'the app hidden')
+  t.is(awayFrom({ active: false, visible: false }), true)
+  const armed = { gen: 1, wipe: 0, refresh: 4, retried: false }
+  const due = (state) => flushPlan({ armed, gen: 2, wipe: 0, sameBinding: true, refresh: 4, leave: false || awayFrom(state) }).step
+  t.is(due({ active: true, visible: true }), 'rearm', 'a block.list answer while shown re-arms as before')
+  t.is(due({ active: false, visible: true }), 'write', 'one that lands after the tab left writes now')
+  t.is(due({ active: true, visible: false }), 'write', 'one that lands after the app hid writes now')
+  const flush = section(PEEK, 'const away = () => ', 'const armTimer = useCallback(')
+  t.ok(flush.includes('const away = () => awayFrom({ active: activeRef.current, visible: isVisible() })'), 'read from the tab and the app now')
+  t.ok(flush.includes('leave: leave === true || away() })'), 'every flush honours it, the block.list effect\'s included')
+  t.ok(PEEK.indexOf('const away = () => ') < PEEK.indexOf('const flushSave = useCallback('))
+  t.ok(PEEK.includes("import { isVisible, subscribeVisible } from '../visibility'"))
+  t.ok(/const activeRef = useRef\(active\)\s*activeRef\.current = active/.test(PEEK), 'activeRef follows every render')
+  const arm = section(PEEK, 'const armTimer = useCallback(', '}, [flushSave])')
+  t.ok(/saveRef\.current = armed\s*if \(away\(\)\) \{\s*flushSave\(true\)\s*return\s*\}\s*armed\.timer = setTimeout\(/.test(arm), 'a page or a re-save armed while away flushes at once, with no timer')
+  t.ok(arm.includes('}, SAVE_DELAY_MS)'), 'shown, the timer path is unchanged')
+})
+
+test('a re-armed save with the allowed set unknown keeps a stranger and drops a denied author', async (t) => {
+  const { rowsToWrite } = await helpers()
+  const caches = await import('../src/localCaches.js')
+  caches.setAllowedAuthors(null)
+  caches.dropAuthors([BLOCKED])
+  const notDenied = (a) => caches.peekKeepAllowed(a) || caches.allowedAuthor(a)
+  for (const a of [STRANGER, OTHER, BLOCKED]) t.is(notDenied(a), !caches.deniedAuthor(a), 'with no allowed set notDenied is !denied')
+  const rows = [item(STRANGER, 9), item(STRANGER, 8, { quote: { author: BLOCKED, seq: 2 } }), repost(STRANGER, 7, { author: BLOCKED, seq: 1 }), repost(STRANGER, 6, { author: OTHER, seq: 5 })]
+  const out = rowsToWrite(rows, { armed: { retried: true, meta: META }, allowedKnown: !caches.allowedAuthor(null), mayKeep: caches.peekKeepAllowed, notDenied })
+  t.alike(out === null ? null : out.map((r) => r.seq), [9, 6], 'the stranger\'s rows stay, those naming the denied author go')
+  t.is(rowsToWrite([rows[1]], { armed: { retried: true, meta: META }, allowedKnown: false, mayKeep: caches.peekKeepAllowed, notDenied }), null, 'nothing left: not written')
+  caches.setAllowedAuthors(null)
+})
+
+test('every purge re-arms a re-armed save; a wipe, another identity or an own deletion drops it', async (t) => {
+  const { saveStep } = await helpers()
+  const armed = { gen: 2, wipe: 0, refresh: 4, retried: true }
+  t.is(saveStep({ armed, gen: 3, wipe: 0, sameBinding: true, refresh: 4 }), 'rearm', 're-armed at gen 2, flushed at gen 3')
+  t.is(saveStep({ armed, gen: 3, wipe: 1, sameBinding: true, refresh: 4 }), 'drop', 'a wipe')
+  t.is(saveStep({ armed, gen: 3, wipe: 0, sameBinding: false, refresh: 4 }), 'drop', 'another identity')
+  t.is(saveStep({ armed, gen: 3, wipe: 0, sameBinding: true, refresh: 5 }), 'drop', 'a moved refresh signal (an own deletion)')
+})
+
+function fakeStorage () {
+  const map = new Map()
+  return { map, getItem: (k) => (map.has(k) ? map.get(k) : null), setItem: (k, v) => { map.set(k, String(v)) }, removeItem: (k) => { map.delete(k) } }
+}
+
+test('a leave stores the armed page in the same turn, even when a purge moved its generation', async (t) => {
+  const { flushPlan } = await helpers()
+  const caches = await import('../src/localCaches.js')
+  const { buildScreenSnapshot } = await import('../src/screenSnapshot.js')
+  globalThis.localStorage = fakeStorage()
+  t.teardown(() => { delete globalThis.localStorage })
+  const store = await import('../src/screenSnapshotStore.web.js')
+  const armed = { gen: caches.cacheGeneration(), wipe: caches.wipeEpoch(), refresh: 4, deletions: 0, binding, rows: [item(STRANGER, 9)], meta: META, timer: null, due: false, retried: false }
+  caches.bumpCacheGeneration()
+  const now = { gen: caches.cacheGeneration(), wipe: caches.wipeEpoch(), sameBinding: true, refresh: 4 }
+  t.is(flushPlan({ armed, ...now, leave: false }).step, 'rearm', 'the timer path waits one more delay')
+  const left = flushPlan({ armed, ...now, leave: true })
+  t.is(left.step, 'write', 'a leave writes now')
+  t.is(left.armed.gen, caches.cacheGeneration(), 'at the generation now')
+  t.is(left.armed.retried, true)
+  const snapshot = buildScreenSnapshot('espiadinha', { ...left.armed.binding, rows: left.armed.rows, meta: left.armed.meta, blocked: new Set(), followed: [] })
+  t.is(store.saveScreenSnapshot('espiadinha', snapshot, armed.gen), false, 'the generation it was armed with is refused')
+  t.is(store.loadScreenSnapshot('espiadinha', binding), null, 'nothing stored yet')
+  t.is(store.saveScreenSnapshot('espiadinha', snapshot, left.armed.gen), true, 'the leave plan\'s generation writes')
+  t.alike(store.loadScreenSnapshot('espiadinha', binding).body.rows.map((r) => r.seq), [9], 'and a reopen reads the page')
+  t.is(flushPlan({ armed, ...now, wipe: now.wipe + 1, leave: true }).step, 'drop', 'a leave never writes past a wipe')
+  t.is(flushPlan({ armed, ...now, sameBinding: false, leave: true }).step, 'drop', 'nor under another identity')
+  t.is(flushPlan({ armed, ...now, refresh: 5, leave: true }).step, 'drop', 'nor after an own deletion')
+  t.is(flushPlan({ armed: { ...armed, gen: now.gen }, ...now, leave: true }).step, 'write', 'a save at its own generation writes as before')
+  caches.wipeLocalCaches()
+})
+
+test('the armed save is flushed when the tab turns inactive or the app hides', (t) => {
+  t.ok(PEEK.includes("import { isVisible, subscribeVisible } from '../visibility'"), 'the platform visibility module')
+  const leave = section(PEEK, 'const flushOnLeave = useCallback(', '}, [flushSave])')
+  t.ok(leave.includes('if (armed.timer !== null) clearTimeout(armed.timer)'), 'the delay is cleared')
+  t.ok(leave.includes('flushSave(true)'), 'and the save flushed in leave mode')
+  t.ok(/useEffect\(\(\) => \{\s*if \(!active\) flushOnLeave\(\)\s*\}, \[active, flushOnLeave\]\)/.test(PEEK), 'the tab turning inactive')
+  t.ok(PEEK.includes('useEffect(() => subscribeVisible((visible) => { if (!visible) flushOnLeave() }), [flushOnLeave])'), 'the app hiding, read from subscribeVisible')
+  t.absent(/node\.visible[^\n]*flushOnLeave|flushOnLeave[^\n]*node\.visible/.test(PEEK), 'never from a render of node.visible')
+  const flush = section(PEEK, 'const flushSave = useCallback(', 'const armTimer = useCallback(')
+  t.ok(flush.includes('const flushSave = useCallback((leave = false) => {'), 'the timer and the block.list effect flush in the normal mode')
+  t.ok(flush.indexOf('if (b.live !== true) {') < flush.indexOf('flushPlan('), 'a leave still holds the save until this run\'s block.list')
+  t.ok(flush.includes("saveScreenSnapshot('espiadinha', snapshot, armed.gen)"), 'written at the plan\'s generation')
+  t.ok(PEEK.includes('const SAVE_DELAY_MS = 2000'), 'the normal path keeps its delay')
 })
