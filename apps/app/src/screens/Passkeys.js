@@ -37,7 +37,7 @@ import { StyleSheet, View } from 'react-native'
 import { useNode } from '../node'
 import { passkeyAdd, passkeyStart, recoveryList, recoveryPut, recoveryRemove, recoveryStart } from '../account'
 import { CONFIRM_TEXT, NOT_STORED_TEXT, confirmExtraKey, createdKeyOf, outcomeText, passkeyEntryOf, prepareExtraKey } from '../extraPasskeyKey'
-import { CHANGE_TEXT, CODE_ONCE_TEXT, LIST_NOTE, UPDATED_APP_TEXT, listEntries, registerEntry, removeEntry } from '../recovery'
+import { CHANGE_TEXT, CODE_ONCE_TEXT, CONFIRMED_ADD_TEXT, LIST_NOTE, UPDATED_APP_TEXT, confirmIfNeeded, listEntries, registerEntry, removeEntry } from '../recovery'
 import { copyText } from '../share'
 import { shareNav } from '../shareNav'
 import { Body, Btn, Card, ConfirmStack, ErrorText, Label, Mono, Notice, Page, Soft, Title, UNCERTAIN, errorText } from '../ui'
@@ -395,9 +395,23 @@ export default function Passkeys ({ active, embedded = false }) {
     }).finally(end)
   }
 
+  // An unlock from the stored session: this press is the confirm (its own
+  // ceremony) and the next one adds, each inside its own press. The change
+  // confirmation stays open for that press.
+  const confirmBeforeAdd = () => {
+    confirmIfNeeded({ status, confirm: () => passkey.confirm() }).then(
+      () => {
+        setNote(CONFIRMED_ADD_TEXT)
+        return typeof passkey.refresh === 'function' ? passkey.refresh() : null
+      },
+      (err) => setError(errorText(err))
+    ).finally(end)
+  }
+
   // WebAuthn inside the press: addPasskey is the first call, nothing awaited.
   const onAdd = (change = false) => {
     if (!begin()) return
+    if (status !== null && status.confirmNeeded === true) return confirmBeforeAdd()
     let pending
     try { pending = passkey.addPasskey() } catch (err) { pending = Promise.reject(err) }
     setConfirmChange(false)
@@ -469,7 +483,10 @@ export default function Passkeys ({ active, embedded = false }) {
     setConfirmNewCode(false)
     setFailure(null)
     const who = memberRef.current
+    // An unlock from the stored session confirms first, inside this press.
+    const confirming = confirmIfNeeded({ status, confirm: () => passkey.confirm() })
     ;(async () => {
+      await confirming
       const r = await passkey.makeRecoveryCode()
       if (!r || typeof r.code !== 'string' || !createdEntry(r)) throw new Error(CODE_FAILED)
       const mine = { member: who, code: r.code, lookupId: r.lookupId, settled: false, unknown: false }

@@ -45,6 +45,7 @@ import * as keptStore from '../media/keep'
 import { retainKept } from '../media/keptLoad'
 import { pageMode } from '../groups'
 import { pagesOn } from '../pageGate'
+import { isVisible, subscribeVisible } from '../visibility'
 import { useActing } from './Conversa'
 import { bindingKeyOf, memberSnapshotBinding, sameSnapshotBinding } from './Comunidades'
 import { CountsNote, RepostPlaceholder, ownDeletions, refOf, socialRowProps, useRowPropsCache, useSocial } from './ARua'
@@ -127,11 +128,11 @@ export function seedGuard (original, seeded, { blocksOk, sameSeed, blocked }) {
 // The save a shown page arms (`armed` of flushSave): at its request's
 // generation, or, when a purge moved it while the read ran, at the current
 // one as a re-armed save (`retried`), so saveStep still drops it after a
-// wipe, another identity or an own deletion since the read (`refresh`), and
-// rowsToWrite applies its re-armed rule. `deletions`: ownDeletions() when
-// the page was asked for.
-export function armedSave ({ gen, generation, wipe, refresh, deletions, binding, rows, meta }) {
-  return { gen: generation, wipe, refresh, deletions, binding, rows, meta, timer: null, due: false, retried: gen !== generation }
+// wipe, another identity or an own deletion since the read (`refresh`).
+// `deletions`: ownDeletions() when the page was asked for. `empty`: the
+// node's page had no item (kept out of `meta`, which is stored).
+export function armedSave ({ gen, generation, wipe, refresh, deletions, binding, rows, meta, empty }) {
+  return { gen: generation, wipe, refresh, deletions, binding, rows, meta, empty: empty === true, timer: null, due: false, retried: gen !== generation }
 }
 
 // The rows a save may write under the purges so far: the poster may be kept
@@ -146,29 +147,53 @@ export function purgedRows (rows, { mayKeep, notDenied }) {
   })
 }
 
-// The rows a due save writes, or null to drop it. With the allowed set
-// known, every save is purged as above, and one left with no row of the rows
-// it had is dropped (the purge already cleaned the stored copy). Without
-// it, no follow purge ran yet (only A Rua sets it), so a save writes as it
-// is, past the block and follow filters at its flush; a re-armed one, read
-// before a purge, is dropped.
+// The rows a due save writes, or null to drop it. A page the node answered
+// empty and incomplete (some diaries were not reached) is never stored: it
+// would replace a stored page with nothing on the next reopen. One emptied
+// by the follow or block filters (a follow made here, even during its read)
+// still writes [], so the stored copy loses that author. With the allowed set known, every
+// save is purged as above. Without it, no follow purge ran yet (only A Rua
+// sets it), so only the denied authors (blocks this run) leave, past the
+// block and follow filters at its flush: that covers a block purge that ran
+// while a re-armed save waited. Either way, one left with no row of the rows
+// it had is dropped (the purge already cleaned the stored copy).
 export function rowsToWrite (rows, { armed, allowedKnown, mayKeep, notDenied }) {
-  if (!allowedKnown) return armed.retried === true ? null : rows
-  const kept = purgedRows(rows, { mayKeep, notDenied })
+  if (armed.empty === true && !!armed.meta && armed.meta.incomplete === true) return null
+  const kept = allowedKnown
+    ? purgedRows(rows, { mayKeep, notDenied })
+    : rows.filter((row) => peekRowAuthors(row).every((a) => typeof a === 'string' && notDenied(a) === true))
   return rows.length > 0 && kept.length === 0 ? null : kept
 }
 
-// What a due save does: 'write'; 'rearm' after a purge since its request
-// (another generation), once, so it is built again after the purge under
-// the blocks and follows then; 'drop' after a wipe, under another identity,
-// after a second purge, or when a re-arm meets a refresh signal that moved
-// since the read (App bumps it with every own deletion, whose count A Rua
-// keeps to itself). The next live page saves.
+// What a due save does: 'write'; 'rearm' after a purge since it was armed
+// (another generation), every time, so it is built again under the blocks
+// and follows then: purges come often (a block list read denies again), and
+// dropping after the second one left the shown page unsaved; 'drop' after a
+// wipe, under another identity, or when a re-arm meets a refresh signal that
+// moved since the read (App bumps it with every own deletion, whose count A
+// Rua keeps to itself). The next live page saves.
 export function saveStep ({ armed, gen, wipe, sameBinding, refresh }) {
   if (armed.wipe !== wipe || sameBinding !== true) return 'drop'
   if ((armed.gen !== gen || armed.retried === true) && armed.refresh !== refresh) return 'drop'
   if (armed.gen === gen) return 'write'
-  return armed.retried === true ? 'drop' : 'rearm'
+  return 'rearm'
+}
+
+// A due save's step and the record it goes on with: a re-arm moves to the
+// generation now (`gen`). On a leave (the tab hidden or the app going to the
+// background) a re-arm writes in the same turn instead of waiting another
+// delay, since the app may be suspended or killed before a timer fires.
+export function flushPlan ({ armed, gen, wipe, sameBinding, refresh, leave }) {
+  const step = saveStep({ armed, gen, wipe, sameBinding, refresh })
+  if (step !== 'rearm') return { step, armed }
+  return { step: leave === true ? 'write' : 'rearm', armed: { ...armed, gen, timer: null, due: false, retried: true } }
+}
+
+// Whether a save is made while nobody sees the list (the tab inactive or
+// the app hidden): it is then written at once, since a timer may never fire
+// and a re-arm would wait for one.
+export function awayFrom ({ active, visible }) {
+  return active !== true || visible !== true
 }
 
 // Whether the saved page's originals (`saved`, ref -> post) moved since its
@@ -309,10 +334,10 @@ function EspiadinhaList ({ active, refresh, onReply, onReport, onQuote, onOpenTh
   // screen: { rows, next, atEnd, meta }.
   const liveHeldRef = useRef(null)
   // The last live first page shown, for a re-save after a follow or a
-  // change of its originals: { rows, meta, binding, wipe, deletions }.
+  // change of its originals: { rows, meta, binding, wipe, deletions, empty }.
   const lastLiveRef = useRef(null)
   // The armed save: { gen, wipe, refresh, deletions, binding, rows, meta,
-  // timer, due, retried } (armedSave).
+  // empty, timer, due, retried } (armedSave).
   // `due` once the debounce elapsed while block.list had not answered yet;
   // `retried` once a purge made it arm again.
   const saveRef = useRef(null)
@@ -323,20 +348,23 @@ function EspiadinhaList ({ active, refresh, onReply, onReport, onQuote, onOpenTh
     saveRef.current = null
     if (armed !== null && armed.timer !== null) clearTimeout(armed.timer)
   }, [])
-  // Writes the armed page once block.list answered (saveStep decides).
-  const flushSave = useCallback(() => {
-    const armed = saveRef.current
-    if (armed === null) return
+  // Read when a save arms or flushes, not from the event that left: a page
+  // or a block.list answer can arrive after the leave.
+  const away = () => awayFrom({ active: activeRef.current, visible: isVisible() })
+  // Writes the armed page once block.list answered (flushPlan decides).
+  const flushSave = useCallback((leave = false) => {
+    const pending = saveRef.current
+    if (pending === null) return
     const b = blocksRef.current
     // This run's list, not a stored one: a save must not carry a row of
     // someone blocked on another device since that list was stored.
     if (b.live !== true) {
-      armed.due = true
+      pending.due = true
       return
     }
     saveRef.current = null
-    const step = saveStep({ armed, gen: cacheGeneration(), wipe: wipeEpoch(), sameBinding: sameSnapshotBinding(armed.binding, bindingRef.current), refresh: refreshRef.current })
-    if (step === 'rearm') armTimer({ ...armed, gen: cacheGeneration(), timer: null, due: false, retried: true })
+    const { step, armed } = flushPlan({ armed: pending, gen: cacheGeneration(), wipe: wipeEpoch(), sameBinding: sameSnapshotBinding(pending.binding, bindingRef.current), refresh: refreshRef.current, leave: leave === true || away() })
+    if (step === 'rearm') armTimer(armed)
     if (step !== 'write') return
     const notDenied = (a) => peekKeepAllowed(a) || allowedAuthor(a)
     const rows = rowsToWrite(withoutFollowed(withoutBlockedRows(armed.rows, b.keys, peekRowAuthors), followedHereRef.current).slice(0, SAVE_ROWS_MAX), { armed, allowedKnown: !allowedAuthor(null), mayKeep: peekKeepAllowed, notDenied })
@@ -360,35 +388,39 @@ function EspiadinhaList ({ active, refresh, onReply, onReport, onQuote, onOpenTh
     retainKept(PEEK_KINDS, peekRetainEntries({ saved: snapshot.body.rows, savedOriginals: snapshot.body.originals || null, drawn: withoutBlockedRows(cur.items, b.keys, peekRowAuthors), firstKeys: cur.firstKeys, originalOf: drawnOf }).filter((e) => !own.has(e.author)))
   }, [])
   const armTimer = useCallback((armed) => {
+    saveRef.current = armed
+    if (away()) {
+      flushSave(true)
+      return
+    }
     armed.timer = setTimeout(() => {
       armed.timer = null
       if (saveRef.current === armed) flushSave()
     }, SAVE_DELAY_MS)
-    saveRef.current = armed
   }, [flushSave])
-  const armSave = useCallback((gen, b, rows, meta, wipe, refresh, deletions) => {
+  const armSave = useCallback((gen, b, rows, meta, wipe, refresh, deletions, empty) => {
     if (b === null) return
     cancelSave()
-    armTimer(armedSave({ gen, generation: cacheGeneration(), wipe, refresh, deletions, binding: b, rows, meta }))
+    armTimer(armedSave({ gen, generation: cacheGeneration(), wipe, refresh, deletions, binding: b, rows, meta, empty }))
   }, [cancelSave, armTimer])
   // A follow made here or elsewhere: the stored copy loses that author too,
   // under the same rule (generation and identity read now). A page read
   // before a wipe is never stored again.
   const resave = useCallback(() => {
     const last = lastLiveRef.current
-    if (last !== null && last.wipe === wipeEpoch() && sameSnapshotBinding(last.binding, bindingRef.current)) armSave(cacheGeneration(), last.binding, last.rows, last.meta, last.wipe, refreshRef.current, last.deletions)
+    if (last !== null && last.wipe === wipeEpoch() && sameSnapshotBinding(last.binding, bindingRef.current)) armSave(cacheGeneration(), last.binding, last.rows, last.meta, last.wipe, refreshRef.current, last.deletions, last.empty)
   }, [armSave])
   // A first page goes on screen: with the generation, the wipe count and the
   // binding its request was sent with (`stamp`), it is the page to store.
   const liveMarkedRef = useRef(false)
-  const noteShown = useCallback((stamp, rows, meta) => {
+  const noteShown = useCallback((stamp, rows, meta, empty) => {
     if (!liveMarkedRef.current) {
       liveMarkedRef.current = true
       perfMarks().mark('rows-live:espiadinha')
     }
     if (stamp === null || stamp.binding === null) return
-    lastLiveRef.current = { rows, meta, binding: stamp.binding, wipe: stamp.wipe, deletions: stamp.deletions }
-    armSave(stamp.gen, stamp.binding, rows, meta, stamp.wipe, stamp.refresh, stamp.deletions)
+    lastLiveRef.current = { rows, meta, binding: stamp.binding, wipe: stamp.wipe, deletions: stamp.deletions, empty }
+    armSave(stamp.gen, stamp.binding, rows, meta, stamp.wipe, stamp.refresh, stamp.deletions, empty)
   }, [armSave])
   // The saved page's originals answered or changed after its save (it is
   // stored 2 s after it is shown, often before diary.peek answers): stored
@@ -407,6 +439,21 @@ function EspiadinhaList ({ active, refresh, onReply, onReport, onQuote, onOpenTh
   useEffect(() => {
     if (blocksLive && saveRef.current !== null && saveRef.current.due) flushSave()
   }, [blocksLive, flushSave])
+  // A leave stores the armed page now: the app can be suspended or killed
+  // before its delay ends, and the next reopen would then paint nothing.
+  // The hide is read from subscribeVisible, which runs before JS can be
+  // suspended, not from a render of node.visible.
+  const flushOnLeave = useCallback(() => {
+    const armed = saveRef.current
+    if (armed === null) return
+    if (armed.timer !== null) clearTimeout(armed.timer)
+    armed.timer = null
+    flushSave(true)
+  }, [flushSave])
+  useEffect(() => {
+    if (!active) flushOnLeave()
+  }, [active, flushOnLeave])
+  useEffect(() => subscribeVisible((visible) => { if (!visible) flushOnLeave() }), [flushOnLeave])
 
   // The web photo store follows this identity (natively a no-op). Stored rows
   // read for another identity never stay, and neither does a save armed for
@@ -559,6 +606,9 @@ function EspiadinhaList ({ active, refresh, onReply, onReport, onQuote, onOpenTh
         if (followedHereRef.current.get(a) === stamp) followedHereRef.current.delete(a)
       }
       const rows = unfollowed(page.items)
+      // Whether the node's page was empty: `rows` may be empty only because
+      // of a follow made during the read.
+      const empty = !Array.isArray(page.items) || page.items.length === 0
       // A hidden warm renders nothing and reads nothing more (no follow.list,
       // engagement.read, counts or diary peeks): the first show commits it.
       if (quiet && !activeRef.current) {
@@ -567,6 +617,7 @@ function EspiadinhaList ({ active, refresh, onReply, onReport, onQuote, onOpenTh
           next: page.next,
           atEnd: isLastPeekPage(page),
           meta: { diaries: page.diaries, skipped: page.skipped, incomplete: page.incomplete === true },
+          empty,
           at: Date.now(),
           stamp
         }
@@ -580,7 +631,7 @@ function EspiadinhaList ({ active, refresh, onReply, onReport, onQuote, onOpenTh
       ingest({ ...place(rows, page.next, isLastPeekPage(page), pageMeta, Date.now()), reset: true })
       ingestHeld()
       commit({ loading: false, refreshing: false })
-      noteShown(stamp, rows, pageMeta)
+      noteShown(stamp, rows, pageMeta, empty)
       // Signals that arrived while loadedAt was null share this one pass.
       // Clear the flag as it starts. Nothing cleans this pass up: it has to
       // finish so the rows just committed lose those authors.
@@ -728,7 +779,7 @@ function EspiadinhaList ({ active, refresh, onReply, onReport, onQuote, onOpenTh
       const rows = unfollowed(held.rows)
       const place = stateRef.current.seeded ? holdLive : replaceLive
       pendingIngestRef.current = place(rows, held.next, held.atEnd, held.meta, held.at)
-      noteShown(held.stamp, rows, held.meta)
+      noteShown(held.stamp, rows, held.meta, held.empty)
     }
     const current = stateRef.current
     if (current.loading || current.refreshing) {

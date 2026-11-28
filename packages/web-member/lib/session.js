@@ -3792,35 +3792,15 @@ function createBrowserSession ({
 
   // ---- depoimentos (docs/rpc.md 5.100) ----
 
-  // GET /index/testimonials/<owner> on this node's own seeder (the media
-  // route's origin rule) -> { pointers: [{ from, seq }] deduped, at most
-  // TESTIMONIAL_PENDING_MAX, incomplete }. Pointers only: every one is read
-  // and verified before it counts. No answer, or one without a `pending`
+  // GET /index/testimonials/<owner> on this node's own seeder (seederIndexJson
+  // below holds the origin rule) -> { pointers: [{ from, seq }] deduped, at
+  // most TESTIMONIAL_PENDING_MAX, incomplete }. Pointers only: every one is
+  // read and verified before it counts. No answer, or one without a `pending`
   // list -> SEEDER_UNAVAILABLE, never an empty inbox. An index still
   // indexing or not complete marks the answer incomplete.
   async function testimonialPointers (owner) {
-    let ws
-    try {
-      ws = new URL(cfg.seederUrl)
-    } catch {
-      throw new Error(SEEDER_UNAVAILABLE)
-    }
-    const loopback = ws.hostname === '127.0.0.1' || ws.hostname === 'localhost' || ws.hostname === '[::1]'
-    if (ws.protocol !== 'wss:' && !(ws.protocol === 'ws:' && loopback)) throw new Error(SEEDER_UNAVAILABLE)
-    const url = (ws.protocol === 'wss:' ? 'https://' : 'http://') + ws.host + '/index/testimonials/' + owner
-    const ctl = new AbortController()
-    const timer = setTimeout(() => ctl.abort(), peekTimeoutMs)
-    let body
-    try {
-      const res = await fetchMedia(url, { cache: 'no-store', credentials: 'omit', redirect: 'error', referrerPolicy: 'no-referrer', signal: ctl.signal })
-      if (!res || res.status !== 200 || res.redirected === true) throw new Error(SEEDER_UNAVAILABLE)
-      body = JSON.parse(await boundedIndexText(res, TESTIMONIAL_INDEX_MAX_CHARS))
-    } catch {
-      throw new Error(SEEDER_UNAVAILABLE)
-    } finally {
-      clearTimeout(timer)
-    }
-    if (body === null || typeof body !== 'object' || Array.isArray(body) || !Array.isArray(body.pending)) throw new Error(SEEDER_UNAVAILABLE)
+    const body = await seederIndexJson('/index/testimonials/' + owner, TESTIMONIAL_INDEX_MAX_CHARS)
+    if (!Array.isArray(body.pending)) throw new Error(SEEDER_UNAVAILABLE)
     const pending = body.pending
     const incomplete = body.indexing === true || body.complete === false
     const out = []
@@ -3839,9 +3819,9 @@ function createBrowserSession ({
 
   // ---- recados (docs/rpc.md) ----
 
-  // GET <path> on this node's own seeder (testimonialPointers' origin rule
-  // and cap) -> the parsed JSON object. Anything else, a 404 for an owner
-  // the seeder does not show included, is SEEDER_UNAVAILABLE.
+  // GET <path> on this node's own seeder (same origin only: wss, or ws on
+  // loopback) -> the parsed JSON object, read with a cap. Anything else, a 404
+  // for an owner the seeder does not show included, is SEEDER_UNAVAILABLE.
   async function seederIndexJson (path, max, timeoutMs = peekTimeoutMs) {
     let ws
     try {
@@ -3852,13 +3832,44 @@ function createBrowserSession ({
     const loopback = ws.hostname === '127.0.0.1' || ws.hostname === 'localhost' || ws.hostname === '[::1]'
     if (ws.protocol !== 'wss:' && !(ws.protocol === 'ws:' && loopback)) throw new Error(SEEDER_UNAVAILABLE)
     const url = (ws.protocol === 'wss:' ? 'https://' : 'http://') + ws.host + path
-    const ctl = new AbortController()
-    const timer = setTimeout(() => ctl.abort(), Math.max(1, timeoutMs))
+    // The deadline is a timer race, not only an abort: Bare has no
+    // AbortController and its fetch ignores the signal. A controller is still
+    // aborted when there is one, so a browser fetch cancels.
+    const ctl = typeof AbortController === 'function' ? new AbortController() : null
+    const opts = { cache: 'no-store', credentials: 'omit', redirect: 'error', referrerPolicy: 'no-referrer' }
+    if (ctl !== null) opts.signal = ctl.signal
+    let expired = false
+    let received = null
+    // With a controller the abort ends the body (and a body locked by a
+    // reader rejects cancel()); without one, cancelling is all there is.
+    const cancelBody = (res) => {
+      if (ctl !== null || !res || !res.body || typeof res.body.cancel !== 'function') return
+      try { Promise.resolve(res.body.cancel()).catch(() => {}) } catch {}
+    }
+    let timer
+    const late = new Promise((resolve, reject) => {
+      timer = setTimeout(() => {
+        expired = true
+        reject(new Error(SEEDER_UNAVAILABLE))
+        if (ctl !== null) { try { ctl.abort() } catch {} }
+        cancelBody(received)
+      }, Math.max(1, timeoutMs))
+    })
+    const work = (async () => {
+      const res = await fetchMedia(url, opts)
+      received = res
+      if (expired) {
+        cancelBody(res)
+        throw new Error(SEEDER_UNAVAILABLE)
+      }
+      if (!res || res.status !== 200 || res.redirected === true) throw new Error(SEEDER_UNAVAILABLE)
+      return JSON.parse(await boundedIndexText(res, max))
+    })()
+    work.catch(() => {})
+    late.catch(() => {})
     let body
     try {
-      const res = await fetchMedia(url, { cache: 'no-store', credentials: 'omit', redirect: 'error', referrerPolicy: 'no-referrer', signal: ctl.signal })
-      if (!res || res.status !== 200 || res.redirected === true) throw new Error(SEEDER_UNAVAILABLE)
-      body = JSON.parse(await boundedIndexText(res, max))
+      body = await Promise.race([work, late])
     } catch {
       throw new Error(SEEDER_UNAVAILABLE)
     } finally {

@@ -10,8 +10,8 @@
 //   identity.status()   -> Promise<{ exists, publicKey, legacy, unlocked, synced,
 //                          webauthn, prf, hybrid, platform, signal (each
 //                          'yes'|'no'|'unknown'), rpId, rpIdError?,
-//                          passkeyKnown, credentialId, resumed, pending,
-//                          refused: [{ userId, code, cleaned, created }] }>
+//                          passkeyKnown, credentialId, resumed, confirmNeeded,
+//                          pending, refused: [{ userId, code, cleaned, created }] }>
 //   identity.unlock({ register = false, any = false, phone = false, check = false } = {})
 //                       -> Promise<{ publicKey, created, sessionSaved? } | { pending: true }>
 //                          | { wrapped: true, lookupId } | { check: true, publicKey, lookupId }
@@ -146,7 +146,13 @@
 // (MISMATCH otherwise). A PRF output handed back anyway is wiped unread;
 // nothing is installed, bound, saved or refused, and the session stays as
 // it was. It counts as a ceremony for LOCKED, and lock/signOut/reset/close
-// cancel it (CANCELLED).
+// cancel it (CANCELLED). The one thing a passed confirm() records is for an
+// unlock that came from the stored session (status().resumed): until a
+// confirm() passes on it, addPasskey() and makeRecoveryCode() reject CONFIRM
+// ('confirme com a passkey deste aparelho antes de continuar') and
+// status().confirmNeeded is true. A passkey sign-in in this open needs no
+// confirm(); the mark goes with the root (lock, signOut, reset, close, the
+// next install).
 //
 // The passkey enrolment: a passkey created here that becomes the identity
 // leaves its creation's attestation object (public: the credential id and
@@ -256,6 +262,7 @@ const SESSION_DB = 'varanda-session'
 const NO_BOUND_MESSAGE = 'nenhuma passkey ligada a esta sessão: entre de novo com a passkey'
 const RECOVERY_TTL_MS = 120000
 const LOCKED_MESSAGE = 'identidade bloqueada: entre com a passkey'
+const CONFIRM_FIRST_MESSAGE = 'confirme com a passkey deste aparelho antes de continuar'
 
 let current = null
 
@@ -462,6 +469,9 @@ function createIdentity (node, storage, sessionStore, idb) {
   let finishing = Promise.resolve() // the post-ceremony part (or the resume) in flight
   let busy = false
   let resumed = false // the current unlock came from the stored session
+  // A confirm() passed on that resumed unlock: only then may it make a
+  // recovery code or add a passkey. Dropped with the root.
+  let resumeConfirmed = false
   // A copy of the installed root (the PRF output the diary key derives from)
   // and its public key, held only while unlocked: recovery entries wrap it.
   let root = null
@@ -493,6 +503,7 @@ function createIdentity (node, storage, sessionStore, idb) {
     zero(root)
     root = null
     rootMember = null
+    resumeConfirmed = false
   }
 
   function dropAwaiting () {
@@ -736,6 +747,7 @@ function createIdentity (node, storage, sessionStore, idb) {
         await storage.writeJson(PASSKEY_ENROL_KEY, { v: 1, rpId, credentialId, publicKey, attestationObject }).catch(() => {})
       }
       resumed = fromSession === true
+      resumeConfirmed = false
       zero(root)
       root = new Uint8Array(prf)
       rootMember = publicKey
@@ -1458,8 +1470,17 @@ function createIdentity (node, storage, sessionStore, idb) {
     })
   }
 
+  // A new way into the account (an added passkey, a recovery code) from an
+  // unlock that came from the stored session needs the bound passkey first:
+  // -> an Error to reject with, or null.
+  function confirmFirst () {
+    return resumed && !resumeConfirmed ? codedError('CONFIRM', CONFIRM_FIRST_MESSAGE) : null
+  }
+
   function addPasskey ({ phone = false } = {}) {
     if (root === null) return Promise.reject(codedError('USAGE', LOCKED_MESSAGE))
+    const err = confirmFirst()
+    if (err !== null) return Promise.reject(err)
     return createWrapped('add', phone)
   }
 
@@ -1511,8 +1532,9 @@ function createIdentity (node, storage, sessionStore, idb) {
   // A fresh user verification with the bound passkey (the record read at
   // start), over the account service's nonce, for a step the stored session
   // alone must not authorize. It is a check only: nothing is derived,
-  // installed, bound, saved or refused, and `finishing` is left alone. A
-  // lock, signOut, reset or close meanwhile turns any answer into CANCELLED.
+  // installed, bound, saved or refused, and `finishing` is left alone; a pass
+  // only marks the current root as confirmed (confirmFirst). A lock,
+  // signOut, reset or close meanwhile turns any answer into CANCELLED.
   function confirm ({ challenge } = {}) {
     if (root === null) return Promise.reject(codedError('LOCKED', LOCKED_MESSAGE))
     let bytes
@@ -1531,6 +1553,7 @@ function createIdentity (node, storage, sessionStore, idb) {
     if (known === null) return Promise.reject(codedError('NONE', NO_BOUND_MESSAGE))
     const expected = known.credentialId
     const gen = generation
+    const checked = root
     busy = true
     let checking
     try {
@@ -1543,6 +1566,7 @@ function createIdentity (node, storage, sessionStore, idb) {
       if (result.credentialId !== expected) {
         throw codedError('MISMATCH', 'passkey não corresponde ao diário guardado')
       }
+      if (root === checked) resumeConfirmed = true
       return { ok: true, assertion: result.assertion }
     }, (failure) => {
       throw gen !== generation ? cancelled() : failure
@@ -1575,6 +1599,8 @@ function createIdentity (node, storage, sessionStore, idb) {
   // -> { code, lookupId, blob }: the code string exists only in this value.
   function makeRecoveryCode () {
     if (root === null) return Promise.reject(codedError('USAGE', LOCKED_MESSAGE))
+    const err = confirmFirst()
+    if (err !== null) return Promise.reject(err)
     if (busy) return Promise.reject(busyError())
     return local(async (gen) => {
       const secret = new Uint8Array(recovery.CODE_BYTES)
@@ -1605,6 +1631,7 @@ function createIdentity (node, storage, sessionStore, idb) {
       passkeyKnown: known !== null,
       credentialId: known !== null ? known.credentialId : null,
       resumed: resumed && stored.unlocked === true,
+      confirmNeeded: root !== null && resumed && !resumeConfirmed && stored.unlocked === true,
       pending: pending !== null || addPending !== null || intent !== null,
       refused: refused.map(({ userId, code, cleaned, created }) => ({ userId, code, cleaned, created }))
     }

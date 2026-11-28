@@ -8,6 +8,7 @@ const WORKFLOW = path.join(repoRoot, '.github/workflows/android-release.yml')
 const EAS_JSON = path.join(repoRoot, 'apps/app/eas.json')
 const EASIGNORE = path.join(repoRoot, '.easignore')
 const EAS_CLI_DIR = path.join(repoRoot, '.github/eas-cli')
+const { BUILD_STEP } = require('../../../scripts/android-release-track.js')
 
 // android-release.yml, checked with line and regex rules like deploy.test.js
 // (no YAML parser available). Comment lines are dropped so prose cannot
@@ -33,6 +34,8 @@ const supersede = block(/^ {2}supersede:\s*$/, /^ {2}\S/)
 const GUARD = "github\\.repository == 'Varanda-org\\/varanda' && github\\.ref == 'refs\\/heads\\/main' && vars\\.VARANDA_ANDROID_RELEASE == 'true'"
 // play also needs the supersede job's go (apps/cli/test/supersede.test.js).
 const GO = " && needs\\.supersede\\.outputs\\.go == 'true'"
+const steps = block(/^ {4}steps:\s*$/, /^ {4}\S/, job.split('\n')).split('\n').slice(1).join('\n').split(/\n(?= {6}- )/)
+const EAS = '"$GITHUB_WORKSPACE"/.github/eas-cli/node_modules/.bin/eas build --platform android --profile production '
 
 test('android-release.yml: actions pinned to the commits ci.yml uses', (t) => {
   const pins = {
@@ -79,7 +82,8 @@ test('android-release.yml: permissions, triggers, concurrency and the one job', 
   t.ok(new RegExp('^ {4}if:\\s*' + GUARD + GO + '\\s*$', 'm').test(job), 'play: the same guard plus the supersede go')
   t.ok(/^ {4}needs:\s*supersede\s*$/m.test(job), 'play needs supersede')
   t.ok(/^ {4}runs-on:\s*ubuntu-24\.04\s*$/m.test(job), 'runs-on ubuntu-24.04')
-  t.ok(/^ {4}timeout-minutes:\s*\d+\s*$/m.test(job), 'has a timeout')
+  // A production release waits for the EAS build and its submission.
+  t.ok(/^ {4}timeout-minutes:\s*180\s*$/m.test(job), 'timeout-minutes 180')
   t.ok(/^ {6}name:\s*google-play\s*$/m.test(job), 'uses the google-play environment')
 })
 
@@ -92,13 +96,17 @@ test('android-release.yml: install from lockfiles without scripts and the exact 
   t.ok(/^ {8}working-directory:\s*\.github\/eas-cli\s*\n {8}run: npm ci --ignore-scripts\s*$/m.test(job), 'eas-cli installed by npm ci in .github/eas-cli')
   t.absent(/\bnpm (install|i|add|exec|x)\b|\bnpx\b|--global\b|\s-g\b/.test(code), 'nothing installed outside a lockfile')
 
-  const builds = lines.filter((l) => /\beas build\b/.test(l))
-  t.is(builds.length, 1, 'one eas build')
-  const b = builds[0]
-  t.ok(/^\s+"\$GITHUB_WORKSPACE"\/\.github\/eas-cli\/node_modules\/\.bin\/eas build /.test(b), 'the eas of .github/eas-cli runs the build')
-  for (const flag of ['--platform android', '--profile production', '--auto-submit', '--non-interactive', '--no-wait']) {
-    t.ok(b.includes(flag), 'eas build has ' + flag)
-  }
+  // Two exact commands, chosen by the track step: production waits for the
+  // build and its submission, internal only queues them.
+  const builds = lines.filter((l) => /\beas build\b/.test(l)).map((l) => l.trim())
+  t.alike(builds, [
+    EAS + '--auto-submit-with-profile play-production --non-interactive',
+    EAS + '--auto-submit --non-interactive --no-wait'
+  ], 'the production and the internal eas build, nothing else')
+  const build = steps.find((st) => st.includes('eas build'))
+  t.ok(/^ {10}case "\$TRACK" in\s*\n {12}production\)\s*\n {14}"\$GITHUB_WORKSPACE"[^\n]*--auto-submit-with-profile play-production --non-interactive\s*\n {14};;\s*\n {12}internal\)\s*\n {14}"\$GITHUB_WORKSPACE"[^\n]*--auto-submit --non-interactive --no-wait\s*\n {14};;\s*\n {12}\*\)\s*\n {14}echo "::error::[^\n]*"\s*\n {14}exit 1\s*\n {14};;\s*\n {10}esac\s*$/m.test(build), 'production, internal, and any other track fails')
+  t.ok(/^ {10}TRACK:\s*\$\{\{ steps\.track\.outputs\.track \}\}\s*$/m.test(build), 'TRACK from the track step')
+  t.ok(build.indexOf('if [ -z "$EXPO_TOKEN" ]') < build.indexOf('case "$TRACK"'), 'EXPO_TOKEN checked before the build')
   t.absent(/eas (submit|update|workflow)/.test(code), 'no other eas command')
   t.ok(/^ {8}working-directory:\s*apps\/app\s*$/m.test(job), 'eas runs from apps/app')
   t.ok(/^ {10}DISABLE_EAS_ANALYTICS:\s*'1'\s*$/m.test(job), 'eas analytics off')
@@ -108,6 +116,22 @@ test('android-release.yml: install from lockfiles without scripts and the exact 
   // The same eas-cli as the iOS release: one lockfile to vet for both stores.
   const ios = fs.readFileSync(IOS_WORKFLOW, 'utf8')
   t.ok(/^ {8}working-directory:\s*\.github\/eas-cli\s*\n {8}run: npm ci --ignore-scripts\s*$/m.test(ios), 'ios-release.yml installs the same eas-cli')
+})
+
+test('android-release.yml: the track step runs before any install, without EXPO_TOKEN', (t) => {
+  const i = steps.findIndex((st) => /^ {8}id: track\s*$/m.test(st))
+  t.ok(i > 0, 'a track step')
+  const first = steps.findIndex((st) => /npm ci/.test(st))
+  t.ok(i < first, 'before the first npm ci')
+  const st = steps[i]
+  t.ok(/^ {8}run: node scripts\/android-release-track\.js\s*$/m.test(st), 'runs scripts/android-release-track.js')
+  t.ok(/^ {8}env:\s*\n {10}GH_TOKEN:\s*\$\{\{ github\.token \}\}\s*$/m.test(st), 'only the job token')
+  t.absent(/EXPO_TOKEN|secrets\./.test(st), 'no EXPO_TOKEN and no secret')
+  t.absent(/working-directory/.test(st), 'runs from the checkout root')
+
+  // Earlier runs count by this step name: the script and the workflow agree.
+  t.ok(steps.some((s) => new RegExp('^ {8}name: ' + BUILD_STEP + '\\s*$', 'm').test(s) && s.includes('eas build')), 'the build step is named ' + BUILD_STEP)
+  t.is(BUILD_STEP, 'Queue the build and its Google Play submission', 'the name earlier runs used')
 })
 
 test('android-release.yml: no npm cache in the job that holds EXPO_TOKEN', (t) => {
@@ -152,7 +176,6 @@ test('.github/eas-cli: one exact eas-cli, every package fixed by the lockfile', 
 
 test('android-release.yml: play checks again, after the approval, that no newer run exists', (t) => {
   // The shared script and its behaviour are in apps/cli/test/supersede.test.js.
-  const steps = block(/^ {4}steps:\s*$/, /^ {4}\S/, job.split('\n')).split('\n').slice(1).join('\n').split(/\n(?= {6}- )/)
   t.ok(/^ {6}- id: fresh\s*$/m.test(steps[0]), 'the first step is fresh')
   t.ok(steps.length > 1, 'steps after it')
   for (const s of steps.slice(1)) {
@@ -211,10 +234,12 @@ test('eas.json: the production build and submit profiles the workflow uses', (t)
 
   // Play takes app bundles only; versionCode stays with EAS, never in build.gradle.
   t.alike(prod.android, { buildType: 'app-bundle' }, 'production builds an app bundle, nothing else overridden')
-  // Rolled out on the internal track only: the google-play approval is the gate,
-  // and any other track stays a person's step in the Play Console.
-  // The service account key lives in EAS credentials, never in the repository.
+  // Every build rolls out on the internal track, and a version bump on the
+  // production track (scripts/android-release-track.js); the google-play
+  // approval is the gate. The service account key lives in EAS credentials,
+  // never in the repository.
   t.alike(eas.submit.production.android, { track: 'internal', releaseStatus: 'completed' }, 'internal track, completed, no key path')
+  t.alike(eas.submit['play-production'], { android: { track: 'production', releaseStatus: 'completed' } }, 'play-production: production track, completed, Android only, no key path')
   t.absent(fs.readFileSync(EAS_JSON, 'utf8').includes('serviceAccountKeyPath'), 'no serviceAccountKeyPath anywhere in eas.json')
 })
 
