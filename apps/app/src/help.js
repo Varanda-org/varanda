@@ -2,7 +2,7 @@
 // Keys match tab and setup-step ids so callers can use those ids directly.
 import { PEEK_RULE_TEXT } from './peek.js'
 import { SEARCH_HINT, SEARCH_MEMORY } from './topics.js'
-import { LIST_NOTE, LOSS_TEXT, UPDATED_APP_TEXT } from './recovery.js'
+import { KEPT_SESSION_TEXT, LIST_NOTE, LOSS_TEXT, UPDATED_APP_TEXT } from './recovery.js'
 import { DEVICES_NOTE } from './devices.js'
 import { BLOCK_TEXTS } from './memberBlocks.js'
 import { WALL_NOTE, WALL_PUBLIC } from './recadosView.js'
@@ -261,7 +261,7 @@ export const HELP = Object.freeze({
   }),
   passkeys: Object.freeze({
     title: 'Passkeys e recuperação',
-    paragraphs: Object.freeze([LOSS_TEXT, LIST_NOTE, UPDATED_APP_TEXT])
+    paragraphs: Object.freeze([LOSS_TEXT, LIST_NOTE, UPDATED_APP_TEXT, KEPT_SESSION_TEXT])
   }),
   recadosAjuste: Object.freeze({
     title: 'Quem pode deixar recado',

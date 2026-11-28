@@ -82,8 +82,31 @@ test('fixed texts: the expected sentences, pt-BR, no em dash', async (t) => {
   t.ok(/adicionar a nova/.test(r.CHANGE_TEXT) && /apagar a antiga/.test(r.CHANGE_TEXT) && /também sem internet, em qualquer aparelho/.test(r.CHANGE_TEXT) && /precisam da internet/.test(r.CHANGE_TEXT) && /não consegue invalidá-la/.test(r.CHANGE_TEXT))
   t.ok(/só agora/.test(r.CODE_ONCE_TEXT))
   t.ok(/fica com a conta para sempre/.test(r.CODE_ONCE_TEXT) && /não tira esse acesso/.test(r.CODE_ONCE_TEXT) && /crie uma conta nova/.test(r.CODE_ONCE_TEXT), 'a leaked code cannot be cancelled')
-  for (const k of ['CHANGE_TEXT', 'CODE_ONCE_TEXT', 'LOSS_TEXT', 'SERVICE_DOWN_TEXT', 'NOT_FOUND_TEXT']) {
+  t.is(r.KEPT_SESSION_TEXT, 'Quando o app abre com a sessão guardada, ele pede a passkey deste aparelho antes de criar um código de recuperação ou adicionar uma passkey.')
+  t.is(r.CONFIRMED_ADD_TEXT, 'Passkey confirmada. Toque de novo para adicionar a passkey.')
+  const { HELP } = await import('../src/help.js')
+  t.ok(HELP.passkeys.paragraphs.includes(r.KEPT_SESSION_TEXT), 'explained behind the (i)')
+  for (const k of ['CHANGE_TEXT', 'CODE_ONCE_TEXT', 'LOSS_TEXT', 'SERVICE_DOWN_TEXT', 'NOT_FOUND_TEXT', 'KEPT_SESSION_TEXT', 'CONFIRMED_ADD_TEXT']) {
     t.ok(typeof r[k] === 'string' && r[k].length > 0, k)
     t.absent(r[k].includes('\u2014'), k + ' has no em dash')
   }
+})
+
+test('confirmIfNeeded: a kept session confirms at once, before any await; otherwise nothing runs', async (t) => {
+  const { confirmIfNeeded } = await load()
+  let calls = 0
+  const confirm = () => { calls++; return Promise.resolve({ ok: true, assertion: {} }) }
+  for (const status of [null, {}, { unlocked: true, resumed: true }, { unlocked: true, resumed: true, confirmNeeded: false }]) {
+    t.is(await confirmIfNeeded({ status, confirm }), false)
+  }
+  t.is(calls, 0, 'no ceremony when none is needed')
+
+  const run = confirmIfNeeded({ status: { unlocked: true, resumed: true, confirmNeeded: true }, confirm })
+  t.is(calls, 1, 'called synchronously, inside the press')
+  t.is(await run, true)
+
+  const cancelled = Object.assign(new Error('cancelada'), { code: 'CANCELLED' })
+  t.is((await confirmIfNeeded({ status: { confirmNeeded: true }, confirm: () => Promise.reject(cancelled) }).catch((e) => e)), cancelled, 'a cancelled confirm rejects')
+  const thrown = new Error('sem passkey')
+  t.is((await confirmIfNeeded({ status: { confirmNeeded: true }, confirm: () => { throw thrown } }).catch((e) => e)), thrown, 'a synchronous throw rejects')
 })

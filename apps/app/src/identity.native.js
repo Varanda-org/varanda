@@ -91,6 +91,8 @@ const RECOVERY_UNDONE_TEXT = 'não deu para concluir a recuperação: entre com 
 // packages/web-member/web/node.js LOCKED_MESSAGE.
 const LOCKED_TEXT = 'identidade bloqueada: entre com a passkey'
 const BUSY_TEXT = 'outra entrada com a passkey em andamento'
+// packages/web-member/web/node.js CONFIRM_FIRST_MESSAGE.
+const CONFIRM_FIRST_TEXT = 'confirme com a passkey deste aparelho antes de continuar'
 const RECOVERY_MS = 120 * 1000
 
 // A timer that never keeps a process (the tests) alive.
@@ -225,6 +227,10 @@ export function createNativeIdentity ({ request, rpId: rpIdOf, passkey = Passkey
   // { credentialId, userId } of the last install of this run: a passkey the
   // worklet bound even when its status was read before.
   let installedCred = null
+  // A confirm() passed since the last install: an unlock that came from the
+  // stored session (identity.status resumed) makes a recovery code or adds a
+  // passkey only then. Dropped by every install, lock, signOut and reset.
+  let resumeConfirmed = false
 
   function dropAwaiting () {
     awaiting = null
@@ -423,6 +429,7 @@ export function createNativeIdentity ({ request, rpId: rpIdOf, passkey = Passkey
     let installed = false
     let done = false
     const hex = prfBytes !== null ? toHex(prfBytes) : prfHex
+    resumeConfirmed = false
     try {
       if (gen !== generation) throw cancelled()
       let result
@@ -1049,12 +1056,22 @@ export function createNativeIdentity ({ request, rpId: rpIdOf, passkey = Passkey
     }
   }
 
+  // A new way into the account (an added passkey, a recovery code) from an
+  // unlock that came from the stored session needs a confirm() first.
+  async function confirmFirst () {
+    const st = await request('identity.status')
+    if (st && st.unlocked === true && st.resumed === true && !resumeConfirmed) {
+      throw codedError('CONFIRM', CONFIRM_FIRST_TEXT)
+    }
+  }
+
   // A second passkey for this account, while unlocked: { credentialId,
   // userId, lookupId, blob, attestationObject? } for the app to register, or
   // { pending: true } (complete() then returns the same shape).
   async function addPasskey () {
     await resuming
     await loadLocal(rpIdOf())
+    await confirmFirst()
     const rpId = begin()
     const gen = generation
     try {
@@ -1122,6 +1139,8 @@ export function createNativeIdentity ({ request, rpId: rpIdOf, passkey = Passkey
   // A recovery code for this account, while unlocked: { lookupId, blob, code }.
   // The code string exists only in this return value.
   async function makeRecoveryCode () {
+    await resuming
+    await confirmFirst()
     const res = await request('identity.recoveryWrap', { kind: 'code' })
     return { code: res.code, lookupId: res.lookupId, blob: res.blob }
   }
@@ -1167,6 +1186,7 @@ export function createNativeIdentity ({ request, rpId: rpIdOf, passkey = Passkey
       const credentialId = credentialIdOf(response)
       if (!userVerifiedOf(response)) throw passkeyError('WEBAUTHN')
       if (credentialId !== bound) throw codedError('MISMATCH', MISMATCH_TEXT)
+      resumeConfirmed = true
       return { ok: true, assertion: assertionOf(response) }
     } catch (err) {
       if (gen !== generation) throw cancelled()
@@ -1275,6 +1295,7 @@ export function createNativeIdentity ({ request, rpId: rpIdOf, passkey = Passkey
     const st = await request('identity.status')
     return {
       ...st,
+      confirmNeeded: !!st && st.unlocked === true && st.resumed === true && !resumeConfirmed,
       webauthn: available() && typeof rpId === 'string',
       prf: 'unknown',
       hybrid: 'unknown',
@@ -1295,6 +1316,7 @@ export function createNativeIdentity ({ request, rpId: rpIdOf, passkey = Passkey
   function lock () {
     invalidate()
     dropRecovery()
+    resumeConfirmed = false
     return request('identity.clear', { keepMedia: true })
   }
 
@@ -1303,6 +1325,7 @@ export function createNativeIdentity ({ request, rpId: rpIdOf, passkey = Passkey
   async function signOut () {
     invalidate()
     dropRecovery()
+    resumeConfirmed = false
     await resuming
     // A post-ceremony part in flight may still save: let it settle first.
     await finishing
@@ -1350,6 +1373,7 @@ export function createNativeIdentity ({ request, rpId: rpIdOf, passkey = Passkey
     }
     invalidate()
     dropRecovery()
+    resumeConfirmed = false
     installedCred = null
     pendingReg = null
     intentReg = null

@@ -69,6 +69,22 @@ test('Adicionar passkey calls addPasskey in the press, before any await', (t) =>
   t.ok(code.includes("<Btn label='Adicionar passkey' onPress={() => onAdd(false)}"))
 })
 
+test('a kept session confirms with the passkey first, each ceremony in its own press', (t) => {
+  const add = body(code, 'const onAdd = (change = false) => {')
+  const gate = add.indexOf('if (status !== null && status.confirmNeeded === true) return confirmBeforeAdd()')
+  t.ok(gate > 0 && gate < add.indexOf('passkey.addPasskey()'), 'Adicionar confirms instead of creating while confirmNeeded')
+  const before = body(code, 'const confirmBeforeAdd = () => {')
+  t.ok(before.indexOf('confirmIfNeeded({ status, confirm: () => passkey.confirm() })') > 0, 'the confirm is the first call')
+  t.is(awaitAt(before), -1, 'nothing is awaited before it')
+  t.absent(before.includes('addPasskey'), 'no creation chained after it')
+  t.ok(before.includes('setNote(CONFIRMED_ADD_TEXT)') && before.includes('passkey.refresh()'), 'the next press adds')
+  t.absent(before.includes('setConfirmChange'), 'the change confirmation stays open for that press')
+  const make = body(code, 'const onCode = () => {')
+  const confirming = make.indexOf('const confirming = confirmIfNeeded({ status, confirm: () => passkey.confirm() })')
+  t.ok(confirming > 0 && confirming < awaitAt(make), 'the code confirms inside the press')
+  t.ok(make.indexOf('await confirming') < make.indexOf('passkey.makeRecoveryCode()'), 'and only then makes the code')
+})
+
 test('Trocar shows CHANGE_TEXT first and binds only after a successful put', (t) => {
   t.ok(code.includes("<Btn label='Trocar passkey' secondary onPress={() => setConfirmChange(true)}"), 'the first press only opens the text')
   t.ok(code.includes('<Notice>{CHANGE_TEXT}</Notice>'))

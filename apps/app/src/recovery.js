@@ -13,6 +13,24 @@ export const LIST_NOTE = 'A passkey com que a conta foi criada não aparece na l
 export const UPDATED_APP_TEXT = 'Use a passkey nova só com o app atualizado: uma versão antiga do Varanda abre com ela uma conta vazia, separada da sua.'
 export const SERVICE_DOWN_TEXT = 'não foi possível conferir a passkey com o serviço de conta; tente de novo'
 export const NOT_FOUND_TEXT = 'esta passkey ou este código não está ligado a uma conta neste endereço'
+export const KEPT_SESSION_TEXT = 'Quando o app abre com a sessão guardada, ele pede a passkey deste aparelho antes de criar um código de recuperação ou adicionar uma passkey.'
+export const CONFIRMED_ADD_TEXT = 'Passkey confirmada. Toque de novo para adicionar a passkey.'
+
+// An unlock from the stored session (status.confirmNeeded, docs/rpc.md)
+// confirms with the bound passkey before a recovery code or an added
+// passkey. confirm() is called at once, before any await, so its ceremony
+// keeps the press. -> true once confirmed now, false when none was needed; a
+// failed or cancelled confirm rejects.
+export function confirmIfNeeded ({ status, confirm }) {
+  if (!status || status.confirmNeeded !== true) return Promise.resolve(false)
+  let checking
+  try {
+    checking = confirm()
+  } catch (err) {
+    checking = Promise.reject(err)
+  }
+  return Promise.resolve(checking).then(() => true)
+}
 
 async function signed ({ request, account, member, params }) {
   const { nonce } = await account.recoveryStart({ member })
