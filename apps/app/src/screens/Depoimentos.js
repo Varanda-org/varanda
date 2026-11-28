@@ -44,7 +44,7 @@ import { relativeTime } from '../format'
 import { diaryPeekSlots } from '../engagement'
 import { whoOf } from '../who'
 import { refusalOf } from '../wordCheck'
-import { ConfirmStack, ErrorText, Label, Soft, UNCERTAIN, errorText, useBottomPad, useNow } from '../ui'
+import { ConfirmStack, ErrorText, Label, Soft, UNCERTAIN, errorText, useBottomPad, useVisibleNow } from '../ui'
 import { Icon } from '../ui/Icon'
 import { MoreButton } from '../ui/MoreButton'
 import { Pill } from '../ui/Pill'
@@ -723,7 +723,7 @@ export function useTestimonialTab ({ data, own, ownKey, ownerName, canWrite, onO
   const { colors } = useTheme()
   const names = useNames()
   const { request } = useNode()
-  const now = useNow(60000)
+  const now = useVisibleNow(60000)
   const [removing, setRemoving] = useState(null)
   const [retracting, setRetracting] = useState(null)
   const enabled = !!data && data.enabled === true
@@ -836,7 +836,7 @@ export default function Depoimentos ({ entry, ownKey, onBack, onOpenMember, onRe
   const node = useNode()
   const { request } = node
   const names = useNames()
-  const now = useNow(60000)
+  const now = useVisibleNow(60000)
   const bottomPad = useBottomPad()
   const owner = entry.key
   const own = typeof ownKey === 'string' && ownKey.toLowerCase() === owner

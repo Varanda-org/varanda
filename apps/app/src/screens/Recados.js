@@ -25,7 +25,7 @@ import {
   replyDraft, sendFailed, sendSucceeded, setText
 } from '../scraps'
 import { refusalOf } from '../wordCheck'
-import { ErrorText, Page, Soft, errorText, useBottomPad, useNow } from '../ui'
+import { ErrorText, Page, Soft, errorText, useBottomPad, useVisibleNow } from '../ui'
 import { Divider } from '../ui/Divider'
 import { HelpNote } from '../ui/Help'
 import { HELP } from '../help'
@@ -119,7 +119,7 @@ export default function Recados ({ entry, ownKey, onBack, onOpenMember, onReport
   const hosted = node.hosted === true
   const names = useNames()
   const blocks = useBlocks()
-  const now = useNow(60000)
+  const now = useVisibleNow(60000)
   const bottomPad = useBottomPad()
   const blockedRef = useRef(blocks.has)
   blockedRef.current = blocks.has

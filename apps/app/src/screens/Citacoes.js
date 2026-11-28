@@ -20,7 +20,7 @@ import { SEEDER_DOWN, errorFor } from '../engagers'
 import { relativeTime } from '../format'
 import { END_TEXT, QUOTES_TITLE, confirmQuotes, countLabel, listView, notesOf } from '../quotes'
 import { whoOf } from '../who'
-import { Soft, errorText, useBottomPad, useNow } from '../ui'
+import { Soft, errorText, useBottomPad, useVisibleNow } from '../ui'
 import { Avatar } from '../ui/Avatar'
 import { OfflineNote } from '../ui/OfflineNote'
 import { RefreshableList } from '../ui/RefreshableList'
@@ -66,7 +66,7 @@ export default function Citacoes ({ entry, onBack, onOpenThread }) {
   const blocks = useBlocks()
   const names = useNames()
   const bottomPad = useBottomPad()
-  const now = useNow(60000)
+  const now = useVisibleNow(60000)
   const focal = entry.key
   const hosted = node.hosted === true
   const online = node.online

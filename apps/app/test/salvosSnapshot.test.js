@@ -119,6 +119,7 @@ async function harness (options = {}) {
     pagesOn: () => true,
     useBottomPad: () => 0,
     useNow: () => Date.now(),
+    useVisibleNow: () => Date.now(),
     memberSnapshotBinding,
     sameSnapshotBinding,
     savedRowAuthors,

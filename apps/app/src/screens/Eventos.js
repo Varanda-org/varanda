@@ -20,7 +20,7 @@ import { fetchEvents } from '../indexClient'
 import { eventRow, splitEvents } from '../events'
 import { planPeeks } from '../thread'
 import { whoOf } from '../who'
-import { ErrorText, Soft, errorText, useNow } from '../ui'
+import { ErrorText, Soft, errorText, useVisibleNow } from '../ui'
 import { EventCard } from '../ui/EventCard'
 import { Pill } from '../ui/Pill'
 import { RefreshableList } from '../ui/RefreshableList'
@@ -48,7 +48,7 @@ export default function Eventos ({ entry, onBack, onOpenThread, onToast }) {
   const acting = useActing()
   const asPage = pageMode({ acting, on: pagesOn({ hosted, accountOrigin: node.accountOrigin }) })
   const pageKey = asPage.page ? asPage.key : null
-  const now = useNow(60 * 1000)
+  const now = useVisibleNow(60 * 1000)
   const key = entry && typeof entry.key === 'string' && HEX64.test(entry.key) ? entry.key : null
   const groups = entry && entry.params && Array.isArray(entry.params.groups)
     ? entry.params.groups.filter((g) => typeof g === 'string' && HEX64.test(g)).slice(0, MAX_GROUPS)

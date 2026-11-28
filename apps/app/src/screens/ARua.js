@@ -66,7 +66,7 @@ import { label as actingLabel } from '../actingAs'
 import { pagesFeedKeys, pagesFollows } from '../pages'
 import { revokeDeletedMedia } from '../media/cache'
 import { HELP } from '../help'
-import { Soft, errorText, useBottomPad, useNow } from '../ui'
+import { Soft, errorText, useBottomPad, useNow, useVisibleNow } from '../ui'
 import { HelpButton, HelpNote } from '../ui/Help'
 import { Icon } from '../ui/Icon'
 import { PostRow } from '../ui/PostRow'
@@ -2006,7 +2006,7 @@ function PageARua ({ active, refresh, acting, onReply, onReport, ownKey, scrollT
   const styles = useStyles(makeStyles)
   const node = useNode()
   const names = useNames()
-  const now = useNow(60000)
+  const now = useVisibleNow(60000)
   // The floating publish button sits over the list's end: clear it too.
   const bottomPad = useBottomPad() + layout.fabSize
   const visibleRangeRef = useRef(null)
@@ -2273,7 +2273,7 @@ function MemberARua ({ active, refresh, onReply, onReport, ownKey, followCount, 
   // run flags, so the rest of the app does not re-render on every download.
   const signals = useSyncSignals()
   const names = useNames()
-  const now = useNow(60000)
+  const now = useVisibleNow(60000)
   // The floating publish button sits over the list's end: clear it too.
   const bottomPad = useBottomPad() + layout.fabSize
   const blocks = useBlocks()

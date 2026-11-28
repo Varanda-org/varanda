@@ -87,7 +87,7 @@ test('a pending transfer offer expires on screen without a parent render', (t) =
   // App.js memoizes its screens, so a parent render no longer refreshes a
   // Date.now() read during render: the screen ticks on its own.
   const src = fs.readFileSync(path.join(__dirname, '../src/screens/PaginaAjustes.js'), 'utf8')
-  t.ok(src.includes('const now = useNow(60000)'), 'the screen has its own clock')
+  t.ok(src.includes('const now = useVisibleNow(60000)'), 'the screen has its own clock')
   t.ok(src.includes('Date.parse(status.offer.exp) > now'), 'offerPending compares with that clock')
 })
 

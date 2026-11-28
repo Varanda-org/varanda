@@ -29,7 +29,7 @@ import {
   END_TEXT, FAILED_TEXT, LOADING_TEXT, MAX_IN_FLIGHT, SAVED_TITLE, UNAVAILABLE_TEXT, UNCHECKED_TEXT, UNSAVE_LABEL,
   buildRows, planLoads, refKey, unsaveNotice, viewOf
 } from '../savedView'
-import { Soft, useBottomPad, useNow } from '../ui'
+import { Soft, useBottomPad, useVisibleNow } from '../ui'
 import { OfflineNote } from '../ui/OfflineNote'
 import { PostRow } from '../ui/PostRow'
 import { PostSheetProvider } from '../ui/PostSheetHost'
@@ -172,7 +172,7 @@ function SalvosList ({ onBack, onOpenThread, onOpenMember, onToast }) {
   const seedBinding = useRef(binding)
   const seedGeneration = useRef(cacheGeneration())
   const bottomPad = useBottomPad()
-  const now = useNow(60000)
+  const now = useVisibleNow(60000)
   const hosted = node.hosted === true
   const online = node.online
   const { request } = node

@@ -13,7 +13,7 @@ import { NOT_HOSTED } from '../pessoas'
 import { DMS_OFF_NOTICE } from '../visits'
 import { whoOf } from '../who'
 import { EMPTY_BODY, EMPTY_TITLE, LOAD_FAILED, OFF_BODY, OFF_TITLE, VISITAS_TITLE, rowsOf, viewOf } from '../visitasView'
-import { Soft, useBottomPad, useNow } from '../ui'
+import { Soft, useBottomPad, useVisibleNow } from '../ui'
 import { Avatar } from '../ui/Avatar'
 import { OfflineNote } from '../ui/OfflineNote'
 import { RefreshableList } from '../ui/RefreshableList'
@@ -51,7 +51,7 @@ export default function Visitas ({ active = true, onBack, onOpenMember }) {
   const names = useNames()
   const { profileOf, resolveMany } = names
   const bottom = useBottomPad()
-  const now = useNow(60000)
+  const now = useVisibleNow(60000)
   const [data, setData] = useState({ list: null, state: null, failed: false, dmsOff: false })
 
   const load = useCallback(async () => {
