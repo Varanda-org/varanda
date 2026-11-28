@@ -73,7 +73,7 @@ import { shareNav } from '../shareNav'
 import {
   AS_PAGE_LABEL, DEVICE_APPROVAL_TEXT, DEVICE_JOIN_LABEL, DEVICE_JOIN_TEXT, DEVICE_WAIT_TEXT,
   EMPTY_PAGES, OWN_LABEL, PAGE_GROUP_LOADING_TEXT, PAGE_NO_KEY_TEXT, PAGE_JOIN_LABEL, PAGE_LEAVE_LABEL, PAGE_REKEYING_TEXT, PAGE_SEAL_AGAIN_LABEL, REKEY_PENDING_LABEL,
-  applyPage, mergeNewest, reloadDone, reloadWalks, can, canWriteHere, communitySlots, groupSlots, reserveReachedAny, reserveText, slotRefusal, needsReserveConfirm, itemsOf, knownVisibility, membersLabel, needsDeviceJoin, pageCan, pageGroupHideOp, pageGroupPostOp, pageGroupReactOp, pagePostVisibility, postAsPage, readAsPage, pageCommunityToEnter, pageCommunities, pageGroupErrorText, groupNameText, isStandaloneInfo, nextLookup, outsideAbout, outsideNote, pageMode, pageRoleLabel, pageRoleOf, reconcile, roleLabel, roleOf, sealedLabel, visibilityLabel
+  applyPage, mergeNewest, reloadDone, reloadWalks, can, canWriteHere, communitySlots, groupSlots, reserveReachedAny, reserveText, slotRefusal, needsReserveConfirm, itemsOf, knownVisibility, membersLabel, needsDeviceJoin, pageCan, pageGroupHideOp, pageGroupPostOp, pageGroupReactOp, pagePostVisibility, postAsPage, readAsPage, readMarks, pageCommunityToEnter, pageCommunities, pageGroupErrorText, groupNameText, isStandaloneInfo, nextLookup, outsideAbout, outsideNote, pageMode, pageRoleLabel, pageRoleOf, reconcile, roleLabel, roleOf, sealedLabel, visibilityLabel
 } from '../groups'
 import { Btn, ConfirmStack, ErrorText, Label, Notice, Soft, errorText, useAction, useNow } from '../ui'
 import { useStyles, useTheme } from '../ui/ThemeProvider'
@@ -425,6 +425,9 @@ function GrupoScreen ({ group, onBack, onOpenCommunity, onOpenMember, onMessage,
 
   const infoRef = useRef(info)
   infoRef.current = info
+  // Written from the group.info answer before the read. The render that
+  // started that load still has forumOn false, so the read cannot ask it.
+  const marksRef = useRef(false)
   const role = asPage.page ? pageRole : roleOf(info, ownKey)
   // group-read answers for a page that is not a member too (public groups).
   const reader = asPage.page ? loadedAt !== null && loadError === '' : READERS.includes(role)
@@ -575,7 +578,7 @@ function GrupoScreen ({ group, onBack, onOpenCommunity, onOpenMember, onMessage,
     const context = reactionContextRef.current
     const started = ++context.read
     const op = before ? { group, before } : { group }
-    if (forumOn && !asPage.page) op.marks = true
+    if (marksRef.current && !asPage.page) op.marks = true
     if (!asPage.page) {
       const read = await request('group.read', op)
       context.readStarts.set(read, started)
@@ -598,7 +601,7 @@ function GrupoScreen ({ group, onBack, onOpenCommunity, onOpenMember, onMessage,
     setPageVisNote(note)
     context.readStarts.set(read, started)
     return read
-  }, [request, group, node, asPage.page, asPage.key, forumOn])
+  }, [request, group, node, asPage.page, asPage.key])
   const pageVisNow = () => (pageVisRef.current.id === asPage.key + ':' + group ? pageVisRef.current.value : null)
 
   // The older pages of a reload, re-read into a local copy that replaces the
@@ -671,6 +674,9 @@ function GrupoScreen ({ group, onBack, onOpenCommunity, onOpenMember, onMessage,
   // post and a message that lands after the paint stays unread. group.seen emits nothing,
   // and a lost answer may have written it, so the caller hears of every
   // attempt, even after a quick back. No cut-off: nothing is sent or told.
+  // A read that painted without marks (info failed, then arrived) still
+  // gets one marked pass. A read that already asked sets this and skips it.
+  const markedOnce = useRef(false)
   const markSeen = useCallback(async () => {
     // A cached paint is not a read: nothing is marked before a live one.
     if (!liveRef.current) return
@@ -710,6 +716,11 @@ function GrupoScreen ({ group, onBack, onOpenCommunity, onOpenMember, onMessage,
     // A failed info read keeps the last known info and transcript: only a
     // role that really changed clears the messages.
     const value = fresh || infoRef.current
+    // Same bit as the effect's guard: a public answer marks this read, and
+    // does not start the second pass that was waiting on forumOn.
+    const marks = readMarks({ hosted, page: asPage.page, info: value })
+    marksRef.current = marks
+    markedOnce.current = marks
     const r = roleOf(value, ownKey)
     if (READERS.includes(r)) {
       try {
@@ -730,14 +741,11 @@ function GrupoScreen ({ group, onBack, onOpenCommunity, onOpenMember, onMessage,
     setLoadedAt(Date.now())
     setLoading(false)
     setRefreshing(false)
-  }, [open, loadInfo, readNewest, ownKey, loadedAt, asPage.page, forgetGroup])
+  }, [open, loadInfo, readNewest, ownKey, loadedAt, asPage.page, forgetGroup, hosted])
 
   const loadRef = useRef(load)
   loadRef.current = load
 
-  // The first read may precede group.info: read again, with marks, once the
-  // group is known to be public.
-  const markedOnce = useRef(false)
   useEffect(() => {
     if (!forumOn || asPage.page || markedOnce.current) return
     markedOnce.current = true

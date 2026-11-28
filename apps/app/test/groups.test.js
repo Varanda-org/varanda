@@ -853,6 +853,22 @@ test('reconcile: create without community needs one new own creator row', async 
   t.is(reconcile({ action: 'create', community: null }, view([])), 'unknown')
 })
 
+test('readMarks: hosted member read of a public group only', async (t) => {
+  const { readMarks } = await load()
+  const pub = { visibility: 'public', role: 'member' }
+  const rows = [
+    [{ hosted: true, page: false, info: pub }, true, 'public hosted member'],
+    [{ hosted: true, page: false, info: { visibility: 'public' } }, true, 'visibility is enough'],
+    [{ hosted: true, page: false, info: { visibility: 'private', role: 'member' } }, false, 'private'],
+    [{ hosted: true, page: false, info: { role: 'member' } }, false, 'visibility missing'],
+    [{ hosted: true, page: false, info: null }, false, 'info not here yet'],
+    [{ hosted: true, page: true, info: pub }, false, 'a page read never asks'],
+    [{ hosted: false, page: false, info: pub }, false, 'not the hosted node'],
+    [{ hosted: true, page: false, info: { visibility: 'Public' } }, false, 'exact visibility']
+  ]
+  for (const [input, expected, label] of rows) t.is(readMarks(input), expected, label)
+})
+
 test('isStandaloneInfo: community null, not orphan, not pending', async (t) => {
   const { isStandaloneInfo } = await load()
   t.is(isStandaloneInfo({ community: null, state: 'member', role: 'member' }), true)
