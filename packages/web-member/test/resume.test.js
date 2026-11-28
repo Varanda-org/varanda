@@ -174,7 +174,7 @@ test('the stored session: resume without a passkey, lock keeps it, signOut and r
     const setKeyPair = node.setKeyPair
     node.setKeyPair = (pair, extra) => {
       const media = extra && extra.media ? extra.media : null
-      pairs.push({ identity: hex(pair.publicKey), media: media ? hex(media.publicKey) : null, mediaSecret: media ? media.secretKey.length : 0 })
+      pairs.push({ identity: hex(pair.publicKey), media: media ? hex(media.publicKey) : null, mediaSecret: media ? media.secretKey.length : 0, fresh: !!extra && extra.fresh === true })
       return setKeyPair(pair, extra)
     }
     node.mediaUpload = (args) => {
@@ -238,7 +238,7 @@ test('the stored session: resume without a passkey, lock keeps it, signOut and r
   t.ok(/^[0-9a-f]{64}$/.test(device.nonce))
   const nonce = device.nonce
   const media = hex((await mediaKeyPairFromPrf(new Uint8Array(FIXED32), new Uint8Array(b4a.from(nonce, 'hex')))).publicKey)
-  t.alike(pairs[pairs.length - 1], { identity: key, media, mediaSecret: 64 }, 'setKeyPair gets the identity and the media pair')
+  t.alike(pairs[pairs.length - 1], { identity: key, media, mediaSecret: 64, fresh: true }, 'setKeyPair gets the identity, the media pair and fresh after a ceremony')
   t.not(media, key, 'the media key is not the identity key')
   let web = await connectClient(h, { timeoutMs: 60000 })
   t.is((await web.request('identity.create')).publicKey, key)
@@ -254,7 +254,7 @@ test('the stored session: resume without a passkey, lock keeps it, signOut and r
   t.is(status.resumed, true)
   t.is(status.publicKey, key)
   t.is((await kvValue('mediaDevice')).nonce, nonce, 'the media nonce is stable')
-  t.alike(pairs[pairs.length - 1], { identity: key, media, mediaSecret: 64 }, 'the same media key on resume')
+  t.alike(pairs[pairs.length - 1], { identity: key, media, mediaSecret: 64, fresh: false }, 'the same media key on resume, not fresh')
   web = await connectClient(h, { timeoutMs: 60000 })
   t.alike(await web.request('post.create', { text: 'depois de recarregar' }), { seq: 1, ref: key + ':1' }, 'a write after the resume')
   // One stored message row: a folder op is filed locally before anything is sent.

@@ -697,8 +697,10 @@ function createIdentity (node, storage, sessionStore, idb) {
         throw mismatch(before)
       }
       // setKeyPair copies both pairs and the PRF (group writer keys derive
-      // from it) synchronously: the local copies are zeroed below.
-      const setting = node.setKeyPair(kp, { media, prf })
+      // from it) synchronously: the local copies are zeroed below. `fresh`
+      // (a ceremony, not the stored session) lets a disconnected device run
+      // device.reconnect.
+      const setting = node.setKeyPair(kp, { media, prf, fresh: fromSession !== true })
       zeroPair(kp)
       zeroPair(media)
       installed = true
