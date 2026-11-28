@@ -1160,6 +1160,34 @@ test('deploy.sh: VARANDA_ANDROID_STORE_BUILD publishes app-release.json in the s
   t.ok(fs.existsSync(path.join(wk, 'assetlinks.json')), 'assetlinks.json kept')
 })
 
+// Bash ranges follow the locale: under glibc's en_US.UTF-8 and pt_BR.UTF-8,
+// [0-9] also matches digits of other scripts, while C.UTF-8 (the CI default)
+// does not. The checks run under the first locale here that shows it.
+test('well-known.sh refuses digits of other scripts whatever the locale', (t) => {
+  if (!hasBash(t)) return
+  const loose = ['en_US.UTF-8', 'pt_BR.UTF-8'].find((l) =>
+    spawnSync('bash', ['-c', '[[ ١ =~ ^[0-9]$ ]]'], { env: { ...process.env, LC_ALL: l } }).status === 0)
+  if (loose === undefined) {
+    t.comment('no locale where [0-9] matches other digits: skipping')
+    return
+  }
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'varanda-locale-'))
+  t.teardown(() => fs.rmSync(dir, { recursive: true, force: true }))
+  const envFile = path.join(dir, '.env')
+  const cases = [
+    ['VARANDA_ANDROID_STORE_BUILD', '١٢'],
+    ['VARANDA_ANDROID_CERT_SHA256', '١A' + FAKE_CERT.slice(2)],
+    ['VARANDA_IOS_APP_ID', 'ABCDE1234١.app.varanda']
+  ]
+  for (const [name, value] of cases) {
+    fs.writeFileSync(envFile, name + '=' + value + '\n')
+    const r = spawnSync('bash', ['-c', 'set -Eeuo pipefail\nlog() { printf "%s\\n" "$*" >&2; }\n' + SOURCE_WELL_KNOWN +
+      'ler_associacoes ' + JSON.stringify(envFile) + '\n'], { encoding: 'utf8', env: { ...process.env, LC_ALL: loose } })
+    t.is(r.status, 1, name + ' refused under ' + loose)
+    t.ok(r.stderr.includes(name + ' inválido em deploy/seeder/.env'), name + ': names the variable')
+  }
+})
+
 // The same all-or-nothing rule as the associations, on the already-deployed
 // path that applies an .env change without a new commit.
 test('deploy.sh: a failing app-release.json write leaves every published file as it was', (t) => {
