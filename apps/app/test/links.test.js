@@ -524,3 +524,127 @@ test('textSegments: the failure fallback keeps the tag key when hashtags is on',
   t.alike(on, [{ text: 'oi #ceu', username: null, href: null, tag: null }])
   t.alike(off, [{ text: 'oi @ana', username: null, href: null }], 'the default output has no tag key')
 })
+
+// Compiles links.js as a plain function, so a test can put back the old order
+// or count calls to the internal poisoned() without a test-only export.
+function compileLinks (findTags, edit, calls = []) {
+  let src = fs.readFileSync(path.join(__dirname, '../src/links.js'), 'utf8')
+  const replace = (from, to) => {
+    if (!src.includes(from)) throw new Error('links.js no longer contains: ' + from)
+    src = src.replace(from, to)
+  }
+  replace("import rpc from '@varanda/rpc'\n", '')
+  replace("import { findTags } from './hashtags.js'\n", '')
+  src = src.replace(/^export /gm, '')
+  if (edit) edit(replace)
+  src += '\nreturn { findLinks, hasLink, textSegments, poisoned }\n'
+  return new Function('rpc', 'findTags', '__calls', src)(require('@varanda/rpc'), findTags, calls) // eslint-disable-line no-new-func
+}
+
+function seeded (seed) {
+  let s = seed >>> 0
+  return () => {
+    s = (s * 1664525 + 1013904223) >>> 0
+    return s / 4294967296
+  }
+}
+
+const PREFIXES = ['', '(', '«', '“', '¡', '😀', '1️⃣', 'a', '_', 'א', '​', '﻿', '‮', '⁦', '‎', '‍', '­', ' ', '️']
+const STARTS = ['', 'http://', 'https://', 'HTTP://', 'hTtPs://', 'www.', 'WWW.', 'wWw.', 'http:/', 'htp://', 'ww.', 'https:', 'ftp://']
+const BODIES = [
+  'a.com', 'exemplo.com.br/x?y=1#z', 'palavra', 'fim.', 'a.b', 'évian.fr', 'a.com/ç', 'a.com/日本',
+  'a​.com', 'a.com‮evil', 'a.com/x‍', 'a.com/😀', 'a.com/א', 'x'.repeat(3000),
+  'a.com/' + 'y'.repeat(2100), 'a.com:8080/p', 'u@a.com', '1.2.3.4', '01.2.3.4', 'a.com\\x', 'a.com/\ud800',
+  '@ana', '#tag', 'a.com/(x)', 'a.com))', 'ação', 'a.com .b.com', 'a.com/\u0085', 'a.com‏'
+]
+const SUFFIXES = ['', '.', ')', '!?', '…', '”', '​', '️', '😀', '⃣', '\u0085', '­']
+const SEPARATORS = [' ', '\n', '\t', ' ', '　', '�', '\r\n', '  ']
+
+// Every prefix, start and body, with the suffixes in rotation, plus every
+// suffix on one short body, keeps the corpus wide without the full product.
+function generatedTokens () {
+  const out = []
+  let i = 0
+  for (const p of PREFIXES) {
+    for (const s of STARTS) {
+      for (const b of BODIES) out.push(p + s + b + SUFFIXES[i++ % SUFFIXES.length])
+      for (const x of SUFFIXES) out.push(p + s + 'a.com' + x)
+    }
+  }
+  return out
+}
+
+const COUNT_POISONED = (replace) => replace(
+  'function poisoned (token) {',
+  'function poisoned (token) {\n  __calls.push(token)\n  return poisonedInner(token)\n}\nfunction poisonedInner (token) {'
+)
+
+test('checking the link start before poisoned keeps every result of the old order', async (t) => {
+  const real = await load()
+  const { findTags } = await import('../src/hashtags.js')
+  // The old decision: poisoned ran on every token before the link start was looked for.
+  const old = compileLinks(findTags, (replace) => replace(
+    'function linkInToken (token) {',
+    'function linkInToken (token) {\n  if (poisoned(token)) return null'
+  ))
+  // Proves the compiled copy behaves as the imported module.
+  const same = compileLinks(findTags)
+  const generated = generatedTokens()
+  const startRe = /https?:\/\/|www\./i
+  let poisonedWithStart = 0
+  let poisonedWithoutStart = 0
+  for (const tok of generated) {
+    if (!real.poisoned(tok)) continue
+    if (startRe.test(tok)) poisonedWithStart++
+    else poisonedWithoutStart++
+  }
+  const random = seeded(0x5eed)
+  const pick = (list) => list[Math.floor(random() * list.length)]
+  const texts = SAMPLES.concat(generated)
+  for (let n = 0; n < 2000; n++) {
+    let text = ''
+    const count = 1 + Math.floor(random() * 8)
+    for (let k = 0; k < count; k++) text += (k ? pick(SEPARATORS) : '') + pick(generated)
+    texts.push(text)
+  }
+  const options = [undefined, { mentions: true }, { hashtags: true }, { mentions: true, hashtags: true }]
+  const mismatches = []
+  let linked = 0
+  for (const text of texts) {
+    const expected = JSON.stringify(old.findLinks(text))
+    if (expected !== '[]') linked++
+    if (JSON.stringify(real.findLinks(text)) !== expected) mismatches.push({ fn: 'findLinks', text })
+    if (JSON.stringify(same.findLinks(text)) !== expected) mismatches.push({ fn: 'compiled findLinks', text })
+    if (real.hasLink(text) !== old.hasLink(text)) mismatches.push({ fn: 'hasLink', text })
+    for (const opts of options) {
+      if (JSON.stringify(real.textSegments(text, opts)) !== JSON.stringify(old.textSegments(text, opts))) {
+        mismatches.push({ fn: 'textSegments', text, opts })
+      }
+    }
+  }
+  t.alike(mismatches.slice(0, 5), [], 'no difference from the old order')
+  t.is(mismatches.length, 0, 'mismatch count')
+  t.ok(texts.length > 10000, 'corpus size: ' + texts.length)
+  t.ok(poisonedWithStart > 1000, 'poisoned tokens with a link start: ' + poisonedWithStart)
+  t.ok(poisonedWithoutStart > 1000, 'poisoned tokens without a link start: ' + poisonedWithoutStart)
+  t.ok(linked > 1000, 'texts with a link: ' + linked)
+})
+
+test('poisoned runs only on tokens that hold a link start', async (t) => {
+  const { findTags } = await import('../src/hashtags.js')
+  const calls = []
+  const mod = compileLinks(findTags, COUNT_POISONED, calls)
+  const plain = 'bom dia a todos, tudo bem? exemplo.com.br palavra.final @ana #ceu ação 日本 a​b ‮olá ' + 'x'.repeat(5000)
+  t.alike(mod.findLinks(plain), [])
+  t.is(mod.hasLink(plain), false)
+  t.is(mod.textSegments(plain, { mentions: true, hashtags: true }).map((s) => s.text).join(''), plain)
+  t.alike(calls, [], 'no poisoned call for text without a link start')
+
+  t.alike(mod.findLinks('veja https://a.com hoje').map((l) => l.href), ['https://a.com'])
+  t.ok(calls.includes('https://a.com'), 'the token with a link start is checked')
+  t.absent(calls.includes('veja') || calls.includes('hoje'), 'its plain neighbours are not')
+
+  calls.length = 0
+  t.alike(mod.findLinks('oi ​www.a.com'), [], 'a poisoned token with a link start stays plain')
+  t.ok(calls.includes('​www.a.com'), 'and was checked')
+})

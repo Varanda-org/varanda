@@ -239,9 +239,9 @@ function validAuthority (authority, minLabels) {
 
 // Returns { start, end, href } relative to the token, or null.
 function linkInToken (token) {
-  if (poisoned(token)) return null
   const match = START_RE.exec(token)
   if (match === null) return null
+  if (poisoned(token)) return null
   const start = match.index
   if (!validStart(token, start)) return null
   const www = match[0].length === 4 && match[0].toLowerCase() === 'www.'
