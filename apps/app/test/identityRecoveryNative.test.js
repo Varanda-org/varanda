@@ -97,18 +97,19 @@ function rpcError (code, message) {
 
 // The worklet side: a diary key, the bound kv record, the root, the lookups.
 function fakeWorklet ({ diary = null, credentialId = null, userId = null, openAs = ROOT_HEX } = {}) {
-  const w = { exists: diary !== null, publicKey: diary, unlocked: false, credentialId, rpId: credentialId !== null ? RP : null, userId, root: null, calls: [], openGate: null, wrapGate: null, wrapFail: false }
+  const w = { exists: diary !== null, publicKey: diary, unlocked: false, resumed: false, credentialId, rpId: credentialId !== null ? RP : null, userId, root: null, calls: [], openGate: null, wrapGate: null, wrapFail: false }
   w.request = async (method, params) => {
     w.calls.push({ method, params })
     switch (method) {
       case 'identity.status':
-        return { exists: w.exists, publicKey: w.publicKey, legacy: false, unlocked: w.unlocked, synced: false, resumed: false, passkeyKnown: w.credentialId !== null, credentialId: w.credentialId, rpId: w.rpId, userId: w.userId, signedOut: false }
+        return { exists: w.exists, publicKey: w.publicKey, legacy: false, unlocked: w.unlocked, synced: false, resumed: w.unlocked && w.resumed, passkeyKnown: w.credentialId !== null, credentialId: w.credentialId, rpId: w.rpId, userId: w.userId, signedOut: false }
       case 'identity.install': {
         const pk = pkOf(params.prf)
         if (w.exists && w.publicKey !== pk) throw rpcError('USAGE', 'passkey não corresponde ao diário guardado')
         w.exists = true
         w.publicKey = pk
         w.unlocked = true
+        w.resumed = params.resumed === true
         w.root = params.prf
         if (!params.resumed) {
           w.credentialId = params.credentialId
@@ -639,6 +640,74 @@ test('makeRecoveryCode returns the code only in its result', async (t) => {
   await id.unlock({ any: true })
   t.alike(await id.makeRecoveryCode(), { code: GOOD_CODE, lookupId: '88'.repeat(32), blob: { v: 1, kind: 'code' } })
   t.alike(w.calls.find((c) => c.method === 'identity.recoveryWrap').params, { kind: 'code' })
+})
+
+// A get answer with user verification (flags 0x05: UP and UV), as confirm()
+// needs it.
+function verified (credentialId) {
+  const authData = new Uint8Array(37)
+  authData[32] = 0x05
+  return JSON.stringify({
+    id: credentialId,
+    rawId: credentialId,
+    response: { authenticatorData: Buffer.from(authData).toString('base64url'), clientDataJSON: 'e30', signature: 'AQID' },
+    clientExtensionResults: { prf: { results: { first: b64(ROOT_HEX) } } }
+  })
+}
+
+test('confirm: a kept session asks for the bound passkey before a recovery code or an added passkey', async (t) => {
+  resetStubs()
+  const { createSessionStore } = await import('../src/sessionStore.native.js')
+  const store = createSessionStore()
+  let answer = () => assertion(ORIG, ROOT_HEX, PLAIN_ID)
+  const seen = fakePasskey({ get: () => answer(), create: () => creation(FRESH, NEW_PRF_HEX) })
+  const w = fakeWorklet()
+  const local = memoryLocal()
+  const { id } = await makeIdentity(w, { store, local })
+  await id.unlock({ any: true })
+  t.is((await id.status()).confirmNeeded, false, 'a passkey sign-in needs no confirm')
+  t.is((await id.makeRecoveryCode()).code, GOOD_CODE)
+
+  // Restart: the stored session resumes.
+  w.unlocked = false
+  w.root = null
+  const { id: next } = await makeIdentity(w, { store, local })
+  await next.resume()
+  const st = await next.status()
+  t.ok(st.unlocked && st.resumed)
+  t.is(st.confirmNeeded, true)
+  const wraps = () => w.calls.filter((c) => c.method === 'identity.recoveryWrap').length
+  const wrapsBefore = wraps()
+  const codeErr = await next.makeRecoveryCode().catch((e) => e)
+  t.is(codeErr.code, 'CONFIRM')
+  t.is(codeErr.message, 'confirme com a passkey deste aparelho antes de continuar')
+  t.is((await next.addPasskey().catch((e) => e)).code, 'CONFIRM')
+  t.is(wraps(), wrapsBefore, 'nothing wrapped')
+  t.absent(seen.some((s) => s.kind === 'create'), 'no creation ceremony')
+  t.ok(w.unlocked, 'still unlocked')
+
+  // A dismissed confirm changes nothing.
+  answer = () => { const e = new Error('dismissed'); e.code = 'CANCELLED'; throw e }
+  t.is((await next.confirm().catch((e) => e)).code, 'CANCELLED')
+  t.is((await next.status()).confirmNeeded, true)
+  t.is((await next.makeRecoveryCode().catch((e) => e)).code, 'CONFIRM')
+
+  // A passed confirm lets both through for this unlock.
+  answer = () => verified(ORIG)
+  t.is((await next.confirm()).ok, true)
+  const after = await next.status()
+  t.is(after.confirmNeeded, false)
+  t.is(after.resumed, true, 'still the stored session')
+  t.is((await next.makeRecoveryCode()).code, GOOD_CODE)
+  const added = await next.addPasskey()
+  t.is(added.credentialId, FRESH)
+
+  // Lock and resume again: asked again.
+  await next.lock()
+  t.is((await next.status()).confirmNeeded, false, 'nothing to confirm while locked')
+  await next.resume()
+  t.is((await next.status()).confirmNeeded, true)
+  t.is((await next.addPasskey().catch((e) => e)).code, 'CONFIRM')
 })
 
 test('a late open after signOut is dropped: nothing installed', async (t) => {

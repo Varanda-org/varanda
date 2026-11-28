@@ -1222,6 +1222,59 @@ test('confirm: CANCELLED, MISMATCH, no UV, one ceremony at a time, lock and Sair
   t.is((await h.identity.status()).unlocked, false)
 })
 
+test('confirm: a kept session asks for the bound passkey before a recovery code or an added passkey', async (t) => {
+  t.timeout(60000)
+  const { fake, start } = await setup(t)
+  let h = await start()
+  await h.identity.unlock({ register: true })
+  const key = await keyOf(fake.creds[0].prf)
+  await createDiary(h)
+  let status = await h.identity.status()
+  t.is(status.confirmNeeded, false, 'a passkey sign-in in this open needs no confirm')
+  t.ok((await h.identity.makeRecoveryCode()).code, 'so a code is made at once')
+  await h.close()
+
+  h = await start()
+  status = await h.identity.status()
+  t.is(status.resumed, true)
+  t.is(status.confirmNeeded, true, 'the kept session asks for the passkey first')
+  const creates = () => fake.calls.filter((c) => c.kind === 'create').length
+  const before = creates()
+  const code = await errorOf(h.identity.makeRecoveryCode())
+  t.is(code.code, 'CONFIRM', 'no recovery code from the kept session alone')
+  t.is(code.message, 'confirme com a passkey deste aparelho antes de continuar')
+  t.is((await errorOf(h.identity.addPasskey())).code, 'CONFIRM', 'nor an added passkey')
+  t.is(creates(), before, 'and no passkey is created')
+  t.is((await h.identity.status()).unlocked, true, 'the session stays as it was')
+
+  fake.get = ((realGet) => (o) => {
+    fake.calls.push({ kind: 'get', publicKey: o.publicKey })
+    fake.get = realGet
+    return Promise.reject(Object.assign(new Error('browser text'), { name: 'NotAllowedError' }))
+  })(fake.get)
+  t.is((await errorOf(h.identity.confirm())).code, 'CANCELLED')
+  t.is((await h.identity.status()).confirmNeeded, true, 'a dismissed confirm changes nothing')
+  t.is((await errorOf(h.identity.makeRecoveryCode())).code, 'CONFIRM')
+
+  t.is((await h.identity.confirm()).ok, true)
+  status = await h.identity.status()
+  t.is(status.confirmNeeded, false, 'a passed confirm lifts it for this unlock')
+  t.is(status.resumed, true, 'the unlock is still the kept one')
+  const made = await h.identity.makeRecoveryCode()
+  t.alike((await openWith(made.blob, recovery.decodeCode(made.code), 'code', key)).root, fake.creds[0].prf)
+  const added = await h.identity.addPasskey()
+  t.ok(fake.find(added.credentialId), 'a passkey is added')
+
+  // The mark goes with the unlock: a lock and a later resume ask again.
+  await h.identity.lock()
+  t.is((await h.identity.status()).confirmNeeded, false, 'nothing to confirm while locked')
+  t.is((await errorOf(h.identity.makeRecoveryCode())).code, 'USAGE')
+  await h.close()
+  h = await start()
+  t.is((await h.identity.status()).confirmNeeded, true, 'a new resume asks again')
+  t.is((await errorOf(h.identity.addPasskey())).code, 'CONFIRM')
+})
+
 test('enrolment: a passkey created here keeps its attestation object for the account service until dropped', async (t) => {
   t.timeout(60000)
   const { fake, start } = await setup(t)
