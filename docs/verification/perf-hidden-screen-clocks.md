@@ -8,7 +8,7 @@ Telas como A Rua, Avisos e Recados usam `useNow(60000)` para atualizar "há 5 mi
 
 ## Mudança
 
-`useNow(60000)` vira `useVisibleNow(60000)` (`apps/app/src/ui/index.js`, já existente) em 16 pontos: A Rua (2), Assunto, Avisos, Citações, Depoimentos (2), Eventos, Mensagens, Ajustes da Página, Recados, Salvos, Tópico, Varandinha e Visitas. Todos ficam dentro de um `ScreenVisible`. Ao voltar a ficar visível, o relógio se atualiza na hora. A prévia de A Rua, Identidade, Sincronizar e o vencimento dos Momentos continuam com `useNow`.
+`useNow(60000)` vira `useVisibleNow(60000)` (`apps/app/src/ui/index.js`, já existente) em 15 pontos: A Rua (2), Assunto, Avisos, Citações, Depoimentos (2), Eventos, Mensagens, Ajustes da Página, Recados, Salvos, Tópico, Varandinha e Visitas. Todos ficam dentro de um `ScreenVisible`. Ao voltar a ficar visível, o relógio se atualiza na hora. A prévia de A Rua, Identidade, Sincronizar e o vencimento dos Momentos continuam com `useNow`.
 
 ## Testes
 
