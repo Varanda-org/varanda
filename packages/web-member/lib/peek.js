@@ -6,8 +6,12 @@
 // a short-lived dedicated seeder link. The rule (which diaries, which
 // blocks, which order) is @varanda/core lib/peek.js (peekCandidates,
 // peekWindow, diaryPeek, buildPeekPage); this module is the transport and
-// the memory. No storage write: nothing here writes a key-value entry,
-// opens a replica or opens any core of the node storage.
+// the memory. One storage write only: while the identity is unlocked the
+// verified records of peeked diaries are kept in ONE key-value entry,
+// `peekKept` (./peek-kept.js), so the first read after a reopen reuses a
+// diary whose hinted length equals its kept verified length instead of
+// fetching it again. Nothing here opens a replica or any core of the node
+// storage.
 //
 // BOUNDED LINK: a seeder that offers 'varanda/discovery/1' (CAP_DISCOVERY,
 // @varanda/core lib/discovery-net.js) sends a lean hello to this link
@@ -29,8 +33,9 @@
 // against the author key), cannot choose which post is shown (the client
 // reads the signed tail: the window is computed from the memory core's
 // length after the block-0 get, the length Hypercore verified with the
-// upgrade proof, never from the unsigned length of the hello, which only
-// picks candidates), cannot bypass the block-0 gate (verified locally with
+// upgrade proof, or for a reused KEPT diary from the length verified when
+// it was kept (below), never from the unsigned length of the hello, which
+// only picks candidates and, by equality, allows a reuse), cannot bypass the block-0 gate (verified locally with
 // the stored revoked-issuer set, block 0 alone, before any other block of
 // that diary is requested) nor unblock anyone (the stored signed blocklist
 // is re-applied on every read). Nor can it mix histories: every window
@@ -40,22 +45,41 @@
 // exactly that state; blocks of another fork-0 history the author signed
 // (or of a history that grew since the snapshot) are discarded, the diary
 // stops extending for this snapshot (only a fresh first page rebinds it)
-// and the page is incomplete. No core is replicated before the verified
-// hello (role 'seeder' and seederCertForKey on the Noise key, exactly as
-// ./sync.js). Peer data never escapes lib/peek.js's copying readers.
+// and the page is incomplete. A KEPT diary (peekKept) is reused only when
+// the unsigned hint equals the length it was verified at, and it brings
+// that verified state (length, treeHash, fetched seqs, records) back, so a
+// later window still has to reproduce it: reuse is no weaker than a seeder
+// serving an older signed state it kept, which it can do today, and the
+// hint can only make the node fetch, never trust. The kept copy holds
+// records, never a verdict: follows, blocklist, hidden list and revoked
+// issuers are re-applied on every read, and a copy holding a blocked diary
+// or a post the association hid is cleared whole (keptStale). No core is
+// replicated before the verified hello (role 'seeder' and seederCertForKey
+// on the Noise key, exactly as ./sync.js). Peer data never escapes lib/peek.js's copying readers.
 // PRIVACY: the link sends an empty inventory (asking for none) and no
 // announce; on a bounded link the seeder also learns how many candidate
 // pages were asked (how far the member scrolled; follows are filtered
 // here); it requests
-// the complement of the follow set, which the seeder already learns from
-// the sync link's inventory on the same IP; the own diary is part of what
+// the complement of the follow set, minus the diaries reused from the kept
+// copy, and the seeder already learns that complement from the sync link's
+// inventory on the same IP; the own diary is part of what
 // is requested and only hidden from the page, so the request pattern does
 // not single the member out; the seeder logs one `peer`
 // event per link (lib/seeder.js _attachPeer) with an ephemeral Noise key;
-// nothing is stored anywhere, on any server or in this node's storage.
-// DATA FLOWS: browser memory only. The node keeps one snapshot for at most
-// PEEK_SNAPSHOT_TTL_MS (the UI keeps the page until the list is refreshed);
-// the association and the account service learn nothing.
+// nothing is stored on any server. A reused diary asks no block. The own
+// diary is kept and reused under the same equal-length rule as any other
+// (and stays hidden from the page by buildPeekPage), so an unchanged reopen
+// does not leave it the only diary whose blocks are asked; and a candidate
+// list (the inventory, or one candidate page) in which the own diary must
+// be fetched reuses no kept diary at all (mayReuse), so a reopen where only
+// the own diary changed does not either.
+// DATA FLOWS: browser memory, plus the one `peekKept` entry in this node's
+// storage, written only while unlocked (owner and association bound, at
+// most KEPT_LIMITS: 64 diaries, 4 MiB, 7 days; forgetKept clears it,
+// sweepKept clears an expired one even while locked). The node keeps one
+// snapshot for at most PEEK_SNAPSHOT_TTL_MS (the UI keeps the page until
+// the list is refreshed); the association and the account service learn
+// nothing.
 // COST: as docs/rpc.md 5.22 (one WebSocket + Noise + hello/inventory, then
 // per candidate one channel and <= 11 block requests in two phases, block 0
 // alone and first, then the window with up to PEEK_WINDOW_INFLIGHT (3)
@@ -128,6 +152,7 @@ const { pipeline } = require('./block-window')
 const { guardedWsStream } = require('./ws-stream')
 const { readerModeration } = require('./member-ops')
 const store = require('./node-store')
+const { KEPT_KEY, parseKept, expiredKept, selectKept, buildKept, sameKept, reusable, holdsHiddenPost } = require('./peek-kept')
 
 // Retained records (UTF-8 JSON) one snapshot may hold.
 const PEEK_SNAPSHOT_MAX_BYTES = 33554432
@@ -254,8 +279,9 @@ async function pool (items, n, fn) {
 // its charge, every accepted block and every candidate page asked).
 // ownKey() returns the viewer's lowercase hex64 key or a Promise of it: the
 // viewer's diary is fetched like any candidate (cover for the anonymous
-// link) and hidden from their own page.
-function createPeeker ({ storage, association, seederUrl, createSocket, ownKey, log = noop, limits = {} } = {}) {
+// link) and hidden from their own page. unlocked() says whether the
+// identity is unlocked: only then is `peekKept` read or written.
+function createPeeker ({ storage, association, seederUrl, createSocket, ownKey, unlocked = () => false, log = noop, limits = {} } = {}) {
   if (typeof createSocket !== 'function') throw new TypeError('createSocket required')
   if (typeof ownKey !== 'function') throw new TypeError('ownKey required')
   const L = {
@@ -289,10 +315,21 @@ function createPeeker ({ storage, association, seederUrl, createSocket, ownKey, 
   // further candidate pages may exist. batch: the next batch number. A diary:
   // { key, length (verified, null until block 0), seqs, records, bytes,
   //   fail (sticky verdict of this snapshot), failed (a block did not
-  //   arrive), reason, name, username, posts, scanned, capped, exhausted }
+  //   arrive), settled (its last window committed every seq it asked; a
+  //   reused diary starts settled), reason, name, username, posts, scanned,
+  //   capped, exhausted }
   let snapshot = null
   let current = null // the running read: { link, cores, aborted, lost }
   let closed = false
+  // The kept copy: keptMap is what `peekKept` holds as far as this peeker
+  // knows (parseKept's Map) or null; keptGen grows on every forgetKept, so
+  // a read in flight across it neither reuses nor writes. keptLoaded: the
+  // entry was read since the last forget. keptSaves counts writes, so a
+  // sweep never clears a copy saved after it read.
+  let keptMap = null
+  let keptGen = 0
+  let keptLoaded = false
+  let keptSaves = 0
 
   function warn (text) {
     try { log(text) } catch {}
@@ -315,6 +352,137 @@ function createPeeker ({ storage, association, seederUrl, createSocket, ownKey, 
 
   function checkAborted (run) {
     if (run.aborted) throw new Error(NO_SEEDER)
+  }
+
+  function isUnlocked () {
+    try {
+      return unlocked() === true
+    } catch {
+      return false
+    }
+  }
+
+  // A kept read or write failing never fails peek.read: one fixed line.
+  function keptError () {
+    warn('aviso: cópia da espiadinha indisponível')
+  }
+
+  // A write that never throws synchronously: issued in this tick (per-key
+  // writes apply in call order), rejection logged.
+  function writeKept (value) {
+    let p
+    try {
+      p = storage.writeJson(KEPT_KEY, value)
+    } catch (err) {
+      p = Promise.reject(err)
+    }
+    return Promise.resolve(p)
+  }
+
+  // Reads `peekKept` once for this unlocked identity into keptMap. A value
+  // that does not parse for this owner and association (or a read that
+  // throws) is cleared, unless a forget or a lock came in meanwhile, which
+  // leaves nothing loaded. keptMap and keptLoaded are set in the same tick:
+  // a read aborted after this still leaves the map stored, so a later read
+  // never takes keptLoaded without its map (and skips keptStale).
+  async function loadKept (own, gen) {
+    let value = null
+    let bad = false
+    try {
+      value = await storage.readJson(KEPT_KEY)
+    } catch {
+      bad = true
+    }
+    if (keptGen !== gen || !isUnlocked()) return
+    const map = bad ? null : parseKept(value, { association, owner: own, now: Date.now() })
+    keptMap = map
+    keptLoaded = true
+    if (map === null && (bad || (value !== null && value !== undefined))) {
+      writeKept(null).catch(keptError)
+    }
+  }
+
+  // The selectKept list as parseKept's Map, without parsing it again.
+  function keptMapOf (selected) {
+    const map = new Map()
+    for (const d of selected) {
+      map.set(d.key, { key: d.key, length: d.length, treeHash: b4a.from(d.treeHash, 'hex'), seqs: new Set(d.seqs), records: d.records })
+    }
+    return map
+  }
+
+  // After a first page: keeps the settled, clean, unfollowed, unblocked,
+  // unhidden diaries of the snapshot, the reader's own included (it is
+  // cover on the link, hidden from the page), unless the entry already
+  // holds exactly them. Called without awaiting: the reply
+  // does not wait for it. The generation and lock check and the write are
+  // in the same tick, so a forget issued after it is applied after it.
+  // incomplete: the read's page was incomplete. An incomplete read that
+  // selects nothing (a lost seeder, no candidate page) says nothing about
+  // the diaries, so it keeps the entry instead of wiping it; a complete one
+  // replaces the whole set, even with an empty one.
+  function saveKept (snap, ctx, gen, incomplete) {
+    try {
+      if (closed || keptGen !== gen || !isUnlocked()) return
+      const selected = selectKept(snap.order, { follows: ctx.follows, blocked: ctx.mod.blocked, hidden: ctx.mod.hidden, hiddenPosts: ctx.mod.hiddenPosts, association, owner: snap.own })
+      if (selected.length === 0 && incomplete) return
+      if (sameKept(keptMap, selected)) return
+      const map = keptMapOf(selected)
+      keptMap = map
+      keptSaves++
+      writeKept(buildKept(selected, { association, owner: snap.own, now: Date.now() })).catch(() => {
+        // Not stored: the next first page writes again.
+        if (keptMap === map) keptMap = null
+        keptError()
+      })
+    } catch {
+      keptError()
+    }
+  }
+
+  // Forgets the kept copy (lock, sign-out): nothing reused or written by a
+  // read in flight from here on, and the entry is cleared.
+  async function forgetKept () {
+    keptGen++
+    keptMap = null
+    keptLoaded = false
+    await storage.writeJson(KEPT_KEY, null)
+  }
+
+  // Whether the kept copy holds a diary of the CURRENT block set (member and
+  // association, any case) or a post the association hid since it was saved.
+  // A block is stored first and its session hook forgets the copy after it
+  // (block.set, seen.merge), so a throw or a crash in between would leave a
+  // blocked diary on disk with nothing to retry, and a hidden post has no
+  // hook at all; every read checks, and the caller clears the whole entry.
+  function keptStale (mod) {
+    if (keptMap === null) return false
+    const lower = new Set()
+    for (const k of mod.blocked) if (typeof k === 'string') lower.add(k.toLowerCase())
+    for (const [key, entry] of keptMap) {
+      if (lower.has(key) || holdsHiddenPost(key, entry.records, mod.hiddenPosts)) return true
+    }
+    return false
+  }
+
+  // Clears an expired or unreadable `peekKept` with no key needed, so it
+  // works while locked. Never throws.
+  async function sweepKept () {
+    const saves = keptSaves
+    let value = null
+    let clear = false
+    try {
+      value = await storage.readJson(KEPT_KEY)
+      clear = expiredKept(value, Date.now())
+    } catch {
+      clear = true
+    }
+    if (!clear || keptSaves !== saves) return
+    try {
+      await writeKept(null)
+    } catch {
+      keptError()
+    }
   }
 
   // ---- the peek link ----
@@ -480,8 +648,12 @@ function createPeeker ({ storage, association, seederUrl, createSocket, ownKey, 
 
   // ---- the snapshot ----
 
-  function newDiary ({ key }) {
-    return {
+  // A candidate of the snapshot. When this read reuses the kept copy and the
+  // candidate's hinted length equals the kept VERIFIED length, the diary
+  // starts from that verified state with no block request; the hint alone
+  // never sets a length. reuse: mayReuse for the candidate list it is in.
+  function newDiary ({ key, length: hint }, run, snap, ctx, reuse) {
+    const diary = {
       key,
       length: null,
       treeHash: null,
@@ -491,6 +663,7 @@ function createPeeker ({ storage, association, seederUrl, createSocket, ownKey, 
       fail: null,
       failed: false,
       changed: false,
+      settled: false,
       reason: null,
       name: null,
       avatar: null,
@@ -500,6 +673,29 @@ function createPeeker ({ storage, association, seederUrl, createSocket, ownKey, 
       capped: false,
       exhausted: false
     }
+    const kept = ctx.kept
+    if (reuse !== true || kept === null || keptGen !== ctx.keptGen || !isUnlocked()) return diary
+    const entry = kept.get(key)
+    if (entry === undefined || !reusable(entry, hint) || holdsHiddenPost(key, entry.records, ctx.mod.hiddenPosts)) return diary
+    diary.length = entry.length
+    diary.treeHash = b4a.from(entry.treeHash)
+    diary.seqs = new Set(entry.seqs)
+    diary.settled = true
+    setRecords(snap, diary, entry.records)
+    run.reused++
+    return diary
+  }
+
+  // Whether a candidate list (the inventory, or one candidate page) may
+  // reuse kept diaries. The own diary is fetched only as cover, so the
+  // request does not single the member out; if it had to be fetched while
+  // the rest of its list was reused, its blocks would be the only ones
+  // asked. So a list holding the own diary reuses nothing unless the own
+  // diary itself is reusable.
+  function mayReuse (candidates, ctx, own) {
+    const mine = candidates.find((c) => c.key === own)
+    if (mine === undefined) return true
+    return ctx.kept !== null && reusable(ctx.kept.get(own), mine.length)
   }
 
   // A full-inventory link gives today's snapshot (batchOf null). A bounded
@@ -512,8 +708,10 @@ function createPeeker ({ storage, association, seederUrl, createSocket, ownKey, 
     checkAborted(run)
     if (!link.bounded) {
       const candidates = peekCandidates({ inventory: link.peer.remoteHave, follows, blocked: mod.blocked })
-      const order = shuffle(candidates.map(newDiary))
-      return { at: Date.now(), order, incomplete: link.incomplete, bytes: 0, own, batchOf: null }
+      const snap = { at: Date.now(), order: [], incomplete: link.incomplete, bytes: 0, own, batchOf: null }
+      const reuse = mayReuse(candidates, ctx, own)
+      snap.order = shuffle(candidates).map((c) => newDiary(c, run, snap, ctx, reuse))
+      return snap
     }
     const snap = {
       at: Date.now(),
@@ -599,7 +797,8 @@ function createPeeker ({ storage, association, seederUrl, createSocket, ownKey, 
       follows: ctx.follows,
       blocked: ctx.mod.blocked
     }).filter((c) => !snap.keys.has(c.key))
-    const added = shuffle(fresh.map(newDiary))
+    const reuse = mayReuse(fresh, ctx, snap.own)
+    const added = shuffle(fresh).map((c) => newDiary(c, run, snap, ctx, reuse))
     for (const diary of added) {
       snap.keys.add(diary.key)
       // The own key keeps batch 0 (START_AT relies on it).
@@ -836,6 +1035,8 @@ function createPeeker ({ storage, association, seederUrl, createSocket, ownKey, 
         refresh(diary, ctx)
         return
       }
+      // Settled again only if this window commits every seq it asks.
+      diary.settled = false
       // Up to L.windowInflight blocks of this diary in flight (highest seq
       // first, as peekWindow orders them), consumed strictly in that order
       // so every rule below sees the blocks as a serial read would. The
@@ -850,6 +1051,7 @@ function createPeeker ({ storage, association, seederUrl, createSocket, ownKey, 
       const absent = []
       const gone = deletedTargets(diary.records, diary.length)
       let hole = false
+      let broke = false
       let mine = 0
       const GONE = { gone: true }
       win = pipeline({
@@ -907,6 +1109,7 @@ function createPeeker ({ storage, association, seederUrl, createSocket, ownKey, 
             // of the block below it, so it is never cached as fetched and
             // nothing below it is read.
             if (timedOut) hole = true
+            broke = true
             break
           }
           if (!result.ok) {
@@ -939,12 +1142,17 @@ function createPeeker ({ storage, association, seederUrl, createSocket, ownKey, 
       for (const e of got) diary.seqs.add(e.seq)
       for (const seq of absent) diary.seqs.add(seq)
       setRecords(snap, diary, got)
+      // The pipeline also ends early, without a break, when canStart stops
+      // it (page deadline, budget): only a window that consumed every seq
+      // it asked is settled.
+      diary.settled = !broke && got.length + absent.length === seqs.length
       // The signed length and byteLength advance on upgrade.
       if (q.fork !== 0) diary.fail = 'fork'
       else if (overQuota(q)) diary.fail = 'quota'
       refresh(diary, ctx)
     } catch {
       diary.failed = true
+      diary.settled = false
       refresh(diary, ctx)
     } finally {
       run.cores.delete(closer)
@@ -956,6 +1164,11 @@ function createPeeker ({ storage, association, seederUrl, createSocket, ownKey, 
 
   async function readWith (run, { limit, cursor, first, thumbs, alt }) {
     const deadline = Date.now() + L.pageTimeoutMs
+    // The generation this read reuses and saves under, taken BEFORE the
+    // follows and moderation reads: a block whose forget lands while they
+    // run then leaves this read stale, so it can never save, after that
+    // forget, a copy built from the moderation read before the block.
+    const gen = keptGen
     // Preparation: kv reads only, no core is opened.
     const follows = new Set()
     for (const raw of await store.readFollows(storage)) {
@@ -970,12 +1183,28 @@ function createPeeker ({ storage, association, seederUrl, createSocket, ownKey, 
     let snap = snapshot
     // Checked before EVERY block request, by every worker.
     const cut = () => Date.now() >= deadline - PEEK_MIN_FETCH_MS || run.budget >= L.pageMaxBytes || snap.bytes >= L.snapshotMaxBytes || run.lost || run.link === null
-    const ctx = { follows, mod, deadline, cut, now: Date.now() }
+    // kept: the copy this read may reuse (null while locked), bound to gen.
+    const ctx = { follows, mod, deadline, cut, now: Date.now(), kept: null, keptGen: gen }
+    // A copy holding a blocked diary or a hidden post is cleared whole
+    // (keptStale) and this read goes on with none: the forget moves keptGen
+    // past gen, so it neither reuses nor saves.
+    const takeKept = async () => {
+      if (keptGen === gen && isUnlocked() && keptStale(mod)) {
+        await forgetKept().catch(keptError)
+        checkAborted(run)
+      }
+      if (keptGen === gen && isUnlocked()) ctx.kept = keptMap
+    }
     if (first) {
       const raw = await ownKey()
       checkAborted(run)
       const own = typeof raw === 'string' ? raw.toLowerCase() : ''
       if (!HEX64.test(own)) throw new TypeError('ownKey inválido')
+      if (!keptLoaded && isUnlocked()) {
+        await loadKept(own, gen)
+        checkAborted(run)
+      }
+      await takeKept()
       // The previous snapshot stays until this one exists: a failed refresh
       // must not strand the list on screen. Idle expiry, abort() and close()
       // still drop it.
@@ -983,6 +1212,8 @@ function createPeeker ({ storage, association, seederUrl, createSocket, ownKey, 
       checkAborted(run)
       snapshot = built
       snap = built
+    } else {
+      await takeKept()
     }
     for (const diary of snap.order) refresh(diary, ctx)
     const bounded = snap.batchOf !== null
@@ -1074,17 +1305,20 @@ function createPeeker ({ storage, association, seederUrl, createSocket, ownKey, 
     const skipped = shown.filter((d) =>
       (d.reason !== null && d.reason !== 'followed' && d.reason !== 'short' && d.reason !== 'hidden') ||
       (d.reason === null && d.posts.length === 0 && (d.capped || d.failed))).length
+    // Off the reply path: issued now, never awaited.
+    if (first) saveKept(snap, ctx, gen, incomplete)
     return { items: page.items, next: page.next, diaries: shown.length, skipped, incomplete }
   }
 
   // A page over PEEK_SLOW_READ_MS writes ONE local line saying where the
   // time went (the Sincronização screen; it never leaves the device). Only
-  // durations: no key, no address, nothing the seeder sent.
+  // durations and, when any, how many kept diaries were reused: no key, no
+  // address, nothing the seeder sent.
   function slowRead (run, total) {
     if (run.aborted || !(total > PEEK_SLOW_READ_MS)) return
     const ms = (n) => Math.max(0, Math.round(n)) + ' ms'
     warn('espiadinha: conexão ' + ms(run.times.connect) + (run.bounded ? ', candidatos ' : ', inventário ') + ms(run.times.inventory) +
-      ', blocos ' + ms(run.times.blocks) + ', total ' + ms(total))
+      ', blocos ' + ms(run.times.blocks) + (run.reused > 0 ? ', reusados ' + run.reused : '') + ', total ' + ms(total))
   }
 
   // -> { items, next, diaries, skipped, incomplete } (docs/rpc.md 5.22).
@@ -1104,8 +1338,8 @@ function createPeeker ({ storage, association, seederUrl, createSocket, ownKey, 
     // fetching blocks, for the slow-read line. candidatePages: candidate
     // pages asked by this read; candidatesFailed: one could not be asked or
     // did not come, so this read asks no more; bounded: a link of this read
-    // was bounded.
-    const run = { link: null, cores: new Set(), aborted: false, lost: false, budget: 0, wire: 0, pending: 0, overBudget: false, frameCut: false, candidatePages: 0, candidatesFailed: false, bounded: false, times: { connect: 0, inventory: 0, blocks: 0 } }
+    // was bounded. reused: diaries this read took from the kept copy.
+    const run = { link: null, cores: new Set(), aborted: false, lost: false, budget: 0, wire: 0, pending: 0, overBudget: false, frameCut: false, candidatePages: 0, candidatesFailed: false, bounded: false, reused: 0, times: { connect: 0, inventory: 0, blocks: 0 } }
     current = run
     const startedAt = clock()
     try {
@@ -1170,7 +1404,7 @@ function createPeeker ({ storage, association, seederUrl, createSocket, ownKey, 
     return snapshot !== null
   }
 
-  return { read, abort, close, hasSnapshot }
+  return { read, abort, close, hasSnapshot, forgetKept, sweepKept }
 }
 
 module.exports = { createPeeker, messageBytes, PEEK_SNAPSHOT_MAX_BYTES, PEEK_CORE_PAGE_SIZE, PEEK_MAX_FRAME, SEEDER_BUSY }
