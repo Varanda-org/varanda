@@ -106,7 +106,7 @@ export function useAction () {
 
 // Runs the latest `wake` at local midnight and when the app comes back to the
 // foreground (startDayWake in src/dayClock.js).
-function useDayWake (wake) {
+export function useDayWake (wake) {
   const latest = useRef(wake)
   latest.current = wake
   useEffect(() => startDayWake({
