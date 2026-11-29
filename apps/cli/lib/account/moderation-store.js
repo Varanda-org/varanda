@@ -49,12 +49,17 @@
 // written before it existed reads unchanged. The bytes are the reporter's
 // word, like the quote: nothing here fetches or checks them elsewhere.
 //
+// A core node's report (a post or account report, no anexo) also keeps
+// `signer`: its diary key is a manifest hash, so without the signer's public
+// key the signature could never be checked again from the row. Rows without
+// it have no such key, so older files read unchanged.
+//
 // Six months (180 days) after an account's deletion, forgetDeleted(member)
 // removes the reports about it, its appeals, the events naming it and the
 // anexos of removed rows. Of the reports it filed, an open one is removed
 // (unless a pending change names it); a block whose key is still blocked
 // keeps its row, decision, quote and anexo but loses `reporter`, `text`,
-// `nonce` and `signature` (the row gains `stripped`, a month); any other
+// `nonce`, `signature` and `signer` (the row gains `stripped`, a month); any other
 // decided one becomes a record with no quote and no anexo, which stays
 // until its target is due too. A stripped block becomes a record once its
 // key is no longer blocked. A row about the member that blocked a group key
@@ -69,6 +74,7 @@ const { isLowerHex, isHex, isPlainObject, isCanonicalIso, refuseSymlinkDir, veri
 const { verifySnapshot, acceptSnapshot, blockedSet, MAX_BLOCKED } = require('@varanda/core/lib/blocklist')
 const { isUnsafe } = require('@varanda/core/lib/safe')
 const { MAX_TEXT, MAX_LOG_BLOCKS } = require('@varanda/core/lib/records')
+const { isDiaryOfSigner } = require('@varanda/core/lib/diary-signer')
 
 // Makes a just-renamed entry durable, as @varanda/core lib/store.js does:
 // platforms that cannot fsync a directory fail with EISDIR, EPERM or EINVAL.
@@ -105,7 +111,7 @@ const MAX_STORED_ANEXOS = 2000
 // A Feira listing report (kind 'listing') rides on the report rows unchanged,
 // so it adds no version: an older binary fails closed on the first file
 // holding one ('indisponivel' at load) and never rewrites it. A stripped
-// row (forgetDeleted) works the same way.
+// row (forgetDeleted) works the same way, and so does a row with `signer`.
 const VERSION = 3
 // Open reports waiting for a moderator. Decided ones stay (retention of a
 // live account is issue #38; a deleted account's rows go with forgetDeleted)
@@ -316,6 +322,14 @@ function validReportRow (id, row) {
     if (r === row) r = { ...row }
     delete r.stripped
     stripped = true
+  }
+  // A core diary's signer, kept so the row's signature stays checkable: only
+  // on a diary post or account report, with no anexo, owning `reporter`.
+  if (has(row, 'signer')) {
+    if (!isLowerHex(row.signer, 32) || (row.kind !== 'post' && row.kind !== 'account')) return false
+    if (row.writer !== null || withAnexo || stripped || !isDiaryOfSigner(row.reporter, row.signer)) return false
+    if (r === row) r = { ...row }
+    delete r.signer
   }
   if (r.kind === 'dm') {
     // A media-only message quotes nothing: the anexo is the evidence.
@@ -616,7 +630,9 @@ function monthOf (ms) {
 
 // The fields a deleted reporter leaves on a row it filed (forgetDeleted).
 function strippedRow (row, at) {
-  return { ...row, reporter: null, text: '', nonce: null, signature: null, stripped: has(row, 'stripped') ? row.stripped : at }
+  const out = { ...row, reporter: null, text: '', nonce: null, signature: null, stripped: has(row, 'stripped') ? row.stripped : at }
+  delete out.signer
+  return out
 }
 
 // A decision record: what was decided about which target, with no content.
@@ -790,7 +806,9 @@ function openModerationStore (dataDir, { now = Date.now, association } = {}) {
   // `anexo` (a group message only): { bytes, mime, sha256 }. `kind`
   // 'listing' (a Feira listing at `seq` on the target's diary) needs a seq
   // and takes no writer, group or anexo; left out, it is 'account' or 'post'.
-  function add ({ reporter, target, seq = null, writer = null, group = null, reason, text = '', quote = '', signature, nonce, anexo = null, kind } = {}) {
+  // `signer` (a core diary's signer, hex): only on a diary post or account
+  // report with no anexo; the caller verified the signature under it.
+  function add ({ reporter, target, seq = null, writer = null, group = null, reason, text = '', quote = '', signature, nonce, anexo = null, kind, signer = null } = {}) {
     return enqueue(() => {
       usable()
       if (kind !== undefined && kind !== 'listing') throw fail('pedido-invalido')
@@ -810,6 +828,9 @@ function openModerationStore (dataDir, { now = Date.now, association } = {}) {
       if (typeof nonce !== 'string' || !NONCE_RE.test(nonce)) throw fail('pedido-invalido')
       const media = anexo === null ? null : anexoInput(anexo)
       if (anexo !== null && (media === null || writer === null)) throw fail('pedido-invalido')
+      // A signer that does not own `reporter` would write a row the next load
+      // refuses (validReportRow), taking the whole desk down.
+      if (signer !== null && (!isLowerHex(signer, 32) || kind !== undefined || writer !== null || group !== null || anexo !== null || !isDiaryOfSigner(reporter, signer))) throw fail('pedido-invalido')
 
       // A retry of an add that already landed answers the same row, even
       // when the store is full or the reporter is at its daily cap. The
@@ -851,6 +872,7 @@ function openModerationStore (dataDir, { now = Date.now, association } = {}) {
         group,
         blocked: null
       }
+      if (signer !== null) report.signer = signer
       if (media !== null) {
         report.anexo = media.row
         writeAnexo(report.id, media.bytes)

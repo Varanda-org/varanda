@@ -19,6 +19,8 @@ const { createCert, createUsernameRecord } = require('../lib/cert')
 const { Seeder } = require('../lib/seeder')
 const { UsageError } = require('../lib/errors')
 const { signInviteCard } = require('../lib/invite-card')
+const { reportPayload } = require('../lib/report')
+const { isDiaryOfSigner } = require('../lib/diary-signer')
 const { postRecord, profileRecord, profileRecords, validateRecord, memberCertRecord, followRecord, deleteRecord } = require('../lib/records')
 const pageLib = require('../lib/page')
 const pageProof = require('../lib/page-proof')
@@ -339,16 +341,33 @@ test('account.sign is refused by the node session (USAGE, not INTERNAL)', async 
   t.alike([fresh.session.internal, m.session.internal], [[], []], 'no internal error')
 })
 
-test('report.sign is refused by the node session (USAGE, not INTERNAL)', async (t) => {
-  const NO = { code: 'USAGE', message: 'assinatura disponível só no navegador' }
+test('report.sign signs post and account reports with the diary signer (v1)', async (t) => {
+  const HEX128 = /^[0-9a-f]{128}$/
+  const HEX64 = /^[0-9a-f]{64}$/
+  const ONLY_V1 = { code: 'USAGE', message: 'no nó core, só denúncia de publicação ou de conta' }
   const account = { nonce: 'n'.repeat(43), target: 'ef'.repeat(32), reason: 'spam' }
   const post = { ...account, seq: 3, reason: 'assedio', text: 'ofensivo', quote: 'linha' }
   const fresh = await member(t)
-  t.alike(await failure(fresh.call('report.sign', account)), NO, 'before an identity')
+  t.alike(await failure(fresh.call('report.sign', account)), { code: 'NOT_FOUND', message: 'identidade não encontrada' }, 'before an identity')
+  t.alike(await failure(fresh.call('report.sign', { ...post, writer: randomKey(), group: randomKey() })), ONLY_V1, 'group report before an identity')
   const m = await member(t, { cert: true })
   const before = await m.call('log.read')
-  t.alike(await failure(m.call('report.sign', account)), NO, 'account report')
-  t.alike(await failure(m.call('report.sign', post)), NO, 'post report')
+  const own = m.publicKey
+  const statement = (fields) => reportPayload({ text: '', quote: '', seq: null, ...fields, member: own, association: m.assoc.hex })
+  for (const [label, params] of [['account report', account], ['post report', post]]) {
+    const r = await m.call('report.sign', params)
+    t.alike(Object.keys(r).sort(), ['signature', 'signer'], label + ': only the signature and the signer')
+    t.ok(HEX128.test(r.signature), label + ': hex128 signature')
+    t.ok(HEX64.test(r.signer), label + ': hex64 signer')
+    t.ok(isDiaryOfSigner(own, r.signer), label + ': the signer owns the diary key')
+    t.not(r.signer, own, label + ': the signer is not the diary key')
+    t.ok(crypto.verify(statement(params), b4a.from(r.signature, 'hex'), b4a.from(r.signer, 'hex')), label + ': signature verifies')
+  }
+  t.alike(await failure(m.call('report.sign', { ...account, target: own })), { code: 'USAGE', message: 'não é possível denunciar a própria chave' }, 'own key')
+  t.alike(await failure(m.call('report.sign', { ...post, text: 'a\uD800' })), { code: 'USAGE', message: 'denúncia inválida' }, 'lone surrogate')
+  t.alike(await failure(m.call('report.sign', { ...post, writer: randomKey(), group: randomKey() })), ONLY_V1, 'group report')
+  t.alike(await failure(m.call('report.sign', { ...post, writer: randomKey(), group: randomKey(), anexo: 'ab'.repeat(32) })), ONLY_V1, 'anexo')
+  t.alike(await failure(m.call('report.sign', { ...post, kind: 'listing' })), ONLY_V1, 'listing report')
   t.alike(await m.call('log.read'), before, 'nothing written')
   t.alike([fresh.session.internal, m.session.internal], [[], []], 'no internal error')
 })

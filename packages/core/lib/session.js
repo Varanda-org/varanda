@@ -960,13 +960,21 @@ function createSession ({
       throw new UsageError('assinatura disponível só no navegador')
     }),
 
-    // The same for the report statement (docs/rpc.md 5.20): verified against
-    // the diary key as the Ed25519 public key, so only the browser signs it.
-    'report.sign': serial(async () => {
-      throw new UsageError('assinatura disponível só no navegador')
+    // The report statement (docs/rpc.md 5.20), v1 only: the result carries
+    // the signer, which the service ties to the diary key. Group (v2, v3) and
+    // listing reports are verified against the diary key as the signer, so
+    // only the browser signs them.
+    'report.sign': serial(async (params) => {
+      const { writer, group, anexo, kind } = params
+      if (writer !== undefined || group !== undefined || anexo !== undefined || kind !== undefined) {
+        throw new UsageError('no nó core, só denúncia de publicação ou de conta')
+      }
+      await requireOwnKey()
+      return withStore((c) => member.reportSign(c, params))
     }),
 
-    // And for the appeal statement (docs/rpc.md 5.99).
+    // The rest stay browser-only, for the reason given at account.sign. The
+    // appeal statement (docs/rpc.md 5.99).
     'appeal.sign': serial(async () => {
       throw new UsageError('assinatura disponível só no navegador')
     }),
@@ -1121,7 +1129,7 @@ function createSession ({
     // With the `dm` factory the delegate's box is signed (docs/rpc.md 5.161).
     'dm.actorBox': serial(async () => { throw new UsageError(DM_WEB_ONLY) }),
     'group.seal': serial(async () => { throw new UsageError(DM_WEB_ONLY) }),
-    // Like report.sign (docs/rpc.md 5.20).
+    // Browser only, like account.sign (docs/rpc.md 5.18, 5.81).
     'dm.reportSign': serial(async () => {
       throw new UsageError('assinatura disponível só no navegador')
     }),
