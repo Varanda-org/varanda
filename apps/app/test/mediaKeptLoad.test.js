@@ -29,6 +29,9 @@ const desc = (over = {}) => ({
 // Every retainKept call of any fake store: the registered one is made by an
 // earlier test.
 const retained = []
+// Every releaseKept of the registered store (the first registerKeptStore
+// call, in the test below).
+const boundReleases = []
 // What every fake store's keepOnlyKeptAuthors answers (the deleted URIs on
 // the phone, a promise on the web); undefined is a store that cannot say.
 let keepOnlyAnswer
@@ -152,7 +155,7 @@ test('registerKeptStore wires the registry and revokeMedia, once', async (t) => 
   const { registerKeptStore } = await loadKeptMod()
   const caches = await loadCaches()
   const { onRevokedRanges, revokeMedia } = await loadCache()
-  const store = fakeStore()
+  const store = { ...fakeStore(), releaseKept: (uri) => boundReleases.push(uri) }
   const deps = { onRevokedRanges, bumpCacheGeneration: caches.bumpCacheGeneration, registerLocalCache: caches.registerLocalCache, store }
   t.is(registerKeptStore(deps), true)
   t.is(registerKeptStore(deps), false, 'second call is a no-op')
@@ -448,17 +451,25 @@ async function peekSetup (over = {}) {
   return { ...s, lc }
 }
 
+// Enough timer turns for the held peek photos to be written slice by slice.
+const settleHeld = async () => {
+  for (let i = 0; i < 40; i++) await new Promise((resolve) => setTimeout(resolve, 0))
+}
+
 test('a peek photo is kept in the peek kind only once block.list answered', async (t) => {
   const { loadKept, store, fetched, args, lc } = await peekSetup()
   t.teardown(() => lc.wipeLocalCaches())
-  t.is(await loadKept(args), 'blob:fresh-image/jpeg', 'blocks unknown: shown, not kept')
+  t.is(await loadKept(args), 'blob:fresh-image/jpeg', 'blocks unknown: shown, not kept at once')
   t.is(store.calls.keep, 0)
   t.is(fetched.n, 1)
   lc.noteBlocksKnown(lc.wipeEpoch())
+  t.is(store.calls.keep, 0, 'not written within the call that opens the gate')
+  await settleHeld()
+  t.is(store.calls.keep, 1, 'kept once the gate opens, from the bytes already fetched')
   const uri = await loadKept(args)
   t.is(uri, 'file:///kept/peekPosts/' + STRANGER + '-' + CORE + '-1', 'kept under peekPosts')
   t.is(await loadKept(args), uri, 'read back from the peek kind')
-  t.is(fetched.n, 2, 'the hit needs no fetch')
+  t.is(fetched.n, 1, 'the hit needs no fetch')
   t.is(await loadKept({ ...args, kind: 'avatars', persist: true }), 'blob:fresh-image/jpeg', 'persist true for a stranger outside the allowed set is not kept')
   t.absent(store.files.has('posts/' + STRANGER + '-' + CORE + '-1'), 'nothing in the main kinds')
 })
@@ -473,6 +484,247 @@ test('a peek photo of a followed or blocked author is never kept', async (t) => 
   t.is(store.calls.keep, 0)
 })
 
+const peekName = (d) => 'peekPosts/' + STRANGER + '-' + CORE + '-' + d.start
+
+// A peek photo fetched before the gate opened: shown, held, not yet kept.
+async function heldPeek (t, over = {}) {
+  const s = await peekSetup(over)
+  t.teardown(() => s.lc.wipeLocalCaches())
+  s.lc.setAllowedAuthors(null)
+  t.is(await s.loadKept(s.args), 'blob:fresh-image/jpeg', 'shown')
+  t.is(s.store.calls.keep, 0, 'not kept at once')
+  return s
+}
+
+async function openGate (lc, allowed = [A]) {
+  lc.noteBlocksKnown(lc.wipeEpoch())
+  lc.setAllowedAuthors(allowed)
+  await settleHeld()
+}
+
+test('kept once the gate opens', async (t) => {
+  const { loadKept, store, args, lc } = await heldPeek(t)
+  lc.noteBlocksKnown(lc.wipeEpoch())
+  await settleHeld()
+  t.is(store.calls.keep, 0, 'the blocks alone do not open it')
+  lc.setAllowedAuthors([A])
+  await settleHeld()
+  t.is(store.calls.keep, 1, 'noteBlocksKnown and setAllowedAuthors')
+  t.ok(store.files.has(peekName(args.d)), 'in the peek kind')
+
+  lc.wipeLocalCaches()
+  lc.noteBlocksKnown(lc.wipeEpoch())
+  const d2 = desc({ start: 2 })
+  t.is(await loadKept({ ...args, d: d2 }), 'blob:fresh-image/jpeg')
+  t.is(store.calls.keep, 1)
+  keepOnlyAnswer = []
+  t.teardown(() => { keepOnlyAnswer = undefined })
+  lc.keepOnlyAuthors(new Set([A]))
+  await settleHeld()
+  t.is(store.calls.keep, 2, 'keepOnlyAuthors, though it bumps the generation')
+  t.ok(store.files.has(peekName(d2)))
+})
+
+test('a held peek photo is not kept after a wipe, a drop or a revoke', async (t) => {
+  const { revokeMedia } = await loadCache()
+  const purges = {
+    wipe: (lc) => lc.wipeLocalCaches(),
+    'drop of the author': (lc) => lc.dropAuthors([STRANGER]),
+    'drop of another author': (lc) => lc.dropAuthors(['d4'.repeat(32)]),
+    'range revoke': () => revokeMedia([{ core: CORE, start: 1, blocks: 1 }])
+  }
+  for (const [name, purge] of Object.entries(purges)) {
+    const { store, lc } = await heldPeek(t)
+    purge(lc)
+    await openGate(lc)
+    t.is(store.calls.keep, 0, name)
+  }
+})
+
+test('a held peek photo of an author who turned out followed is not kept', async (t) => {
+  const { store, lc } = await heldPeek(t)
+  await openGate(lc, [A, STRANGER])
+  t.is(store.calls.keep, 0)
+  t.is(store.files.size, 0, 'in no kind')
+})
+
+test('a held peek photo a later retain did not name is not kept', async (t) => {
+  const { retainKept } = await loadKeptMod()
+  const { loadKept, store, args, lc } = await heldPeek(t)
+  const named = desc({ start: 2 })
+  t.is(await loadKept({ ...args, d: named }), 'blob:fresh-image/jpeg')
+  retainKept(['peekPosts', 'peekAvatars'], [{ kind: 'peekPosts', author: STRANGER, d: named }])
+  await openGate(lc)
+  t.is(store.calls.keep, 1, 'only the named one')
+  t.ok(store.files.has(peekName(named)))
+  t.absent(store.files.has(peekName(args.d)))
+})
+
+test('a held peek photo older than 60 s is not kept', async (t) => {
+  const { setPeekHeldClockForTests } = await loadKeptMod()
+  let now = 1000
+  setPeekHeldClockForTests(() => now)
+  t.teardown(() => setPeekHeldClockForTests(null))
+  const { loadKept, store, args, lc } = await heldPeek(t)
+  now += 30000
+  const fresh = desc({ start: 2 })
+  await loadKept({ ...args, d: fresh })
+  now += 30001
+  await openGate(lc)
+  t.is(store.calls.keep, 1, 'only the one within 60 s')
+  t.ok(store.files.has(peekName(fresh)))
+  t.absent(store.files.has(peekName(args.d)))
+})
+
+test('the held peek photos stay within 64 entries and 4 MiB', async (t) => {
+  const { loadKept, store, args, lc } = await heldPeek(t)
+  for (let i = 2; i <= 65; i++) await loadKept({ ...args, d: desc({ start: i }) })
+  await openGate(lc)
+  t.is(store.calls.keep, 64, '64 of 65 kept')
+  t.absent(store.files.has(peekName(args.d)), 'the oldest went first')
+  t.ok(store.files.has(peekName(desc({ start: 65 }))))
+
+  const MiB = 1024 * 1024
+  const big = await heldPeek(t, { fetchBytes: async () => new Uint8Array(MiB) })
+  for (let i = 2; i <= 5; i++) await big.loadKept({ ...big.args, d: desc({ start: i }) })
+  await big.loadKept({ ...big.args, d: desc({ start: 6 }), fetchBytes: async () => new Uint8Array(4 * MiB + 1) })
+  await openGate(big.lc)
+  t.is(big.store.calls.keep, 4, '4 MiB of 5 MiB kept')
+  t.absent(big.store.files.has(peekName(big.args.d)), 'the oldest went first')
+  t.absent(big.store.files.has(peekName(desc({ start: 6 }))), 'one photo over 4 MiB is never held')
+  t.ok(big.store.files.has(peekName(desc({ start: 5 }))))
+})
+
+test('a held peek photo written once the gate opens is released, so trim may delete it', async (t) => {
+  const { store, args, lc } = await heldPeek(t)
+  const before = boundReleases.length
+  await openGate(lc)
+  t.is(store.calls.keep, 1)
+  t.alike(boundReleases.slice(before), ['file:///kept/' + peekName(args.d)], 'no screen holds its URI')
+})
+
+test('a held peek photo a load already kept is neither written again nor released', async (t) => {
+  const { loadKept, store, args, lc } = await heldPeek(t)
+  const before = boundReleases.length
+  lc.noteBlocksKnown(lc.wipeEpoch())
+  lc.setAllowedAuthors([A])
+  const uri = await loadKept(args)
+  t.is(uri, 'file:///kept/' + peekName(args.d), 'kept by a load before the held write ran, and shown')
+  t.is(store.calls.keep, 1)
+  await settleHeld()
+  t.is(store.calls.keep, 1, 'not written again')
+  t.is(boundReleases.length, before, 'the screen still holds it')
+})
+
+test('held peek photos expire on a timer, with no write', async (t) => {
+  const { setPeekHeldClockForTests, peekHeldForTests } = await loadKeptMod()
+  let now = 1000
+  const armed = []
+  const timers = {
+    setTimeout: (fn, ms) => { armed.push({ fn, ms }); return armed.length },
+    clearTimeout: (h) => { if (armed[h - 1]) armed[h - 1].fn = null }
+  }
+  setPeekHeldClockForTests(() => now, timers)
+  t.teardown(() => setPeekHeldClockForTests(null))
+  const { loadKept, store, args, lc } = await heldPeek(t)
+  t.is(armed.length, 1, 'one timer')
+  t.is(armed[0].ms, 60001, 'for the oldest entry\'s deadline')
+  now += 30000
+  await loadKept({ ...args, d: desc({ start: 2 }) })
+  t.is(armed.length, 1, 'not armed again while one runs')
+  t.alike(peekHeldForTests(), { size: 2, bytes: 8 })
+  now += 30001
+  armed[0].fn()
+  t.alike(peekHeldForTests(), { size: 1, bytes: 4 }, 'the expired one is gone')
+  t.is(armed.length, 2, 'armed again for the next one')
+  t.is(armed[1].ms, 30000)
+  now += 30000
+  armed[1].fn()
+  t.alike(peekHeldForTests(), { size: 0, bytes: 0 }, 'all gone')
+  t.is(armed.length, 2, 'nothing left to arm')
+  t.is(store.calls.keep, 0, 'expiry writes nothing')
+  await openGate(lc)
+  t.is(store.calls.keep, 0)
+
+  lc.setAllowedAuthors(null)
+  await loadKept({ ...args, d: desc({ start: 3 }) })
+  t.is(armed.length, 3)
+  lc.wipeLocalCaches()
+  t.is(armed[2].fn, null, 'a purge stops the timer')
+  t.alike(peekHeldForTests(), { size: 0, bytes: 0 })
+})
+
+// A peek fetch in flight while keepOnlyAuthors (ARua's follow list) opens
+// the gate: its generation bump is no purge.
+async function flightPeek (t) {
+  const gate = deferred()
+  const s = await peekSetup({ fetchBytes: () => gate.promise })
+  t.teardown(() => s.lc.wipeLocalCaches())
+  keepOnlyAnswer = []
+  t.teardown(() => { keepOnlyAnswer = undefined })
+  s.lc.setAllowedAuthors(null)
+  const pending = s.loadKept(s.args)
+  await new Promise((resolve) => setImmediate(resolve))
+  return { ...s, gate, pending }
+}
+
+test('a peek fetch in flight across keepOnlyAuthors is kept', async (t) => {
+  const a = await flightPeek(t)
+  a.lc.noteBlocksKnown(a.lc.wipeEpoch())
+  a.lc.keepOnlyAuthors(new Set([A]))
+  a.gate.resolve(BYTES)
+  t.is(await a.pending, 'file:///kept/' + peekName(a.args.d), 'kept at once: the gate opened')
+  t.is(a.store.calls.keep, 1)
+
+  const b = await flightPeek(t)
+  b.lc.keepOnlyAuthors(new Set([A]))
+  b.gate.resolve(BYTES)
+  t.is(await b.pending, 'blob:fresh-image/jpeg', 'blocks still unknown: shown')
+  t.is(b.store.calls.keep, 0)
+  b.lc.noteBlocksKnown(b.lc.wipeEpoch())
+  await settleHeld()
+  t.is(b.store.calls.keep, 1, 'held, then kept once the blocks are known')
+})
+
+test('a peek fetch in flight across a wipe, a drop or a revoke is not kept, even when keepOnlyAuthors follows', async (t) => {
+  const { revokeMedia } = await loadCache()
+  const purges = {
+    wipe: (lc) => lc.wipeLocalCaches(),
+    'drop of another author': (lc) => lc.dropAuthors(['d4'.repeat(32)]),
+    'range revoke': () => revokeMedia([{ core: CORE, start: 1, blocks: 1 }])
+  }
+  for (const [name, purge] of Object.entries(purges)) {
+    const s = await flightPeek(t)
+    purge(s.lc)
+    s.lc.noteBlocksKnown(s.lc.wipeEpoch())
+    s.lc.keepOnlyAuthors(new Set([A]))
+    s.gate.resolve(BYTES)
+    t.is(await s.pending, 'blob:fresh-image/jpeg', name + ': shown')
+    await settleHeld()
+    t.is(s.store.calls.keep, 0, name + ': not kept')
+  }
+})
+
+test('a peek load queued across a revoke is not kept, even when keepOnlyAuthors opens the gate during its fetch', async (t) => {
+  const { revokeMedia } = await loadCache()
+  const gate = deferred()
+  const { loadKept, store, args, lc } = await peekSetup({ fetchBytes: () => gate.promise })
+  t.teardown(() => lc.wipeLocalCaches())
+  keepOnlyAnswer = []
+  t.teardown(() => { keepOnlyAnswer = undefined })
+  lc.noteBlocksKnown(lc.wipeEpoch())
+  lc.setAllowedAuthors(null)
+  const requestedGeneration = lc.cacheGeneration()
+  revokeMedia([{ core: CORE, start: 1, blocks: 1 }])
+  const pending = loadKept({ ...args, requestedGeneration })
+  await new Promise((resolve) => setImmediate(resolve))
+  lc.keepOnlyAuthors(new Set([A]))
+  gate.resolve(BYTES)
+  t.is(await pending, 'blob:fresh-image/jpeg', 'shown')
+  await settleHeld()
+  t.is(store.calls.keep, 0, 'not kept')
+})
+
 test('a blocked author\'s peek copy is not read back', async (t) => {
   const { loadKept, store, fetched, args, lc } = await peekSetup()
   t.teardown(() => lc.wipeLocalCaches())
@@ -480,6 +732,61 @@ test('a blocked author\'s peek copy is not read back', async (t) => {
   t.is(await loadKept(args), 'blob:fresh-image/jpeg', 'blocks unknown: the copy is not read')
   t.is(store.calls.keptUrl, 0)
   t.is(fetched.n, 1)
+})
+
+test('a seeded list reads a peek copy back before block.list answers', async (t) => {
+  const { loadKept, store, fetched, args, lc } = await peekSetup()
+  t.teardown(() => lc.wipeLocalCaches())
+  store.files.set('peekPosts/' + STRANGER + '-' + CORE + '-1', 'file:///kept/peek')
+  t.is(await loadKept(args), 'blob:fresh-image/jpeg', 'no list: fetched instead')
+  t.is(store.calls.keptUrl, 0)
+  t.is(fetched.n, 1)
+  lc.noteBlocksSeeded(lc.wipeEpoch())
+  t.is(await loadKept(args), 'file:///kept/peek', 'seeded: read')
+  t.is(fetched.n, 1, 'no fetch')
+  lc.setAllowedAuthors(null)
+  t.is(await loadKept(args), 'file:///kept/peek', 'no follow set needed')
+  t.is(fetched.n, 1)
+})
+
+test('a seeded list never reads a denied author\'s peek copy', async (t) => {
+  const { loadKept, store, fetched, args, lc } = await peekSetup()
+  t.teardown(() => lc.wipeLocalCaches())
+  store.files.set('peekPosts/' + STRANGER + '-' + CORE + '-1', 'file:///kept/peek')
+  lc.noteBlocksSeeded(lc.wipeEpoch())
+  lc.denyAuthors([STRANGER])
+  t.is(await loadKept(args), 'blob:fresh-image/jpeg')
+  t.is(store.calls.keptUrl, 0)
+  t.is(store.calls.keep, 0)
+  t.is(fetched.n, 1)
+})
+
+test('a peek fetch under only a seeded list is not kept', async (t) => {
+  const { loadKept, store, fetched, args, lc } = await peekSetup()
+  t.teardown(() => lc.wipeLocalCaches())
+  lc.noteBlocksSeeded(lc.wipeEpoch())
+  t.is(await loadKept(args), 'blob:fresh-image/jpeg', 'shown, not kept')
+  t.is(store.calls.keptUrl, 1, 'the store was asked')
+  t.is(store.calls.keep, 0)
+  t.is(fetched.n, 1)
+  lc.setAllowedAuthors(null)
+  t.is(await loadKept(args), 'blob:fresh-image/jpeg')
+  t.is(store.calls.keep, 0, 'nor without a follow set')
+})
+
+test('keptBytes: a seeded list reads the peek kind held as bytes', async (t) => {
+  const reads = []
+  const { loadKept, fetched, args, lc } = await peekSetup({
+    keptBytes: async (kind) => { reads.push(kind); return new Uint8Array([6, 6, 6, 6]) },
+    urlFromBytes: (bytes, mime) => 'blob:held-' + bytes[0]
+  })
+  t.teardown(() => lc.wipeLocalCaches())
+  t.is(await loadKept({ ...args, urlFromBytes: (bytes, mime) => 'blob:fresh-' + mime }), 'blob:fresh-image/jpeg', 'no list: fetched')
+  t.alike(reads, [], 'nothing read')
+  lc.noteBlocksSeeded(lc.wipeEpoch())
+  t.is(await loadKept(args), 'blob:held-6')
+  t.alike(reads, ['peekPosts'])
+  t.is(fetched.n, 1, 'only the first load fetched')
 })
 
 test('a purge during a peek fetch prevents the keep', async (t) => {
