@@ -344,9 +344,10 @@ test('a timeout after a group append is uncertain and rereading finds one post',
 test('group reports retain the core signing restriction and node.info has no capabilities', async (t) => {
   const m = await person(t)
   const params = { nonce: 'a'.repeat(43), target: OTHER, reason: 'outro', seq: 1, quote: 'texto' }
-  const denied = { code: 'USAGE', message: 'assinatura disponível só no navegador' }
-  t.alike(await failure(m.call('report.sign', params)), denied)
-  t.alike(await failure(m.call('report.sign', { ...params, writer: OTHER, group: OTHER })), denied)
+  const signed = await m.call('report.sign', params)
+  t.ok(/^[0-9a-f]{128}$/.test(signed.signature) && /^[0-9a-f]{64}$/.test(signed.signer), 'a post report is signed')
+  t.alike(Object.keys(signed).sort(), ['signature', 'signer'])
+  t.alike(await failure(m.call('report.sign', { ...params, writer: OTHER, group: OTHER })), { code: 'USAGE', message: 'no nó core, só denúncia de publicação ou de conta' })
   t.alike(await m.call('node.info'), {
     publicKey: m.publicKey, memberCert: true, followCount: 0, sync: { state: 'idle' }, publicDht: false, postEdit: true
   })

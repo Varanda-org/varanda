@@ -11,6 +11,7 @@ const b4a = require('b4a')
 const crypto = require('hypercore-crypto')
 const { createModeratorCert } = require('@varanda/core/lib/cert')
 const { createSnapshot } = require('@varanda/core/lib/blocklist')
+const { diaryKeyOfSigner } = require('@varanda/core/lib/diary-signer')
 const {
   openModerationStore,
   FILE,
@@ -33,6 +34,12 @@ const NONCE = 'n'.repeat(43)
 
 function key () {
   return b4a.toString(crypto.keyPair().publicKey, 'hex')
+}
+
+// A core node: the diary key is the manifest hash of the signer.
+function coreKey () {
+  const kp = crypto.keyPair()
+  return { signer: b4a.toString(kp.publicKey, 'hex'), hex: b4a.toString(diaryKeyOfSigner(kp.publicKey), 'hex') }
 }
 
 function clock (start = T0) {
@@ -357,6 +364,80 @@ test('a listing row on disk loads; one with a writer, an anexo or no seq is refu
     await rejects(t, bad.add(report(key())), 'indisponivel', 'add refused')
     t.is(fs.readFileSync(path.join(dir, FILE), 'utf8'), bytes, 'never rewritten')
   }
+})
+
+test('a core report keeps its signer, after a restart too; a browser row has no signer key', async (t) => {
+  const { dir, store, open } = setup(t)
+  const core = coreKey()
+  const { report: post } = await store.add(report(key(), core.hex, { signer: core.signer }))
+  t.is(post.signer, core.signer)
+  const { report: account } = await store.add(report(key(), core.hex, { seq: null, quote: '', signer: core.signer }))
+  t.is(account.kind, 'account')
+  t.is(account.signer, core.signer)
+  const { report: web } = await store.add(report(key()))
+  t.absent(Object.hasOwn(web, 'signer'), 'no key at all without a signer')
+  t.absent(Object.hasOwn(onDisk(dir).reports[web.id], 'signer'), 'nor on disk')
+  const again = open()
+  t.is(again.get(post.id).signer, core.signer, 'read back from disk')
+  t.is(again.get(account.id).signer, core.signer)
+  const dup = await again.add(report(post.target, core.hex))
+  t.is(dup.duplicate, true, 'dedup ignores the signer')
+  t.is(dup.report.signer, core.signer, 'the existing row answers unchanged')
+})
+
+test('add refuses a malformed signer, one that does not own the reporter, and one off a plain diary report', async (t) => {
+  const { dir, store } = setup(t)
+  const core = coreKey()
+  const bytes = new Uint8Array([0x47, 0x49, 0x46, 0x38, 0x39, 0x61, 1, 2, 3])
+  const anexo = { bytes, mime: 'image/gif', sha256: require('node:crypto').createHash('sha256').update(bytes).digest('hex') }
+  // The same anexo is accepted without a signer: only the signer is refused.
+  t.is((await store.add(report(key(), key(), { writer: key(), group: key(), quote: '', anexo }))).duplicate, false)
+  const before = fs.readFileSync(path.join(dir, FILE), 'utf8')
+  const bad = [
+    [{ signer: core.signer.toUpperCase() }, 'upper case'],
+    [{ signer: core.signer.slice(2) }, 'short'],
+    [{ signer: 7 }, 'not a string'],
+    [{ signer: key() }, 'another key'],
+    [{ signer: core.signer, reporter: key() }, 'a reporter it does not own'],
+    [{ signer: core.signer, writer: key(), group: key() }, 'with writer and group'],
+    [{ signer: core.signer, writer: key(), group: key(), quote: '', anexo }, 'with an anexo'],
+    [{ signer: core.signer, kind: 'listing' }, 'kind listing'],
+    [{ signer: core.signer, kind: 'dm' }, 'kind dm']
+  ]
+  for (const [extra, msg] of bad) await rejects(t, store.add(report(key(), core.hex, extra)), 'pedido-invalido', msg)
+  t.is(fs.readFileSync(path.join(dir, FILE), 'utf8'), before, 'nothing written')
+})
+
+test('a signer row on disk that does not own the reporter, or off a plain diary report, is refused and the file kept', async (t) => {
+  const mutations = [
+    (r) => ({ ...r, signer: key() }),
+    (r) => ({ ...r, signer: r.signer.toUpperCase() }),
+    (r) => ({ ...r, reporter: key() }),
+    (r) => ({ ...r, writer: key(), group: key() }),
+    (r) => ({ ...r, kind: 'listing' }),
+    (r) => ({ ...r, kind: 'dm' })
+  ]
+  for (const mutate of mutations) {
+    const { dir, store, open } = setup(t)
+    const core = coreKey()
+    const { report: r } = await store.add(report(key(), core.hex, { signer: core.signer }))
+    t.is(open().get(r.id).signer, core.signer, 'the written file loads')
+    const disk = onDisk(dir)
+    disk.reports[r.id] = mutate(disk.reports[r.id])
+    const bytes = JSON.stringify(disk)
+    fs.writeFileSync(path.join(dir, FILE), bytes)
+    const bad = open()
+    throwsCode(t, () => bad.list(), 'indisponivel', 'store refuses the row')
+    t.is(fs.readFileSync(path.join(dir, FILE), 'utf8'), bytes, 'never rewritten')
+  }
+  // A browser row (reporter = its own key) with a signer key is invalid too.
+  const { dir, store, open } = setup(t)
+  const web = key()
+  const { report: r } = await store.add(report(key(), web))
+  const disk = onDisk(dir)
+  disk.reports[r.id].signer = web
+  fs.writeFileSync(path.join(dir, FILE), JSON.stringify(disk))
+  throwsCode(t, () => open().list(), 'indisponivel', 'a key is never its own manifest diary')
 })
 
 test('decide with block grupo puts the group root key in the pending change', async (t) => {
@@ -1740,6 +1821,28 @@ test('forgetDeleted: reports about the member, its appeals, events and anexos go
   t.alike(reopened.get(filedBlocked.id), stripped, 'a stripped row reads back')
   // The reporter budget never counts a stripped row.
   t.is((await reopened.add(report(key(), D))).duplicate, false)
+})
+
+test('forgetDeleted: a stripped core report loses its signer, and so does a record', async (t) => {
+  const { store, m, c, open } = setup(t)
+  const D = coreKey()
+  const [T1, T2] = [key(), key()]
+  const blocked = (await store.add(report(T1, D.hex, { signer: D.signer }))).report
+  const discarded = (await store.add(report(T2, D.hex, { seq: null, quote: '', signer: D.signer }))).report
+  await store.decide(blocked.id, { decision: 'bloquear', by: MOD })
+  await store.decide(discarded.id, { decision: 'descartar', by: MOD })
+  await applyAll(store, m, 1, [T1])
+  c.t += 180 * 24 * HOUR
+  const res = await store.forgetDeleted(D.hex)
+  t.is(res.stripped, 1)
+  t.is(res.records, 1)
+  const stripped = store.get(blocked.id)
+  t.is(stripped.signature, null)
+  t.absent(Object.hasOwn(stripped, 'signer'), 'the stripped row has no signer')
+  t.absent(Object.hasOwn(store.get(discarded.id), 'signer'), 'the record has no signer')
+  const again = open()
+  t.alike(again.get(blocked.id), stripped, 'it reads back from disk')
+  t.absent(Object.hasOwn(again.get(discarded.id), 'signer'))
 })
 
 // Rows filed less than a day ago wait (the daily reporter budget counts them).
