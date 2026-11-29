@@ -17,7 +17,6 @@
 const { createRejectionLogger } = require('./unhandled')
 Bare.on('unhandledRejection', createRejectionLogger((line) => console.error(line)))
 
-const { createSession } = require('@varanda/core/lib/session')
 const { encodeFrame, createFrameDecoder, createServerDispatcher, MAX_REQUEST, MAX_MESSAGE } = require('@varanda/rpc')
 // Same module instance the session's '#fs' resolves to under Bare: read only
 // for the diagnostics line below.
@@ -153,6 +152,9 @@ function main () {
     console.error('varanda worklet: invalid configuration: kind')
     return close()
   }
+  // Hosted phones start kind 'web', and that path leaves the core session
+  // unused. Requiring it here keeps that module graph off the web start.
+  const { createSession } = require('@varanda/core/lib/session')
   let dm = null
   try {
     dm = coreDm(args)
