@@ -116,7 +116,7 @@ function shirt ({ size, tint, style }) {
   return (
     <Svg width={size} height={size} viewBox='0 0 24 24' style={style}>
       <Path
-        d='M9.5 2.5 C10.5 7 13.5 7 14.5 2.5 L14.5 4.5 L16 5.5 L22 8 L19.5 12.5 L16 11 V22 H8 V11 L4.5 12.5 L2 8 L8 5.5 L9.5 4.5 Z'
+        d='M9 4 C10 7 14 7 15 4 L22 8 L19.5 12.5 L16 11 V22 H8 V11 L4.5 12.5 L2 8 Z'
         fill='none'
         stroke={tint}
         strokeWidth={2}
