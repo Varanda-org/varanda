@@ -26,7 +26,7 @@
 
 import { Worklet } from 'react-native-bare-kit'
 import { Directory, Paths } from 'expo-file-system'
-import { createClient, encodeFrame, createFrameDecoder, MAX_REQUEST, MAX_MESSAGE, EVENTS } from '@varanda/rpc'
+import { createClient, encodeFrame, encodeFrameText, createFrameDecoder, MAX_REQUEST, MAX_MESSAGE, EVENTS } from '@varanda/rpc'
 import bundle from '../../assets/worklet/main.bundle.js'
 import { bootSpan, monotonicNow, perfOn } from '../perfMarks.js'
 import { coreAccountOrigin } from '../config.js'
@@ -96,8 +96,10 @@ function launch (args, { onEvent, id = null } = {}) {
   }
 
   client = createClient({
-    send: (message) => {
-      ipc.write(encodeFrame(message, MAX_REQUEST))
+    // `text` is the client's own JSON of `message`: framing it skips a
+    // second stringify of every request.
+    send: (message, text) => {
+      ipc.write(typeof text === 'string' ? encodeFrameText(text, MAX_REQUEST) : encodeFrame(message, MAX_REQUEST))
     }
   })
   const decoder = createFrameDecoder({

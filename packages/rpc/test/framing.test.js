@@ -1,7 +1,7 @@
 'use strict'
 
 const test = require('brittle')
-const { encodeFrame, createFrameDecoder, parseMessage, MAX_MESSAGE } = require('..')
+const { encodeFrame, encodeFrameText, createFrameDecoder, parseMessage, MAX_MESSAGE, RpcError } = require('..')
 
 function collect (max) {
   const messages = []
@@ -35,6 +35,87 @@ test('encodeFrame: big-endian length prefix', async (t) => {
   t.alike(f.subarray(4), body)
   await t.exception.all(() => encodeFrame([]), /objeto/)
   await t.exception.all(() => encodeFrame({ a: 'x'.repeat(100) }, 50), /grande demais/)
+})
+
+// The JSON text the dispatcher hands to send(message, text).
+const FIXTURES = {
+  ascii: { v: 1, id: 7, method: 'post.create', params: { text: 'hello' } },
+  accented: { v: 1, id: 8, ok: true, result: { name: 'São João, ação' } },
+  emoji: { v: 1, event: 'warning', seq: 1, data: { line: 'oi \u{1f600}\u{1f1e7}\u{1f1f7}' } },
+  'lone surrogate': { v: 1, id: 9, ok: true, result: { a: 'x\ud800y', b: '\udfff' } }
+}
+
+test('encodeFrameText: byte-equal to encodeFrame', (t) => {
+  for (const [label, obj] of Object.entries(FIXTURES)) {
+    const text = JSON.stringify(obj)
+    t.alike(encodeFrameText(text), encodeFrame(obj), label)
+    t.alike(encodeFrameText(text, 4096), encodeFrame(obj, 4096), label + ' with max')
+  }
+})
+
+test('encodeFrameText: a raw lone surrogate is written as U+FFFD, as utf8Encode does', (t) => {
+  const f = encodeFrameText('{"a":"\ud800"}')
+  t.is(new DataView(f.buffer).getUint32(0, false), 11, 'counted as 3 bytes')
+  t.alike(Array.from(f.subarray(4)), [0x7b, 0x22, 0x61, 0x22, 0x3a, 0x22, 0xef, 0xbf, 0xbd, 0x22, 0x7d])
+})
+
+test('encodeFrameText: same size refusal as encodeFrame at, under and over the limit', async (t) => {
+  // 'é' is 2 bytes and 1 code unit; the emoji 4 bytes and 2 code units.
+  const objs = [
+    { a: 'x'.repeat(20) },
+    { a: 'é'.repeat(20) },
+    { a: '\u{1f600}'.repeat(10) },
+    { a: 'x\ud800' }
+  ]
+  for (const obj of objs) {
+    const text = JSON.stringify(obj)
+    const bytes = new TextEncoder().encode(text).byteLength
+    for (const max of [bytes - 1, bytes, bytes + 1]) {
+      let a = null
+      let b = null
+      try { a = encodeFrame(obj, max) } catch (err) { a = err }
+      try { b = encodeFrameText(text, max) } catch (err) { b = err }
+      const label = text.slice(0, 12) + ' max ' + (max - bytes)
+      if (max < bytes) {
+        t.ok(a instanceof RpcError && b instanceof RpcError, label + ': both refuse')
+        t.is(b.code, a.code, label)
+        t.is(b.message, 'mensagem grande demais', label)
+        t.is(a.message, b.message, label)
+      } else {
+        t.ok(b instanceof Uint8Array, label + ': accepted')
+        t.alike(b, a, label + ': same bytes')
+      }
+    }
+  }
+  // Multibyte across the edge: 9 code units fit a 10 byte limit, 10 bytes do not.
+  t.ok(encodeFrameText('{"a":"é"}', 10) instanceof Uint8Array)
+  await t.exception.all(() => encodeFrameText('{"a":"é"}', 9), /grande demais/)
+})
+
+test('encodeFrameText: refuses a non-string and never allocates past max', async (t) => {
+  for (const bad of [undefined, null, 1, {}, ['{}'], new Uint8Array(2)]) {
+    let err = null
+    try { encodeFrameText(bad) } catch (e) { err = e }
+    t.ok(err instanceof RpcError, typeof bad)
+    t.is(err.code, 'USAGE')
+    t.is(err.message, 'mensagem não é texto')
+  }
+  const sizes = []
+  const Real = globalThis.Uint8Array
+  class Spy extends Real {
+    constructor (...args) {
+      if (typeof args[0] === 'number') sizes.push(args[0])
+      super(...args)
+    }
+  }
+  const big = '{"a":"' + 'é'.repeat(1000) + '"}'
+  globalThis.Uint8Array = Spy
+  try {
+    await t.exception.all(() => encodeFrameText(big, 1024), /grande demais/)
+  } finally {
+    globalThis.Uint8Array = Real
+  }
+  t.alike(sizes, [], 'refused before any buffer')
 })
 
 test('decoder: one byte at a time', (t) => {
