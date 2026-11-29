@@ -324,6 +324,115 @@ test('after a rotation the stored list of the other kind is re-signed under the 
   t.alike(acceptHiddenList(oldHidden, out.hiddenList, association), { ok: true })
 })
 
+test('applyHidden signs panel hides with source painel, and hideSources tells them apart', async (t) => {
+  await testnet(t)
+  const { root, assocDir, modDir, association, moderator } = setup(t)
+  const { applyHidden, hideSources, NO_HIDDEN_LIST } = require('../lib/commands/mod')
+  const hiddenFile = path.join(modDir, 'hidden-posts.json')
+  const opts = (extra) => ({ association, now: () => new Date('2026-11-29T12:00:00.000Z'), ...extra })
+  t.is(cli(['mod', 'block', A, '--new-list', '--no-publish', '--data', modDir]).status, 0)
+  const blocklist = fs.readFileSync(path.join(modDir, 'blocklist.json'), 'utf8')
+  const linesBefore = auditLines(modDir).length
+
+  // No list yet: refused without newList, nothing written.
+  t.exception(() => applyHidden(modDir, { hide: [B + ':7'] }, opts()), new RegExp('^Error: ' + NO_HIDDEN_LIST + '$'))
+  t.absent(fs.existsSync(hiddenFile))
+  t.is(auditLines(modDir).length, linesBefore)
+
+  const first = applyHidden(modDir, { hide: [B + ':7'] }, opts({ newList: true }))
+  t.is(first.list.seq, 1)
+  t.is(first.list.moderator, moderator)
+  t.alike(first.list.hiddenPosts, [B + ':7'])
+  t.is(first.snapshot, null, 'the blocklist certificate is current: no companion')
+  t.alike(verifyHiddenList(first.list, association), { ok: true })
+  t.alike(readHidden(modDir), first.list)
+  t.is(fs.readFileSync(path.join(modDir, 'blocklist.json'), 'utf8'), blocklist, 'blocklist.json is untouched')
+
+  t.exception(() => applyHidden(modDir, {}, opts({ newList: true })), /^Error: este diretório já tem uma lista de publicações ocultas$/)
+  t.is(readHidden(modDir).seq, 1)
+
+  // Hides before unhides: B:7 is hidden again and then given back.
+  const second = applyHidden(modDir, { hide: [C + ':12', B + ':7'], unhide: [B + ':7'] }, opts())
+  t.is(second.list.seq, 2)
+  t.alike(second.list.hiddenPosts, [C + ':12'])
+  t.is(second.snapshot, null)
+  t.alike(acceptHiddenList(first.list, second.list, association), { ok: true })
+  const date = '2026-11-29T12:00:00.000Z'
+  t.alike(auditLines(modDir).slice(linesBefore).map((l) => JSON.parse(l)), [
+    { op: 'hide', post: B + ':7', seq: 1, date, source: 'painel' },
+    { op: 'hide', post: C + ':12', seq: 2, date, source: 'painel' },
+    { op: 'hide', post: B + ':7', seq: 2, date, source: 'painel' },
+    { op: 'unhide', post: B + ':7', seq: 2, date, source: 'painel' }
+  ])
+
+  // Empty edits still re-sign, at seq + 1, with no audit line.
+  const lines = auditLines(modDir).length
+  const empty = applyHidden(modDir, {}, opts())
+  t.is(empty.list.seq, 3)
+  t.alike(empty.list.hiddenPosts, [C + ':12'])
+  t.is(auditLines(modDir).length, lines)
+
+  // Only canonical refs, checked before anything is signed.
+  for (const bad of [B.toUpperCase() + ':7', B + ':07', B + ':0', B + ':7 ', B, 7, null, { author: B, seq: 7 }]) {
+    t.exception.all(() => applyHidden(modDir, { hide: [bad] }, opts()), TypeError, 'hide ' + JSON.stringify(bad))
+    t.exception.all(() => applyHidden(modDir, { unhide: [C + ':12', bad] }, opts()), TypeError, 'unhide ' + JSON.stringify(bad))
+  }
+  t.is(readHidden(modDir).seq, 3, 'a bad ref signs nothing')
+  t.is(auditLines(modDir).length, lines)
+
+  // 512 posts fit, a 513th is refused and nothing is written. Only the final
+  // set counts: a full list with an unhide and a replacement hide fits.
+  const refs = []
+  for (let i = 1; i < 512; i++) refs.push(A + ':' + i)
+  t.is(applyHidden(modDir, { hide: refs }, opts()).list.hiddenPosts.length, 512)
+  const full = fs.readFileSync(hiddenFile, 'utf8')
+  const fullLines = auditLines(modDir).length
+  t.exception(() => applyHidden(modDir, { hide: [A + ':999'] }, opts()), /^Error: lista cheia \(máximo 512\)$/)
+  t.is(fs.readFileSync(hiddenFile, 'utf8'), full)
+  t.is(auditLines(modDir).length, fullLines)
+  const swapped = applyHidden(modDir, { hide: [A + ':999'], unhide: [A + ':1'] }, opts())
+  t.is(swapped.list.hiddenPosts.length, 512)
+  t.ok(swapped.list.hiddenPosts.includes(A + ':999'))
+  t.is(applyHidden(modDir, { unhide: [A + ':510', A + ':511'] }, opts()).list.hiddenPosts.length, 510)
+
+  // hideSources: the last 'hide' line of each ref decides; mod hide is
+  // 'operacao', and so is a line written before the source field existed.
+  t.is(cli(['mod', 'hide', B, '9', '--no-publish', '--data', modDir]).status, 0)
+  t.is(cli(['mod', 'hide', C, '12', '--no-publish', '--data', modDir]).status, 0)
+  fs.appendFileSync(path.join(modDir, 'moderation.jsonl'), JSON.stringify({ op: 'hide', post: A + ':2', seq: 1, date }) + '\n')
+  const sources = hideSources(modDir, [A + ':3', A + ':2', B + ':7', B + ':9', C + ':12', B + ':1'])
+  t.alike([...sources], [
+    [A + ':3', 'painel'],
+    [A + ':2', 'operacao'],
+    [B + ':7', 'painel'],
+    [B + ':9', 'operacao'],
+    [C + ':12', 'operacao'],
+    [B + ':1', 'operacao']
+  ])
+  t.is(hideSources(modDir, []).size, 0)
+  t.alike([...hideSources(path.join(root, 'nowhere'), [A + ':3'])], [[A + ':3', 'operacao']])
+
+  // After a rotation the stored blocklist is re-signed and returned, never published.
+  const newDir = path.join(root, 'mod2')
+  const init = cli(['mod', 'init', '--association', association, '--data', newDir])
+  t.is(init.status, 0, init.stderr)
+  const moderator2 = /([0-9a-f]{64})/.exec(init.stdout)[1]
+  const certFile = path.join(root, 'moderator2-cert.json')
+  fs.writeFileSync(certFile, JSON.stringify(assoc.issueModeratorCertificate(assocDir, { moderator: moderator2 })))
+  t.is(cli(['mod', 'cert', 'add', '--cert-file', certFile, '--data', newDir]).status, 0)
+  fs.copyFileSync(path.join(modDir, 'blocklist.json'), path.join(newDir, 'blocklist.json'))
+  fs.copyFileSync(hiddenFile, path.join(newDir, 'hidden-posts.json'))
+  const oldSnapshot = readList(modDir)
+  const rotated = applyHidden(newDir, {}, opts())
+  t.is(rotated.list.moderator, moderator2)
+  t.ok(rotated.snapshot, 'the older blocklist is re-signed')
+  t.is(rotated.snapshot.moderator, moderator2)
+  t.is(rotated.snapshot.seq, oldSnapshot.seq + 1)
+  t.alike(rotated.snapshot.blocked, oldSnapshot.blocked)
+  t.alike(readList(newDir), rotated.snapshot)
+  t.alike(acceptSnapshot(oldSnapshot, rotated.snapshot, association), { ok: true })
+})
+
 test('mod refuses foreign dirs, foreign certificates and a damaged list', async (t) => {
   await testnet(t)
   const { root, assocDir, modDir, association } = setup(t)

@@ -754,6 +754,49 @@ test('reconcile learns a human decision whose hook never ran and drops reads of 
   cleanLogs(t, env.logs)
 })
 
+test('learning: a human ocultar teaches nothing, never fails the job, drops the cached read, and a later report of the post stays with a person', async (t) => {
+  const env = setup(t, { mode: 'auto' })
+  const r = env.report({}, { text: SPAM + ' oculto' })
+  env.worker.onReport(r)
+  await env.worker.idle()
+  t.is(env.ledger.get(r.id).code, 'frio')
+  t.ok(env.ledger.read(r.id) !== null, 'read cached before the decision')
+  env.worker.onHumanDecision(env.moderation.human(r.id, 'ocultar'))
+  await env.worker.idle()
+  t.is(env.exemplars.size(), 0, 'no exemplar from the hook')
+  t.is(env.ledger.read(r.id), null, 'cached read dropped by the hook')
+  // A warm bank would block this text; the post was already decided by a person.
+  env.warm()
+  const again = env.moderation.addReport({ target: r.target, seq: r.seq })
+  env.worker.onReport(again)
+  await env.worker.idle()
+  t.is(env.moderation.decideCalls.length, 0, 'no automatic decision')
+  t.is(env.moderation.get(again.id).status, 'aberta')
+  t.is(env.ledger.get(again.id).code, 'recurso')
+  // The reconcile path: a decision whose hook never ran.
+  const viaScan = env.report({}, { text: SPAM + ' oculto sem gancho' })
+  env.ledger.putRead(viaScan.id, {
+    target: viaScan.target,
+    seq: viaScan.seq,
+    contentHash: hashOf(SPAM + ' oculto sem gancho'),
+    text: SPAM + ' oculto sem gancho',
+    hasMedia: false,
+    hasQuote: false,
+    hasPoll: false,
+    textCp: 40,
+    truncated: false,
+    embedding: quantize(fakeEmbed(SPAM + ' oculto sem gancho'))
+  })
+  const size = env.exemplars.size()
+  env.moderation.human(viaScan.id, 'ocultar')
+  await env.worker.runOnce()
+  await env.worker.idle()
+  t.is(env.exemplars.size(), size, 'no exemplar from the reconcile')
+  t.is(env.ledger.read(viaScan.id), null, 'cached read dropped by the reconcile')
+  t.absent(env.logs.some((l) => l.reason === 'pedido-invalido'), 'no job failed on the exemplar store')
+  cleanLogs(t, env.logs)
+})
+
 test('a group message report is never read, triaged or learned while a diary report still is', async (t) => {
   const env = setup(t, { mode: 'auto' })
   env.warm()

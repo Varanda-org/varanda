@@ -146,6 +146,8 @@ const ERROR_STATUS = Object.freeze({
   // A block of a key without a linked account that the seeder did not
   // confirm as a served diary (it could be a group root).
   'alvo-nao-confirmado': 409,
+  // An 'Ocultar' whose post the seeder did not hand out as a valid post.
+  'publicacao-nao-confirmada': 409,
   'ja-revertido': 409,
   // Excluir conta (./delete-routes.js): the key deleted its account, and a
   // person who still owns a live page is asked to close or hand it over first.
@@ -788,6 +790,8 @@ function checkRawPost (req, origin) {
 // never the public debug key (./webauthn.js passkeyOrigins).
 // `listingReader` (a createListingReader of ./feira-read.js, or null) is the
 // one loopback listing reader, shared by the Feira entry and ./mod-routes.js.
+// `postReader` (a createPostReader of ./ai/read-post.js, or null: every
+// 'Ocultar' is then refused) is passed to ./mod-routes.js.
 // `feiraInvites` (the Feira's openInvitesStore, feira-invites.json, or null:
 // off) turns the /account/feira/* routes of ./feira-routes.js on together
 // with `listingReader`; `invites` is then the ./invites-pair.js facade over
@@ -840,6 +844,7 @@ function createAccountServer ({
   passkeys = null,
   deletionRequests = null,
   listingReader = null,
+  postReader = null,
   feiraInvites = null,
   androidCertSha256 = '',
   maxConnections = MAX_SOCKETS,
@@ -893,6 +898,7 @@ function createAccountServer ({
     usage,
     groupCheck,
     listingReader,
+    postReader,
     panelDir,
     log,
     now,

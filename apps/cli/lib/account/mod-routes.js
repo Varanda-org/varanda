@@ -42,7 +42,8 @@ const { MAX_REPORTS, MAX_APPEALS, AI_ACTOR, OWNER_ACTOR, ANEXO_MAX_BYTES, ANEXO_
 //     cookie and no Origin rule; a signature by the association-certified
 //     moderator key over a single-use server nonce, bound to this origin and
 //     the exact body (packages/core/lib/mod-request.js), is the authority.
-//     api/ack carries a whole blocklist snapshot, so it is read like an
+//     api/ack carries a whole blocklist snapshot (and, from an operator
+//     that signs hidden posts, the hidden-posts list), so it is read like an
 //     anexo (a declared length, an idle cut, a deadline that grows with the
 //     length) and, like it, with no slot cap: a slot taken before the moderator
 //     signature is checked would let an anonymous sender keep the operator
@@ -123,8 +124,9 @@ const B64_RE = /^[A-Za-z0-9+/]*={0,2}$/
 const ANEXO_CSP = "default-src 'none'; sandbox"
 // A legal snapshot is at most 1179648 bytes (blocklist.js MAX_SNAPSHOT_BYTES)
 // plus at most 4096 change ids of up to 67 JSON bytes each (mod-request.js
-// MAX_CHANGE_IDS, 274432 bytes), plus the signed fields: 1.5 MiB leaves
-// about 115 KB of room.
+// MAX_CHANGE_IDS, 274432 bytes), plus one hidden-posts list of at most 49152
+// bytes (blocklist.js MAX_HIDDEN_BYTES): 1503232 bytes, plus the signed
+// fields, so 1.5 MiB leaves about 69 KB of room.
 const ACK_BODY_MAX = 1572864
 // With no slot cap (see the header), the bodies held in memory at once are
 // at most the server's maxConnections (default MAX_SOCKETS, 64) times
@@ -268,6 +270,10 @@ function createModRoutes ({
   // readCurrent serves the panel's 'Ver anúncio' of a listing report: the
   // seeder's folded current version, never the Feira index.
   listingReader = null,
+  // A createPostReader instance (./ai/read-post.js) or null. Only its read
+  // serves 'ocultar': the seeder's own copy of the reported post, never the
+  // reporter's quote.
+  postReader = null,
   panelDir = path.join(__dirname, 'panel'),
   log = () => {},
   now = Date.now,
@@ -281,6 +287,7 @@ function createModRoutes ({
   if (usage === null || usage === undefined || typeof usage.view !== 'function') usage = null
   if (groupCheck === null || groupCheck === undefined || typeof groupCheck.check !== 'function') groupCheck = null
   if (listingReader === null || listingReader === undefined || typeof listingReader.readCurrent !== 'function') listingReader = null
+  if (postReader === null || postReader === undefined || typeof postReader.read !== 'function') postReader = null
   // The subset rule enforced here too (not only where the env is parsed): a
   // stats e-mail that is not a moderator can never hold a session anyway,
   // and keeping it out makes that explicit.
@@ -801,6 +808,26 @@ function createModRoutes ({
     }
   }
 
+  // 'Ocultar' signs a ref (diary, seq) into a list every node enforces, and
+  // the reporter picks that seq while the quote is only the reporter's word.
+  // A listed seq that holds no post is never fetched (docs/protocol.md,
+  // Enforcement), so hiding one would silently drop whatever record sits
+  // there. The seeder must therefore hand out a valid post record at that
+  // seq under a valid member certificate first: ok, or 'edicao-incerta'
+  // (a post whose newest edit is unknown, which proves the record just the
+  // same). -> { ok: true } | { ok: false, code }. Never throws.
+  async function confirmPost (r) {
+    if (postReader === null) return { ok: false, code: 'config' }
+    try {
+      const v = await postReader.read({ diaryKey: r.target, seq: r.seq })
+      if (v !== null && typeof v === 'object' && (v.ok === true || v.code === 'edicao-incerta')) return { ok: true }
+      const code = v !== null && typeof v === 'object' && typeof v.code === 'string' && /^[a-z-]{1,32}$/.test(v.code) ? v.code : 'recusado'
+      return { ok: false, code }
+    } catch {
+      return { ok: false, code: 'recusado' }
+    }
+  }
+
   // { seq, at } of the last acked snapshot, or null before the first.
   function publishedInfo () {
     const { published } = moderation.pending()
@@ -872,19 +899,34 @@ function createModRoutes ({
     }
   }
 
+  // A pending hide or unhide of one post: never `by` (an e-mail).
+  function projectHide (h, cache) {
+    if (h === null || h === undefined) return null
+    return {
+      id: h.id,
+      op: h.op,
+      member: h.member,
+      seq: h.seq,
+      username: usernameOf(h.member, cache),
+      at: h.at,
+      reportIds: [...h.reportIds],
+      claimedAt: h.claimedAt ?? null
+    }
+  }
+
   // The counts leave out the moderator's own cases too: a count above what
   // api/reports shows would tell them someone reported them.
   async function me (req, res, session) {
     const own = ownMember(session)
     const { reports: rows } = store(() => moderation.list({ status: 'aberta', limit: MAX_REPORTS, exclude: own }))
-    const { changes } = store(() => moderation.pending())
+    const { changes, hides } = store(() => moderation.pending())
     const { appeals: waiting } = store(() => moderation.listAppeals({ status: 'aberta', limit: MAX_APPEALS, exclude: own, excludeBy: session.email }))
     send(res, 200, {
       email: session.email,
       published: store(publishedInfo),
       open: rows.length,
       appeals: waiting.length,
-      pending: changes.filter((c) => c.member !== own).length,
+      pending: changes.filter((c) => c.member !== own).length + hides.filter((h) => h.member !== own).length,
       // Present only for the stats allow-list; never `stats: false`, so
       // everyone else gets the exact body they always got.
       ...(canSeeStats(session) ? { stats: true } : {})
@@ -1002,6 +1044,7 @@ function createModRoutes ({
     const own = ownMember(session)
     if (row === null || ownCase(row, own)) throw refuse('nao-encontrado')
     const note = body.note === undefined ? '' : body.note
+    if (body.decision === 'ocultar') return decideHide(res, session, id, row, body, note)
     const block = body.block === undefined ? 'diario' : body.block
     // Blocking one's own diary as a "group" would also hide it from them in
     // api/blocked.
@@ -1042,6 +1085,22 @@ function createModRoutes ({
     afterAnswer(() => triage.onHumanDecision(result.report))
   }
 
+  // 'Ocultar': only a post on the author's own diary, and no block of any
+  // kind. confirmTarget and confirmGroup are not asked: nothing is blocked.
+  async function decideHide (res, session, id, row, body, note) {
+    if (row.kind !== 'post' || row.writer !== null || row.group !== null || !Number.isInteger(row.seq) || body.block !== undefined) throw refuse('pedido-invalido')
+    const v = await confirmPost(row)
+    if (!v.ok) {
+      log({ event: 'publicacao', reason: v.code })
+      throw refuse('publicacao-nao-confirmada')
+    }
+    const result = await storeAsync(() => moderation.decide(id, { decision: 'ocultar', by: session.email, note }))
+    log({ event: 'decided', reason: result.report.status })
+    const cache = new Map()
+    send(res, 200, { report: projectReport(result.report, cache), change: null, hide: projectHide(result.hide, cache) })
+    afterAnswer(() => triage.onHumanDecision(result.report))
+  }
+
   // "Reabrir" on an AI decision in Histórico: the report goes back to the
   // open queue for a person. The store refuses anything but an AI decision
   // ('sem-permissao'), an open report ('ja-revertido') and an AI `by`, and
@@ -1061,12 +1120,13 @@ function createModRoutes ({
     const cache = new Map()
     const own = ownMember(session)
     const list = store(() => moderation.blocked()).filter(({ member }) => member !== own)
-    const { changes } = store(() => moderation.pending())
+    const { changes, hides } = store(() => moderation.pending())
     const groups = store(groupKeys)
     send(res, 200, {
       published: store(publishedInfo),
       blocked: list.map(({ member, reportIds, kind }) => ({ member, username: usernameOf(member, cache), reportIds: [...reportIds], kind })),
-      pending: changes.filter((c) => c.member !== own).map((c) => projectChange(c, cache, groups))
+      pending: changes.filter((c) => c.member !== own).map((c) => projectChange(c, cache, groups)),
+      hides: hides.filter((h) => h.member !== own).map((h) => projectHide(h, cache))
     })
   }
 
@@ -1161,15 +1221,18 @@ function createModRoutes ({
   }
 
   async function cancel (req, res, session, id) {
-    const { changes } = store(() => moderation.pending())
-    const target = changes.find((c) => c.id === id)
+    const { changes, hides } = store(() => moderation.pending())
+    const change = changes.find((c) => c.id === id)
+    const target = change !== undefined ? change : hides.find((h) => h.id === id)
     if (target === undefined || target.member === ownMember(session)) throw refuse('nao-encontrado')
     // No change of a deleted member is cancelled from the panel (Excluir
     // conta): a moderator's earlier block may be what keeps the diary out.
     if (typeof accounts.deletedAt === 'function' && accounts.deletedAt(target.member) !== null) throw refuse('conta-excluida')
-    const { change } = await storeAsync(() => moderation.cancel(id, { by: session.email }))
+    const result = await storeAsync(() => moderation.cancel(id, { by: session.email }))
     log({ event: 'cancel' })
-    send(res, 200, { change: projectChange(change, new Map()) })
+    // A hide blocked nothing, so the triage has nothing to unlearn.
+    if (change === undefined) return send(res, 200, { change: null, hide: projectHide(result.hide, new Map()) })
+    send(res, 200, { change: projectChange(result.change, new Map()) })
     // The change as it was before the cancel (its reportIds), read above.
     afterAnswer(() => triage.onCancel(target))
   }
@@ -1217,21 +1280,40 @@ function createModRoutes ({
 
   async function pull (req, res, body) {
     needModeration()
+    // `hides` is not signed (the bytes stay canonicalBody('pull')), so an
+    // older server verifies a newer CLI and ignores it. Only an operator that
+    // asks for hides gets any claimed: an older CLI never strands one.
+    const withHides = body.hides === true
     operatorAuth(body, 'pull', () => canonicalBody('pull'))
-    const result = await storeAsync(() => moderation.pull())
+    const result = await storeAsync(() => withHides ? moderation.pull({ hides: true }) : moderation.pull())
     log({ event: 'pull', reason: String(result.changes.length) })
     // Exactly { changes: [{ id, op, member, at, actor }], published: { snapshot } }
-    // (plan D1). `actor` is the store's projection ('ia' or 'pessoa'); the
+    // (plan D1), with hides: [{ id, op, post, at, actor }] between them when
+    // asked for. `actor` is the store's projection ('ia' or 'pessoa'); the
     // moderator's e-mail (`by`) never reaches the operator.
+    const changes = result.changes.map(({ id, op, member, at, actor }) => ({ id, op, member, at, actor }))
+    const published = { snapshot: result.published.snapshot }
+    if (!withHides) return send(res, 200, { changes, published })
     send(res, 200, {
-      changes: result.changes.map(({ id, op, member, at, actor }) => ({ id, op, member, at, actor })),
-      published: { snapshot: result.published.snapshot }
+      changes,
+      hides: result.hides.map(({ id, op, post, at, actor }) => ({ id, op, post, at, actor })),
+      published
     })
   }
 
   async function ack (req, res, body) {
     needModeration()
     const { changeIds, snapshot } = body
+    // A body with its own hiddenList key is signed over the three-key body;
+    // any other keeps the two-key bytes it always had. Only the store's ack
+    // checks the list, and nothing keeps a copy of it on the server.
+    if (Object.hasOwn(body, 'hiddenList')) {
+      const { hiddenList } = body
+      const cert = operatorAuth(body, 'ack', () => canonicalBody('ack', { changeIds, snapshot, hiddenList }))
+      const result = await storeAsync(() => moderation.ack({ changeIds, snapshot, moderatorCert: cert, hiddenList }))
+      log({ event: 'ack' })
+      return send(res, 200, { ok: true, seq: result.seq })
+    }
     const cert = operatorAuth(body, 'ack', () => canonicalBody('ack', { changeIds, snapshot }))
     const result = await storeAsync(() => moderation.ack({ changeIds, snapshot, moderatorCert: cert }))
     log({ event: 'ack' })
