@@ -13,7 +13,7 @@
 // Props: community (hex64 root key), afterGroup (a group to open once the
 // person joined, from a /g/ link), isTop (this screen is the visible one),
 // seenTick (bumped when a group was marked seen), onBack(),
-// onOpenGroup(group), onOpenInfo(community), onOpenAgenda(community, groups)
+// onOpenGroup(group, { unread }), onOpenInfo(community), onOpenAgenda(community, groups)
 // (the Agenda row: the events of the community's public groups, hosted only). The screen runs wherever the
 // node is hosted (site and installed app with an installation), like the
 // Comunidades tab.
@@ -523,7 +523,7 @@ export function Comunidade ({ community, afterGroup, isTop, seenTick, onBack, on
     setShareNote(await shareCommunity({ community, title: loadedName }))
   }
 
-  const openGroup = (g) => { if (typeof onOpenGroup === 'function') onOpenGroup(g) }
+  const openGroup = (g, options) => { if (typeof onOpenGroup === 'function') onOpenGroup(g, options) }
   // Informações holds the personal controls (leave, invite, members): a page
   // never reaches them.
   const canInfo = !asPage.page && info !== null && typeof onOpenInfo === 'function'
@@ -680,10 +680,10 @@ export function Comunidade ({ community, afterGroup, isTop, seenTick, onBack, on
             const detail = line !== '' ? line : [g.general === true ? 'grupo principal' : '', visibilityText, g.role ? roleLabel(g.role) : (isMember ? 'Entrar' : '')].filter(Boolean).join(' · ')
             const time = last !== null && typeof last.at === 'string' ? relativeTime(last.at, now) : ''
             const unread = unreadLabel(g.unread)
-            if (info.repair !== true || g.general === true) return <GroupRow key={g.group} group={g.group} image={g.image} imageAuthor={g.imageAuthor} visibility={g.visibility} title={name} detail={detail} own={own} time={time} unread={unread} onPress={() => openGroup(g.group)} />
+            if (info.repair !== true || g.general === true) return <GroupRow key={g.group} group={g.group} image={g.image} imageAuthor={g.imageAuthor} visibility={g.visibility} title={name} detail={detail} own={own} time={time} unread={unread} onPress={() => openGroup(g.group, unread !== '' ? { unread: true } : undefined)} />
             return (
               <View key={g.group}>
-                <GroupRow group={g.group} image={g.image} imageAuthor={g.imageAuthor} visibility={g.visibility} title={name} detail={detail} own={own} time={time} unread={unread} onPress={() => openGroup(g.group)} />
+                <GroupRow group={g.group} image={g.image} imageAuthor={g.imageAuthor} visibility={g.visibility} title={name} detail={detail} own={own} time={time} unread={unread} onPress={() => openGroup(g.group, unread !== '' ? { unread: true } : undefined)} />
                 <View style={[styles.block, styles.inline]}>
                   <Pill label='Tirar da lista' danger pending={act.pending} disabled={offline} onPress={() => setConfirm({ text: DROP_GROUP_TEXT, label: 'Tirar da lista', run: () => mutate('community.removeGroup', { community, group: g.group }) })} />
                 </View>

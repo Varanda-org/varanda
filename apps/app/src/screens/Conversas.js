@@ -1180,7 +1180,7 @@ export function Conversas ({
         <ConversationRow
           item={{ kind: 'dm', key: item.peer, preview: item.subtitle, mine: item.mine, at: item.at, unread: item.unread }}
           now={now}
-          onPress={() => onOpenThread(item.peer)}
+          onPress={() => onOpenThread(item.peer, item.unread === true ? { unread: true } : undefined)}
         />
       )
     }
@@ -1188,7 +1188,7 @@ export function Conversas ({
       <ConversationRow
         item={{ kind: 'group', key: item.group, name: item.title, visibility: item.visibility, image: item.image, imageAuthor: item.imageAuthor, preview: item.subtitle, mine: item.mine, at: item.at, unread: item.unread, ...seededThumbs.get(item.group) }}
         now={now}
-        onPress={() => onOpenGroup(item.group)}
+        onPress={() => onOpenGroup(item.group, item.unread > 0 ? { unread: true } : undefined)}
       />
     )
   }
