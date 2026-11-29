@@ -27,12 +27,20 @@
 // `uri` (instead of author and descriptor): a device-local blob: or file://
 // URI another module already verified (chat photos, ../media/chatMedia.js);
 // it is shown as is and nothing is fetched. Any other scheme is refused.
+// "Sincronizar só no Wi-Fi" on a metered connection (../media/networkHold.js):
+// a photo neither in the cache nor in the kept store is not fetched; the tile
+// says 'Toque para carregar' and a tap loads it. With tapRetry false the
+// tile stays a soft placeholder and the parent keeps the press. The person's
+// own photos and the full-screen viewer (MediaDemandContext) are not held.
 
-import { createContext, useContext, useEffect, useMemo, useRef, useState } from 'react'
+import { createContext, useContext, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
 import { fetch as expoFetch } from 'expo/fetch'
 import rpc from '@varanda/rpc'
 import { Animated, PixelRatio, Platform, Pressable, StyleSheet, Text, View } from 'react-native'
-import { perfMarks, useHosted } from '../node'
+import { perfMarks, useHosted, useMemberKey } from '../node'
+import { isMetered, subscribeMetered } from '../online'
+import { onWifiOnly, wifiOnly } from '../wifiOnly'
+import { HELD_LABEL, createHeldWaiters, createTapAllow, heldError, isHeld, mediaHeld, ownMedia } from '../media/networkHold'
 import { fetchMedia, validDescriptor } from '../media/fetch'
 import { nativeSubtle } from '../media/hash'
 import { perfEnabled } from '../perfMarks'
@@ -79,6 +87,29 @@ const isShownUrl = (url) => typeof url === 'string' && (url.startsWith('blob:') 
 // the in-memory cache. Off by default: everywhere else nothing changes.
 export const KeptOnlyContext = createContext(false)
 
+// True inside a layer the person opened on purpose (the full-screen viewer):
+// its photos load even while the network hold is on.
+export const MediaDemandContext = createContext(false)
+
+// Photos the person tapped to load on a metered connection, for this run.
+// Lock, sign-out, reset and a change of identity forget them with the other
+// local caches, so the next person does not see which photos were loaded.
+const tapAllow = createTapAllow()
+registerLocalCache({ wipe: () => tapAllow.clear() })
+
+// A held tile wakes when the same photo loads anywhere else.
+const heldWaiters = createHeldWaiters()
+
+const subscribeWifiOnly = (fn) => onWifiOnly(fn)
+
+// The switch and the connection, read by every photo tile. On the web
+// isMetered is always false, so nothing is held.
+function useNetworkHold () {
+  const metered = useSyncExternalStore(subscribeMetered, isMetered, isMetered)
+  const wifi = useSyncExternalStore(subscribeWifiOnly, wifiOnly, wifiOnly)
+  return { metered, wifiOnly: wifi }
+}
+
 // -> the kept file URI, or null. Only what loadKept would keep may be read:
 // persist and a lowercase hex64 author. Never a peek copy: the cold-start
 // preview does not show the Espiadinha. persist 'copy' reads the main kind,
@@ -98,7 +129,9 @@ export function keptOnlyUrl (kind, author, d, persist) {
   }
 }
 
-// -> { state: 'off' | 'loading' | 'ok' | 'error', url, retry }
+// -> { state: 'off' | 'loading' | 'ok' | 'error' | 'held', url, retry }
+// 'held': the network hold kept the fetch (the kept store was still read);
+// retry is the tap that loads it.
 // keepAs: true, false, 'peek' or 'copy', handed to loadKept as is. A
 // stranger's photo ('peek', or 'copy' of an author not followed) is fetched
 // as transient (fetchPersist false): never the unmanaged HTTP cache, only the
@@ -114,6 +147,16 @@ function useMedia (author, descriptor, keepAs, thumb = false) {
   const canFetch = !keptOnly && hosted === true
   const valid = validDescriptor(descriptor)
   const key = valid ? mediaKey(descriptor) : null
+  const net = useNetworkHold()
+  const memberKey = useMemberKey()
+  const demand = useContext(MediaDemandContext) === true
+  const own = ownMedia(author, memberKey)
+  const held = mediaHeld({ ...net, own, demand })
+  // The cache shares one queued load per key, so the hold is read live when
+  // that load starts: a tap, Wi-Fi coming back or a move to mobile data
+  // reaches it, even once its tile is gone.
+  const exemptRef = useRef(false)
+  exemptRef.current = own || demand
   const kept = useMemo(() => (keptOnly && key ? keptOnlyUrl('posts', author, descriptor, persist) : null), [keptOnly, key, author, persist])
   const [attempt, setAttempt] = useState(0)
   // Automatic retries done for this key (bounded by retryDelay).
@@ -127,12 +170,14 @@ function useMedia (author, descriptor, keepAs, thumb = false) {
     if (autoRef.current.key !== key) autoRef.current = { key, done: 0 }
     let alive = true
     let timer = null
+    let unwait = null
     const hit = cache.peek(key)
     if (hit) {
       setResult({ key, url: hit, error: false })
       return
     }
     setResult({ key, url: null, error: false })
+    const holdNow = () => mediaHeld({ wifiOnly: wifiOnly(), metered: isMetered(), own: exemptRef.current }) && !tapAllow.has(key)
     const fresh = attempt > 0
     const isThumb = thumb
     // Read now, not when the load leaves the queue: a purge while it waits
@@ -146,16 +191,34 @@ function useMedia (author, descriptor, keepAs, thumb = false) {
       keptUrl: keptStore.keptUrl,
       keptBytes: keptStore.keptBytes,
       keep: keptStore.keep,
-      fetchBytes: (d) => fetchMedia(author, d, { ...mediaHashDeps(), fresh, persist: fetchPersist(persist, author), fetch: mediaFetch() }),
+      fetchBytes: (d) => {
+        if (holdNow()) throw heldError()
+        return fetchMedia(author, d, { ...mediaHashDeps(), fresh, persist: fetchPersist(persist, author), fetch: mediaFetch() })
+      },
       urlFromBytes,
       generation: cacheGeneration,
       requestedGeneration,
       validate: isThumb ? thumbBytesOk : undefined
     })
     cache.get(key, load).then(
-      (url) => { if (alive) setResult({ key, url, error: false }) },
+      (url) => {
+        heldWaiters.loaded(key)
+        if (alive) setResult({ key, url, error: false })
+      },
       (err) => {
         if (!alive) return
+        if (isHeld(err)) {
+          // The shared load may belong to another tile, or have run before a
+          // tap or Wi-Fi: load again once this tile is no longer held.
+          if (holdNow()) {
+            setResult({ key, url: null, error: false, held: true })
+            unwait = heldWaiters.wait(key, () => {
+              const url = cache.peek(key)
+              if (alive && url) setResult({ key, url, error: false })
+            })
+          } else setAttempt((n) => n + 1)
+          return
+        }
         const delay = retryDelay(err, autoRef.current.done)
         if (delay === null || errorIsFinal(err, isThumb)) {
           setResult({ key, url: null, error: true })
@@ -170,15 +233,21 @@ function useMedia (author, descriptor, keepAs, thumb = false) {
     return () => {
       alive = false
       if (timer !== null) clearTimeout(timer)
+      if (unwait !== null) unwait()
     }
     // The descriptor is identified by its key (deps omit the object itself).
-  }, [canFetch, author, key, attempt, keepAs, thumb])
-  const retry = () => setAttempt((n) => n + 1)
+  }, [canFetch, author, key, attempt, keepAs, thumb, held])
+  // A tap on a held photo allows it for the run; on a failed one it retries.
+  const retry = () => {
+    if (key) tapAllow.add(key)
+    setAttempt((n) => n + 1)
+  }
   if (keptOnly) return kept !== null ? { state: 'ok', url: kept, retry: undefined } : { state: 'loading', url: null, retry: undefined }
   if (!canFetch) return { state: 'off', url: null, retry }
   if (!key) return { state: 'error', url: null, retry }
   if (result.key !== key) return { state: 'loading', url: null, retry }
   if (result.error) return { state: 'error', url: null, retry }
+  if (result.held) return { state: 'held', url: null, retry }
   if (isShownUrl(result.url)) return { state: 'ok', url: result.url, retry }
   return { state: 'loading', url: null, retry }
 }
@@ -190,7 +259,10 @@ export function useThumbnailPrefetch (rows, persistOf) {
   const keptOnly = useContext(KeptOnlyContext) === true
   const visible = useContext(ScreenVisible)
   const covered = useContext(ScreenCovered)
-  const enabled = hosted === true && !keptOnly && visible && !covered
+  // Prefetch is automatic, so the network hold stops it; a held tile still
+  // reads the kept store when it is shown.
+  const net = useNetworkHold()
+  const enabled = hosted === true && !keptOnly && visible && !covered && !mediaHeld(net)
   const mounted = useRef(true)
   const prefetch = useMemo(() => createThumbnailPrefetch({
     cache,
@@ -363,10 +435,23 @@ export function MediaView ({ author, descriptor, uri, label = 'foto', fit = 'cov
       ? { state: 'loading', url: null, retry: undefined }
       : fetched
   const failed = state === 'error'
-  const press = failed ? (tapRetry ? retry : undefined) : onPress
-  const a11y = failed ? label + (tapRetry ? ', indisponível; toque para tentar de novo' : ', indisponível') : label
+  // A held full size over a thumbnail already on the device shows that
+  // thumbnail, and a tap opens the viewer as usual.
+  const heldTile = state === 'held' && !showUnder
+  // A tap on a held row allows its whole chain (thumbnail, then the full
+  // size), so a thumbnail that fails does not ask for a second tap.
+  const tap = heldTile && order !== null
+    ? () => {
+        for (const d of order) if (validDescriptor(d)) tapAllow.add(mediaKey(d))
+        retry()
+      }
+    : retry
+  const press = failed || heldTile ? (tapRetry ? tap : undefined) : onPress
+  const a11y = failed
+    ? label + (tapRetry ? ', indisponível; toque para tentar de novo' : ', indisponível')
+    : heldTile && tapRetry ? label + ', ' + HELD_LABEL.toLowerCase() : label
   let inner
-  if (state === 'ok' || (state === 'loading' && showUnder)) {
+  if (state === 'ok' || ((state === 'loading' || state === 'held') && showUnder)) {
     // One shape while loading and loaded, so the thumbnail is not remounted
     // when the full size arrives over it.
     inner = (
@@ -376,6 +461,15 @@ export function MediaView ({ author, descriptor, uri, label = 'foto', fit = 'cov
         {state === 'ok' && <FadingPhoto key={url} url={url} fit={fit} dark={dark} reduceMotion={reduceMotion} bare={showUnder} onError={broken} onShown={showUnder ? () => setFadedUrl(url) : undefined} />}
       </>
     )
+  } else if (heldTile) {
+    inner = tapRetry
+      ? (
+        <View style={[styles.fill, styles.neutral, dark && styles.neutralDark]}>
+          <Icon name='baixo' size={22} color={dark ? '#d8d8d8' : colors.soft} />
+          <Text style={[styles.neutralText, dark && styles.neutralTextDark]}>{HELD_LABEL}</Text>
+        </View>
+        )
+      : <View style={[styles.fill, dark ? styles.loadingDark : styles.loading]} />
   } else if (state === 'loading') {
     inner = <View style={[styles.fill, dark ? styles.loadingDark : styles.loading]} />
   } else {

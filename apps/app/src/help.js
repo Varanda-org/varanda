@@ -205,6 +205,7 @@ export const HELP = Object.freeze({
       'Ligada, o app não baixa nem envia publicações sozinho enquanto o aparelho usa dados móveis (ou uma conexão que o sistema marca como cara). Ela vem ligada.',
       'Ao sair do Wi-Fi, a sincronização pausa e guarda o que já chegou. Ao voltar ao Wi-Fi, continua de onde parou.',
       'Puxar para atualizar sincroniza mesmo com dados móveis, até a conexão mudar.',
+      'Fotos que ainda não estão no aparelho também esperam o Wi-Fi: toque numa delas para carregar. As suas fotos e as abertas em tela cheia carregam normalmente.',
       'Publicar, curtir e ler o que já está no aparelho continuam funcionando.'
     ])
   }),

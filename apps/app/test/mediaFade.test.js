@@ -53,9 +53,9 @@ test('fade does not change load, keep or retry', (t) => {
   t.ok(src.includes("if (keptOnly) return kept !== null ? { state: 'ok', url: kept, retry: undefined } : { state: 'loading', url: null, retry: undefined }"))
   t.ok(src.includes('cache.get(key, load).then('))
   t.ok(src.includes('const delay = retryDelay(err, autoRef.current.done)'))
-  t.ok(src.includes('const retry = () => setAttempt((n) => n + 1)'))
-  t.ok(src.includes('const press = failed ? (tapRetry ? retry : undefined) : onPress'))
-  t.ok(src.includes('fetchBytes: (d) => fetchMedia(author, d, { ...mediaHashDeps(), fresh, persist: fetchPersist(persist, author), fetch: mediaFetch() })'))
+  t.ok(src.includes('const retry = () => {\n    if (key) tapAllow.add(key)\n    setAttempt((n) => n + 1)\n  }'))
+  t.ok(src.includes('const press = failed || heldTile ? (tapRetry ? tap : undefined) : onPress'))
+  t.ok(src.includes('return fetchMedia(author, d, { ...mediaHashDeps(), fresh, persist: fetchPersist(persist, author), fetch: mediaFetch() })'))
   t.ok(src.includes('registerKeptStore({ onRevokedRanges, bumpCacheGeneration, registerLocalCache, store: keptStore, cache })'))
 })
 
