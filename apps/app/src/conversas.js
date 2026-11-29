@@ -15,6 +15,12 @@ export function conversasReadsAllowed ({ active, shownOnce } = {}) {
   return active === true || shownOnce === true
 }
 
+// Stored rows already fill the list while the live group read is still out.
+// Skeleton rows belong under an empty list only, so they never sit under those rows.
+export function listSkeleton ({ loaded, count } = {}) {
+  return !loaded && count === 0
+}
+
 function textOf (value) {
   return typeof value === 'string' ? value : ''
 }

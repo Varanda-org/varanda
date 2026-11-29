@@ -21,7 +21,7 @@ test('Comunidades draws the shelves from useGroupShelves', (t) => {
   t.ok(screen.includes('<GroupShelf'), 'renders GroupShelf')
   t.ok(screen.includes("query.trim() === '' ? shelves.map("), 'only while the search is empty')
   t.ok(/useGroupShelves\(\{ enabled: hosted,/.test(screen), 'enabled only on a hosted node')
-  t.ok(screen.includes('onRefresh={refresh}') && /const refresh = \(\) => \{\s*load\(\)\s*reloadShelves\(\)/.test(screen), 'pull to refresh reloads both')
+  t.ok(screen.includes('onRefresh={refresh}') && /const refresh = \(\) => \{\s*setRefreshing\(true\)\s*Promise\.all\(\[load\(\), reloadShelves\(\)\]\)\.finally\(\(\) => setRefreshing\(false\)\)/.test(screen), 'pull to refresh reloads both')
 })
 
 test('useGroupShelves reads blocks, follows and the index', (t) => {

@@ -618,3 +618,25 @@ test('private group images stay in live rows and are stripped before storage', a
   t.ok(source.includes('visibility: item.visibility, image: item.image, imageAuthor: item.imageAuthor'), 'live rows keep visibility through the screen')
   t.alike(pictureProps({ ...row, image: { core: A, mime: 'image/jpeg', start: 1, blocks: 1, bytes: 100, sha256: B, width: 512, height: 512 } }), { picture: null, mediaAuthor: null }, 'private rows never display a public descriptor')
 })
+
+test('listSkeleton is true only while the list is not loaded and has no rows', async (t) => {
+  const { listSkeleton } = await import('../src/conversas.js')
+  const table = [
+    [{ loaded: false, count: 0 }, true],
+    [{ loaded: false, count: 1 }, false],
+    [{ loaded: false, count: 8 }, false],
+    [{ loaded: true, count: 0 }, false],
+    [{ loaded: true, count: 3 }, false],
+    [{ count: 0 }, true],
+    [{ loaded: false }, false],
+    [{ loaded: false, count: '0' }, false],
+    [{}, false]
+  ]
+  for (const [input, shown] of table) t.is(listSkeleton(input), shown, JSON.stringify(input))
+  t.is(listSkeleton(), false)
+  const src = readFileSync(join(__dirname, '../src/screens/Conversas.js'), 'utf8')
+  const footer = src.slice(src.indexOf('let footer = null'), src.indexOf('else if (inbox.pageError)'))
+  t.ok(footer.includes('listSkeleton({ loaded, count: data.length })'), 'the skeleton footer reads the helper with the rows the list is given')
+  t.absent(footer.includes('!loaded'), 'the skeleton footer no longer reads !loaded alone')
+  t.ok(footer.includes('[0, 1, 2].map((key) => <SkeletonRow key={key} />)'), 'three skeleton rows stay on that branch')
+})
