@@ -102,6 +102,17 @@ test('source: node.js wipes the caches on identity and installation changes', as
   const revWipe = rev.indexOf('wipeLocalCaches()')
   const revBegin = rev.indexOf('attemptsRef.current.begin()')
   t.ok(guard > 0 && revWipe > guard && revWipe < revBegin, 'changed and invalid verdicts wipe')
+  const refusedAt = rev.indexOf("if (verdict === 'refused') {")
+  const refusedBody = rev.slice(refusedAt, rev.indexOf('}', refusedAt))
+  t.ok(refusedAt > 0 && refusedAt < guard && refusedAt < revWipe && refusedAt < revBegin, 'a refused verdict is handled before any wipe or new attempt')
+  t.is(refusedBody.split('\n').map((l) => l.trim()).filter(Boolean).join(' '), "if (verdict === 'refused') { setHostedSource('refused') return", 'it only marks the source and keeps the running node')
+
+  const begin = src.slice(src.indexOf('const begin = useCallback'), src.indexOf('const retryDiscovery = useCallback'))
+  t.ok(/if \(s\.source === 'refused'\) refused = s/.test(begin), 'begin keeps the refused status of its own call')
+  t.ok(/refused !== null && typeof refused\.error === 'string' && refused\.error !== ''\)\s*\? refused\.error\s*: 'não foi possível carregar a configuração desta instalação'/.test(begin), 'the refusal error wins over the generic sentence')
+  t.is(begin.split('setError(failText())').length - 1, 2, 'both config-error paths use it')
+  t.absent(begin.includes("setError('não foi possível carregar a configuração desta instalação')"), 'no path sets the generic sentence directly')
+  t.is(begin.split("if (refused !== null) setHostedSource('refused')").length - 1, 2, 'a config found after a refusal is marked refused before connecting')
 
   t.ok(/ownerRef\.current !== null && ownerRef\.current !== key\) wipeLocalCaches\(\)/.test(src), 'a different owner key wipes')
   t.ok(/originRef\.current !== undefined && originRef\.current !== origin\) wipeLocalCaches\(\)/.test(src), 'a different installation origin wipes')
