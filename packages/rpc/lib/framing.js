@@ -27,8 +27,18 @@ function parseJsonObject (text) {
 // Throws RpcError USAGE for a non-object or a message over `max` bytes.
 function encodeFrame (obj, max = MAX_MESSAGE) {
   if (!isPlainObject(obj)) throw new RpcError(USAGE, 'mensagem não é um objeto')
-  const body = utf8Encode(JSON.stringify(obj))
-  if (body.byteLength > max) throw new RpcError(USAGE, 'mensagem grande demais')
+  return encodeFrameText(JSON.stringify(obj), max)
+}
+
+// The same frame from JSON text the dispatcher already serialized, so the
+// phone bridge does not stringify each envelope twice. Throws RpcError USAGE
+// for a non-string or a body over `max` bytes.
+function encodeFrameText (text, max = MAX_MESSAGE) {
+  if (typeof text !== 'string') throw new RpcError(USAGE, 'mensagem não é texto')
+  // Refused before the body is encoded: every UTF-16 unit is at least one
+  // UTF-8 byte, so a longer string is over `max` without counting.
+  if (text.length > max || utf8ByteLength(text) > max) throw new RpcError(USAGE, 'mensagem grande demais')
+  const body = utf8Encode(text)
   const frame = new Uint8Array(HEADER + body.byteLength)
   new DataView(frame.buffer).setUint32(0, body.byteLength, false)
   frame.set(body, HEADER)
@@ -109,4 +119,4 @@ function parseMessage (text, max = MAX_MESSAGE) {
   return parseJsonObject(text)
 }
 
-module.exports = { HEADER, encodeFrame, createFrameDecoder, parseMessage }
+module.exports = { HEADER, encodeFrame, encodeFrameText, createFrameDecoder, parseMessage }

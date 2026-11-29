@@ -17,7 +17,7 @@
 const { createRejectionLogger } = require('./unhandled')
 Bare.on('unhandledRejection', createRejectionLogger((line) => console.error(line)))
 
-const { encodeFrame, createFrameDecoder, createServerDispatcher, MAX_REQUEST, MAX_MESSAGE } = require('@varanda/rpc')
+const { encodeFrame, encodeFrameText, createFrameDecoder, createServerDispatcher, MAX_REQUEST, MAX_MESSAGE } = require('@varanda/rpc')
 // Same module instance the session's '#fs' resolves to under Bare: read only
 // for the diagnostics line below.
 const fs = require('@varanda/core/lib/bare/fs')
@@ -45,11 +45,13 @@ let closed = false // node.close finished: its response is the last frame
 // session releases the data-dir lock.
 let mediaClose = () => Promise.resolve()
 
-function send (message) {
+// `text` is the dispatcher's own JSON of `message`: framing it skips a
+// second stringify of every response and event.
+function send (message, text) {
   if (closing) return
   let frame
   try {
-    frame = encodeFrame(message, MAX_MESSAGE)
+    frame = typeof text === 'string' ? encodeFrameText(text, MAX_MESSAGE) : encodeFrame(message, MAX_MESSAGE)
   } catch {
     return
   }
@@ -191,8 +193,8 @@ function main () {
   dispatcher = createServerDispatcher({
     handlers,
     token: null,
-    send: (message) => {
-      send(message)
+    send: (message, text) => {
+      send(message, text)
       // Only node.close answers { closed: true }.
       if (closed && message.ok === true && message.result && message.result.closed === true) return finish()
       if (!diagSent && dispatcher !== null && dispatcher.opened) {
@@ -242,8 +244,8 @@ function mainWeb (args) {
   dispatcher = createServerDispatcher({
     handlers,
     token: null,
-    send: (message) => {
-      send(message)
+    send: (message, text) => {
+      send(message, text)
       if (closed && message.ok === true && message.result && message.result.closed === true) return finish()
     },
     onProtocolError: close

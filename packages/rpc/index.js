@@ -56,6 +56,7 @@ module.exports = {
   validateResponse: envelope.validateResponse,
   validateEvent: envelope.validateEvent,
   encodeFrame: framing.encodeFrame,
+  encodeFrameText: framing.encodeFrameText,
   createFrameDecoder: framing.createFrameDecoder,
   parseMessage: framing.parseMessage,
   displayText: text.displayText,
