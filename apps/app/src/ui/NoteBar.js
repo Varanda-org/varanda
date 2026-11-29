@@ -3,7 +3,8 @@ import { Icon } from './Icon'
 import { layout, space, type } from './theme'
 import { useStyles, useTheme } from './ThemeProvider'
 
-export function NoteBar ({ text, icon, action, onClose, closeLabel = 'Fechar', hitSlop, style, accessibilityRole, accessibilityLiveRegion, role, 'aria-live': ariaLive = accessibilityLiveRegion }) {
+// trailing: an optional control after the text (an (i) help button), before close.
+export function NoteBar ({ text, icon, action, trailing, onClose, closeLabel = 'Fechar', hitSlop, style, accessibilityRole, accessibilityLiveRegion, role, 'aria-live': ariaLive = accessibilityLiveRegion }) {
   const styles = useStyles(makeStyles)
   const { colors } = useTheme()
   const pending = action?.pending === true
@@ -44,6 +45,7 @@ export function NoteBar ({ text, icon, action, onClose, closeLabel = 'Fechar', h
             )
           : null}
       </View>
+      {trailing ?? null}
       {onClose
         ? (
           <Pressable

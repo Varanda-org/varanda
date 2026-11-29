@@ -1883,7 +1883,7 @@ function LiveNodeProvider ({ children }) {
     resetSignals(ackFreshSignals(signalsRef.current, keys))
   }, [resetSignals])
 
-  const autoSync = useMemo(() => ({ wanted: autoWanted, backoffUntil, failureUntil, reconciling, idleSince: signals.idleSince }), [autoWanted, backoffUntil, failureUntil, reconciling, signals.idleSince])
+  const autoSync = useMemo(() => ({ wanted: autoWanted, backoffUntil, failureUntil, reconciling, idleSince: signals.idleSince, held }), [autoWanted, backoffUntil, failureUntil, reconciling, signals.idleSince, held])
 
   const recovering = recovery !== null
   const passkey = useMemo(() => (hasPasskey
