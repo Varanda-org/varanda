@@ -631,3 +631,162 @@ test('a retainThumbs spares the queued puts and reads of what it keeps; a drop s
     t.is(await named, null, 'a read overtaken by a drop alone answers null')
   }
 })
+
+// memoryBackend with entry(): the row and bytes of one name in one call,
+// under the same binding check as get.
+function entryBackend () {
+  const b = memoryBackend()
+  b.entry = async (name, binding) => {
+    b.state.calls.push('entry')
+    if (!sameBinding(b.state.binding, binding)) return false
+    const row = b.state.meta.get(name)
+    const v = b.state.bytes.get(name)
+    return { row: row ? { ...row } : null, bytes: v ? v.slice() : null }
+  }
+  return b
+}
+
+async function setupEntry (opts = {}) {
+  const { createPeekPhotoStore } = await load()
+  const backend = entryBackend()
+  const clock = { t: 1000 * DAY }
+  const store = createPeekPhotoStore({ backend, now: () => clock.t, ...opts })
+  return { store, backend, clock }
+}
+
+const NAME = 'peekPosts/' + B + '-' + CORE + '-1-1'
+
+test('a read with entry makes one entry call and never lists', async (t) => {
+  const { store, backend } = await setupEntry()
+  await store.bind(ME)
+  await store.put('peekPosts', B, desc(), bytesOf(4))
+  backend.state.calls.length = 0
+  t.alike(await store.read('peekPosts', B, desc()), bytesOf(4))
+  t.alike(backend.state.calls, ['entry'], 'one entry, no list and no get')
+  backend.state.calls.length = 0
+  t.is(await store.read('peekPosts', B, desc({ start: 9 })), null, 'absent')
+  t.alike(backend.state.calls, ['entry'], 'an absent row removes nothing')
+})
+
+test('without entry a read still lists and then gets', async (t) => {
+  const { store, backend } = await setup()
+  await store.bind(ME)
+  await store.put('peekPosts', B, desc(), bytesOf(4))
+  backend.state.calls.length = 0
+  t.alike(await store.read('peekPosts', B, desc()), bytesOf(4))
+  t.alike(backend.state.calls, ['list', 'get'])
+})
+
+test('the entry read keeps the read rules', async (t) => {
+  {
+    const { store, backend } = await setupEntry()
+    t.is(await store.read('peekPosts', B, desc()), null, 'unbound')
+    t.alike(backend.state.calls, [], 'touches nothing')
+  }
+  for (const over of [{ bytes: 5 }, { sha256: '00'.repeat(32) }, { mime: 'image/png' }]) {
+    const { store, backend } = await setupEntry()
+    await store.bind(ME)
+    await store.put('peekPosts', B, desc(), bytesOf(4))
+    t.is(await store.read('peekPosts', B, desc(over)), null, Object.keys(over)[0] + ' mismatch')
+    t.is(backend.state.meta.size, 0, Object.keys(over)[0] + ': entry removed')
+  }
+  {
+    const { store, backend, clock } = await setupEntry()
+    await store.bind(ME)
+    await store.put('peekPosts', B, desc(), bytesOf(4))
+    clock.t += 7 * DAY
+    t.alike(await store.read('peekPosts', B, desc()), bytesOf(4), 'exactly seven days still reads')
+    clock.t += 1
+    t.is(await store.read('peekPosts', B, desc()), null, 'too old')
+    t.is(backend.state.meta.size, 0, 'the expired entry is removed')
+  }
+  {
+    const { store, backend } = await setupEntry()
+    await store.bind(ME)
+    await store.put('peekPosts', B, desc(), bytesOf(4))
+    backend.state.meta.set(NAME, { ...backend.state.meta.get(NAME), size: 'x' })
+    t.is(await store.read('peekPosts', B, desc()), null, 'an invalid row')
+    t.is(backend.state.meta.size, 0, 'is removed')
+  }
+  for (const stored of [bytesOf(3), null]) {
+    const { store, backend } = await setupEntry()
+    await store.bind(ME)
+    await store.put('peekPosts', B, desc(), bytesOf(4))
+    if (stored) backend.state.bytes.set(NAME, stored)
+    else backend.state.bytes.delete(NAME)
+    t.is(await store.read('peekPosts', B, desc()), null, stored ? 'stored bytes of another length' : 'no stored bytes')
+    t.is(backend.state.meta.size, 0, 'the row is removed')
+  }
+  {
+    const { store, backend } = await setupEntry()
+    await store.bind(ME)
+    await store.put('peekPosts', B, desc(), bytesOf(4))
+    backend.state.meta.set(NAME, { ...backend.state.meta.get(NAME), savedAt: -1 })
+    backend.state.binding = { ...ME, owner: OTHER }
+    backend.state.calls.length = 0
+    t.is(await store.read('peekPosts', B, desc()), null, 'another tab rebound the store')
+    t.alike(backend.state.calls, ['entry'], 'nothing removed, even a row the read would judge too old')
+    t.ok(backend.state.meta.has(NAME) && backend.state.bytes.has(NAME), 'the other account keeps it')
+  }
+})
+
+test('an entry read in flight when the binding changes answers null', async (t) => {
+  for (const change of ['wipe', 'bind']) {
+    const { store, backend } = await setupEntry()
+    await store.bind(ME)
+    await store.put('peekPosts', B, desc(), bytesOf(4))
+    const real = backend.entry
+    let release
+    const gate = new Promise((resolve) => { release = resolve })
+    let entered
+    const inEntry = new Promise((resolve) => { entered = resolve })
+    backend.entry = async (name, binding) => {
+      entered()
+      await gate
+      return real(name, binding)
+    }
+    const pending = store.read('peekPosts', B, desc())
+    await inEntry
+    if (change === 'wipe') store.wipe()
+    else store.bind({ ...ME, owner: OTHER })
+    release()
+    t.is(await pending, null, change + ' while entry() is in flight')
+  }
+})
+
+test('a failing or odd entry answers null and never throws', async (t) => {
+  for (const [label, entry] of [
+    ['rejects', async () => { throw new Error('boom') }],
+    ['throws', () => { throw new Error('sync boom') }],
+    ['off', async () => null],
+    ['not an object', async () => 'x'],
+    ['a row of another name', async () => ({ row: { name: 'peekPosts/other' }, bytes: bytesOf(4) })]
+  ]) {
+    const { store, backend } = await setupEntry()
+    await store.bind(ME)
+    await store.put('peekPosts', B, desc(), bytesOf(4))
+    backend.entry = entry
+    backend.state.calls.length = 0
+    t.is(await store.read('peekPosts', B, desc()), null, label)
+    t.absent(backend.state.calls.includes('remove'), label + ': removes nothing')
+  }
+})
+
+test('with entry, puts still list and evict to their caps', async (t) => {
+  const { store, backend, clock } = await setupEntry({ maxFiles: 2 })
+  await store.bind(ME)
+  for (const start of [1, 2, 3]) {
+    await store.put('peekPosts', B, desc({ start }), bytesOf(4))
+    t.alike(await store.read('peekPosts', B, desc({ start })), bytesOf(4))
+    clock.t += 1
+  }
+  t.alike([...backend.state.meta.values()].map((r) => r.start).sort(), [2, 3], 'the oldest went to fit the file cap')
+  t.ok(backend.state.calls.includes('list'), 'put lists the store')
+  const s = await setupEntry({ maxBytes: 10 })
+  await s.store.bind(ME)
+  for (const start of [1, 2, 3]) {
+    await s.store.put('peekPosts', B, desc({ start }), bytesOf(4))
+    s.clock.t += 1
+  }
+  t.alike([...s.backend.state.meta.values()].map((r) => r.start).sort(), [2, 3], 'the oldest went to fit the byte cap')
+})

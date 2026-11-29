@@ -232,6 +232,7 @@ export function createPeekPhotoStore ({
     const at = epoch
     return enqueue(async () => {
       if (name === null || ready === null || !survives(at, name)) return null
+      if (typeof backend.entry === 'function') return readEntry(name, matches, at)
       const row = (await rows()).find((r) => r && r.name === name)
       if (!survives(at, name) || row === undefined) return null
       const fits = valid(row) && matches(row) && !tooOld(row, now())
@@ -248,6 +249,27 @@ export function createPeekPhotoStore ({
       }
       return bytes
     }, null)
+  }
+
+  // One backend call for the row and its bytes, so a read never lists the
+  // whole store. The backend checks the stored binding in that same call.
+  async function readEntry (name, matches, at) {
+    const found = await backend.entry(name, readyBinding)
+    // Rebound by another tab: not this account's entry to remove.
+    if (!survives(at, name) || found === false) return null
+    if (!found || typeof found !== 'object') return null
+    const { row, bytes } = found
+    if (!row || typeof row !== 'object' || row.name !== name) return null
+    const fits = valid(row) && matches(row) && !tooOld(row, now())
+    if (!fits) {
+      await removeNames([name])
+      return null
+    }
+    if (!(bytes instanceof Uint8Array) || bytes.length !== row.size) {
+      await removeNames([name])
+      return null
+    }
+    return bytes
   }
 
   function read (kind, author, d) {

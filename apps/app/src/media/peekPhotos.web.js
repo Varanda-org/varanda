@@ -127,6 +127,25 @@ export function createBackend (name = DB_NAME) {
       if (r.value === false) return false
       return r.value instanceof ArrayBuffer ? new Uint8Array(r.value) : null
     },
+    // One name's row and bytes in one transaction, under the same binding
+    // check as get, so a read never lists the whole store.
+    async entry (name, binding) {
+      const r = await inTx([META, BYTES, BINDING], 'readonly', (tx, set) => {
+        const req = tx.objectStore(BINDING).get(BINDING_KEY)
+        req.onsuccess = () => {
+          if (!sameBinding(req.result, binding)) return set(false)
+          const found = { row: null, bytes: null }
+          set(found)
+          request(tx.objectStore(META).get(name), (row) => { found.row = row ?? null })
+          request(tx.objectStore(BYTES).get(name), (buf) => { found.bytes = buf })
+        }
+      })
+      if (r.off) return null
+      if (r.value === false) return false
+      if (!r.value) return null
+      const { row, bytes } = r.value
+      return { row, bytes: bytes instanceof ArrayBuffer ? new Uint8Array(bytes) : null }
+    },
     // Writes only while the stored binding is still the one the caller bound
     // to: another tab may have wiped or rebound the store in the meantime.
     async put (row, bytes, binding) {
