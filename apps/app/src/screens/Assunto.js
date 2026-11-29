@@ -22,7 +22,7 @@ import {
 import { dropBlocked, hasMore, initialTopic, isIncomplete, planTopicPeeks, refreshFailed, runAction, topicPath } from '../topicPage'
 import { refOf, socialRowProps, useRowPropsCache, useSocial } from './ARua'
 import { peekAll } from './Conversa'
-import { Btn, Soft, errorText, useBottomPad, useNow } from '../ui'
+import { Btn, Soft, errorText, useBottomPad, useVisibleNow } from '../ui'
 import { OfflineNote } from '../ui/OfflineNote'
 import { PostRow } from '../ui/PostRow'
 import { PostSheetProvider } from '../ui/PostSheetHost'
@@ -62,7 +62,7 @@ function AssuntoList ({ entry, ownKey, onBack, onReply, onReport, onQuote, onOpe
   const hosted = node.hosted === true
   const social = useSocial({ ownKey, onToast })
   const { ingest } = social
-  const now = useNow(60000)
+  const now = useVisibleNow(60000)
   const bottomPad = useBottomPad()
   const blocks = useBlocks()
   // Read at fetch time, so a block does not rebuild the callbacks and refetch.

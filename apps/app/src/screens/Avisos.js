@@ -60,7 +60,7 @@ import { bindingKeyOf, memberSnapshotBinding, sameSnapshotBinding } from './Comu
 import { clearSeenText, loadSeenText, saveSeenText } from '../seenStore'
 import { planPeeks } from '../thread'
 import { whoOf } from '../who'
-import { Soft, errorText, useBottomPad, useNow } from '../ui'
+import { Soft, errorText, useBottomPad, useVisibleNow } from '../ui'
 import { useStyles, useTheme } from '../ui/ThemeProvider'
 import { Avatar } from '../ui/Avatar'
 import { Icon } from '../ui/Icon'
@@ -530,7 +530,7 @@ export default function Avisos ({ active, refresh, ownKey, scrollToTop, onFollow
   const blocks = useBlocks()
   const mutes = useMutes()
   const { profileOf, resolveMany } = useNames()
-  const now = useNow(60000)
+  const now = useVisibleNow(60000)
   const [avatarCycle, setAvatarCycle] = useState(0)
   const bottomPad = useBottomPad()
   const acting = useActing()

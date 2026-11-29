@@ -40,7 +40,7 @@ import { useNames } from '../names'
 import { useNode } from '../node'
 import { publicGroupRefusal } from '../wordCheck'
 import { UNNAMED, whoOf } from '../who'
-import { ErrorText, Soft, errorText, useAction, useNow } from '../ui'
+import { ErrorText, Soft, errorText, useAction, useVisibleNow } from '../ui'
 import { useKeyboardAvoidEnabled } from '../ui/keyboardAvoid'
 import { ChatComposer } from '../ui/ChatComposer'
 import { OfflineNote } from '../ui/OfflineNote'
@@ -91,7 +91,7 @@ export function Topico ({ entry, onBack, onReport, isTop = true }) {
   const navRoot = entry && entry.params && entry.params.root && typeof entry.params.root === 'object' && typeof entry.params.root.text === 'string'
     ? { hidden: entry.params.root.hidden === true, text: entry.params.root.text }
     : null
-  const now = useNow(60 * 1000)
+  const now = useVisibleNow(60 * 1000)
 
   // The read and the identity it was made for: another identity's is never shown.
   const [readState, setReadState] = useState(null)

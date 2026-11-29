@@ -28,7 +28,7 @@ import {
   harvestVerb, pendingLabel, plantLabel, readyIn, refusalNotice, visitorLine, wateredDay
 } from '../varandinhaView'
 import { whoOf } from '../who'
-import { Btn, ConfirmStack, ErrorText, Soft, errorText, useAction, useBottomPad, useNow } from '../ui'
+import { Btn, ConfirmStack, ErrorText, Soft, errorText, useAction, useBottomPad, useVisibleNow } from '../ui'
 import { Avatar } from '../ui/Avatar'
 import { GardenButton, GardenSection, PotArt, StageDots, StickerCard, useGardenStyles } from '../ui/GardenArt'
 import { GardenSceneView } from '../ui/GardenSceneView'
@@ -256,7 +256,7 @@ export default function Varandinha ({ entry, ownKey, onBack, onOpenStreet, onToa
   const hosted = node.hosted === true
   const names = useNames()
   const blocks = useBlocks()
-  const now = gardenTime(useNow(60000))
+  const now = gardenTime(useVisibleNow(60000))
   const bottomPad = useBottomPad()
   const insets = useSafeAreaInsets()
   const { width } = useWindowDimensions()

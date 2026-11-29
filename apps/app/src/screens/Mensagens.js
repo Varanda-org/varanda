@@ -26,7 +26,7 @@ import { pagesOn } from '../pageGate'
 import { isBusy, readRetryingBusy } from '../busyRetry'
 import { diaryPeekSlots } from '../engagement'
 import { OLD_KEY_NOTE, OLD_KEY_TITLE, oldThreadClient } from '../pageOldKeys'
-import { Btn, ErrorText, Notice, Soft, errorText, useAction, useBottomPad, useNow } from '../ui'
+import { Btn, ErrorText, Notice, Soft, errorText, useAction, useBottomPad, useVisibleNow } from '../ui'
 import { ConversationRow } from '../ui/ConversationRow'
 import { Pill } from '../ui/Pill'
 import { RefreshableList } from '../ui/RefreshableList'
@@ -337,7 +337,7 @@ export function Mensagens ({ onOpenThread, onBack, oldPage }) {
   const styles = useStyles(makeStyles)
   const node = useNode()
   const bottomPad = useBottomPad()
-  const now = useNow(60000)
+  const now = useVisibleNow(60000)
   const hosted = node.hosted === true
   const { dm: ownDm, pageKey } = useDmRequest()
   const old = typeof oldPage === 'string' && /^[0-9a-f]{64}$/.test(oldPage) ? oldPage : null
