@@ -680,10 +680,10 @@ export function Comunidade ({ community, afterGroup, isTop, seenTick, onBack, on
             const detail = line !== '' ? line : [g.general === true ? 'grupo principal' : '', visibilityText, g.role ? roleLabel(g.role) : (isMember ? 'Entrar' : '')].filter(Boolean).join(' · ')
             const time = last !== null && typeof last.at === 'string' ? relativeTime(last.at, now) : ''
             const unread = unreadLabel(g.unread)
-            if (info.repair !== true || g.general === true) return <GroupRow key={g.group} group={g.group} image={g.image} imageAuthor={g.imageAuthor} visibility={g.visibility} title={name} detail={detail} own={own} time={time} unread={unread} onPress={() => openGroup(g.group, g.unread > 0 ? { unread: true } : undefined)} />
+            if (info.repair !== true || g.general === true) return <GroupRow key={g.group} group={g.group} image={g.image} imageAuthor={g.imageAuthor} visibility={g.visibility} title={name} detail={detail} own={own} time={time} unread={unread} onPress={() => openGroup(g.group, unread !== '' ? { unread: true } : undefined)} />
             return (
               <View key={g.group}>
-                <GroupRow group={g.group} image={g.image} imageAuthor={g.imageAuthor} visibility={g.visibility} title={name} detail={detail} own={own} time={time} unread={unread} onPress={() => openGroup(g.group, g.unread > 0 ? { unread: true } : undefined)} />
+                <GroupRow group={g.group} image={g.image} imageAuthor={g.imageAuthor} visibility={g.visibility} title={name} detail={detail} own={own} time={time} unread={unread} onPress={() => openGroup(g.group, unread !== '' ? { unread: true } : undefined)} />
                 <View style={[styles.block, styles.inline]}>
                   <Pill label='Tirar da lista' danger pending={act.pending} disabled={offline} onPress={() => setConfirm({ text: DROP_GROUP_TEXT, label: 'Tirar da lista', run: () => mutate('community.removeGroup', { community, group: g.group }) })} />
                 </View>

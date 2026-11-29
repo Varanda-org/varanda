@@ -9,7 +9,7 @@ Três efeitos em `apps/app/src/screens/Comunidade.js` (por volta das linhas 302 
 ## Mudança
 
 - `Comunidade.js`: os três efeitos continuam registrando o valor novo e só deixam de chamar `load()` quando `isTop === false`. Ao voltar, a recarga que já existia faz uma leitura.
-- `Comunidade.js` e `Comunidades.js`: `refreshing` lê só um estado ligado pelo `onRefresh`, como em `apps/app/src/screens/Conversas.js` (por volta da linha 635). Em Comunidades, puxar ainda recarrega a lista e as prateleiras.
+- `Comunidade.js` e `Comunidades.js`: `refreshing` lê só um estado ligado pelo `onRefresh`, como em `apps/app/src/screens/Conversas.js` (por volta da linha 635). Em Comunidades, puxar ainda recarrega a lista e as prateleiras, e o indicador acompanha só a leitura da lista, como na `origin/main`: `reloadShelves()` só pede a nova leitura e não devolve uma promessa.
 
 ## Testes
 
@@ -32,7 +32,7 @@ Falta, e é manual. Build de debug do Android, depois o simulador iOS, depois a 
 
 1. Abrir uma comunidade e o grupo geral dela. Num segundo aparelho, mandar mensagens e reações nesse grupo por um minuto.
 2. Voltar para a comunidade: a tela não pisca e o indicador de atualizar não aparece.
-3. Puxar a lista: o indicador aparece e some quando a leitura termina.
+3. Puxar a lista: o indicador aparece e some quando a leitura da lista termina. Em Comunidades, as prateleiras podem chegar um pouco depois.
 
 ## Termos
 

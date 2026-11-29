@@ -74,6 +74,9 @@ test('the cover is an overlay from openCurtain, not a faded list', (t) => {
   t.ok(src.includes('curtain: { ...StyleSheet.absoluteFillObject, backgroundColor: colors.bg }'))
   t.ok(src.includes('if (rows.length > 0 && plan === null && unreadHint !== true) shownBeforePlanRef.current = true'))
   t.is(src.split('ListEmptyComponent={GroupListEmpty}').length, 2)
+  // The landing walk scrolls under the cover, which counts as away from the end.
+  t.is(src.split('<JumpToEnd ').length, 2)
+  t.ok(src.includes('{!inTopics && jump.show && !covered ? <JumpToEnd '), 'no jump button over the cover')
 })
 
 test('a hinted open stays covered until the row is placed, then stays open', async (t) => {

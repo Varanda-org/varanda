@@ -1010,7 +1010,7 @@ test('both chats show the jump button whenever away from the end, with the unrea
     t.ok(src.includes('<JumpToEnd text={jump.text} hint={jump.hint} onPress={scrollToEnd} />'))
     // inTopics: Grupo hides the cue on its Tópicos tab; Mensagem has no such tab.
     const render = (env) => {
-      const ctx = { jumpState, unreadBelow, rows, gestureRows: rows, inTopics: false, ...env }
+      const ctx = { jumpState, unreadBelow, rows, gestureRows: rows, inTopics: false, covered: false, ...env }
       ctx.jump = runInNewContext(line[1], ctx)
       return { shown: runInNewContext(condition, ctx), jump: ctx.jump }
     }
@@ -1025,6 +1025,7 @@ test('both chats show the jump button whenever away from the end, with the unrea
     t.is(near.jump.text, '')
     t.absent(render({ showJump: false, cursor: 'u1', openKey: 'u1' }).shown, file + ' at the end the button goes away')
     if (file === 'Grupo') t.absent(render({ showJump: true, cursor: null, openKey: 'u1', inTopics: true }).shown, 'never on Tópicos')
+    if (file === 'Grupo') t.absent(render({ showJump: true, cursor: null, openKey: 'u1', covered: true }).shown, 'never over the open cover')
   }
 })
 
