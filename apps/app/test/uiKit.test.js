@@ -44,25 +44,41 @@ function glyphTable (source, constName) {
   return table
 }
 
+function glyphRefs (source, constName) {
+  const match = source.match(new RegExp('const ' + constName + ' = \\{([^}]+)\\}'))
+  if (!match) return null
+  const table = {}
+  for (const line of match[1].matchAll(/^\s+(\w+):\s+(\w+)/gm)) table[line[1]] = line[2]
+  return table
+}
+
+function sourceBlock (source, header) {
+  const start = source.indexOf(header)
+  if (start < 0) return ''
+  const rest = source.slice(start + header.length)
+  const end = rest.search(/\n(?:function |const |export )/)
+  return end < 0 ? source.slice(start) : source.slice(start, start + header.length + end)
+}
+
 test('new icon aliases resolve to glyphs in the set they render from', (t) => {
   // @expo/vector-icons is pinned exactly, so these maps are the fonts Icon draws.
   const iconsRoot = path.dirname(require.resolve('@expo/vector-icons/package.json'))
   const glyphMap = (set) => JSON.parse(fs.readFileSync(path.join(iconsRoot, 'build/vendor/react-native-vector-icons/glyphmaps', set + '.json'), 'utf8'))
-  const maps = { Feather: glyphMap('Feather'), Ionicons: glyphMap('Ionicons') }
+  const maps = { Feather: glyphMap('Feather') }
   const feather = glyphTable(icons, 'GLYPHS')
-  const ion = glyphTable(icons, 'ION_GLYPHS')
-  t.ok(feather && ion, 'both glyph tables parse')
+  const drawn = glyphRefs(icons, 'SVG_GLYPHS')
+  t.ok(feather && drawn, 'both glyph tables parse')
   const body = icons.slice(icons.indexOf('export function Icon'), icons.indexOf('export async function loadIcons'))
-  const ionGate = body.indexOf('if (ION_GLYPHS[name]) {')
-  const ionReturn = body.indexOf('return <Ionicons name={ION_GLYPHS[name]}')
+  const svgGate = body.indexOf('if (SVG_GLYPHS[name]) {')
+  const svgReturn = body.indexOf('return SVG_GLYPHS[name]({ size, tint, style })')
   const featherReturn = body.lastIndexOf('return <Feather name={GLYPHS[name] || name}')
-  t.ok(ionGate >= 0 && ionReturn > ionGate && featherReturn > ionReturn, 'Ionicons aliases render before the Feather fallback')
-  t.absent(body.slice(ionGate, ionReturn).includes('filled'), 'category icons are not gated on filled')
+  t.ok(svgGate >= 0 && svgReturn > svgGate && featherReturn > svgReturn, 'drawn glyphs render before the Feather fallback')
+  t.absent(body.slice(svgGate, svgReturn).includes('filled'), 'category icons are not gated on filled')
   t.absent(feather.feira, 'feira is drawn, not a Feather glyph')
-  t.absent(ion.feira, 'nor an Ionicons one')
+  t.absent(drawn.feira, 'nor a drawn-table one')
   const feiraAt = body.indexOf("if (name === 'feira') {")
-  t.ok(feiraAt >= 0 && feiraAt < ionGate, 'the Feira stall is drawn before any font glyph')
-  t.ok(body.slice(feiraAt, ionGate).includes("overflow: 'hidden'"), 'the valance is clipped rings')
+  t.ok(feiraAt >= 0 && feiraAt < svgGate, 'the Feira stall is drawn before any font glyph')
+  t.ok(body.slice(feiraAt, svgGate).includes("overflow: 'hidden'"), 'the valance is clipped rings')
   const aliases = {
     codigo: ['Feather', 'code'],
     filtro: ['Feather', 'filter'],
@@ -71,9 +87,7 @@ test('new icon aliases resolve to glyphs in the set they render from', (t) => {
     mapa: ['Feather', 'map'],
     estrela: ['Feather', 'star'],
     cat_casa: ['Feather', 'home'],
-    cat_roupa: ['Ionicons', 'shirt-outline'],
     cat_eletronicos: ['Feather', 'smartphone'],
-    cat_moveis: ['Ionicons', 'bed-outline'],
     cat_infantil: ['Feather', 'smile'],
     cat_esporte: ['Feather', 'activity'],
     cat_veiculos: ['Feather', 'truck'],
@@ -84,13 +98,37 @@ test('new icon aliases resolve to glyphs in the set they render from', (t) => {
     cat_outros: ['Feather', 'package']
   }
   for (const [name, [set, glyph]] of Object.entries(aliases)) {
-    const table = set === 'Ionicons' ? ion : feather
-    const other = set === 'Ionicons' ? feather : ion
+    const table = feather
     t.is(table[name], glyph, name + ' renders from ' + set)
-    t.absent(other[name], name + ' is not also a ' + (set === 'Ionicons' ? 'Feather' : 'Ionicons') + ' alias')
+    t.absent(drawn[name], name + ' is not also a drawn alias')
     t.ok(Object.hasOwn(maps[set], glyph), name + ' exists in ' + set)
   }
-  t.ok(ion.cat_moveis !== 'archive', 'furniture is not a storage box')
+  t.is(feather.coracao, 'heart', 'outline coracao stays Feather heart')
+  for (const name of ['cat_roupa', 'cat_moveis']) {
+    t.ok(drawn[name], name + ' is a drawn glyph')
+    t.absent(feather[name], name + ' is not a Feather alias')
+    const block = sourceBlock(icons, 'function ' + drawn[name] + ' (')
+    const paths = block.match(/<Path/g) || []
+    t.ok(paths.length >= 1 && paths.length <= 2, name + ' is one or two paths')
+    t.ok(block.includes('<Svg') && block.includes("viewBox='0 0 24 24'") && block.includes("fill='none'") && block.includes('stroke={tint}') && block.includes('strokeWidth={2}') && block.includes("strokeLinecap='round'") && block.includes("strokeLinejoin='round'"), name + ' is a 24-grid outline')
+    t.absent(block.includes('<Feather') || block.includes('Ionicons') || block.includes('fill={tint}'), name + ' is not a font glyph or a solid fill')
+  }
+  const heartBranch = body.match(/if \(name === 'coracao' && filled\) \{([\s\S]*?)\n {2}\}/)
+  const starBranch = body.match(/if \(name === 'estrela' && filled\) \{([\s\S]*?)\n {2}\}/)
+  t.ok(heartBranch && heartBranch[1].includes('filledHeart({ size, tint, style })'), 'filled heart is a drawn branch')
+  t.ok(starBranch && starBranch[1].includes('filledStar({ size, tint, style })'), 'filled star is a drawn branch')
+  t.absent(heartBranch[1].includes('<Feather') || heartBranch[1].includes('Ionicons'), 'filled heart is not the Feather outline')
+  t.absent(starBranch[1].includes('<Feather') || starBranch[1].includes('Ionicons'), 'filled star is not the Feather outline')
+  const heartDraw = sourceBlock(icons, 'function filledHeart (')
+  const starDraw = sourceBlock(icons, 'function filledStar (')
+  t.ok(heartDraw.includes('<Path') && heartDraw.includes('d={FEATHER_HEART}') && heartDraw.includes('fill={tint}') && heartDraw.includes('stroke={tint}') && heartDraw.includes('strokeWidth={2}') && heartDraw.includes("strokeLinejoin='round'") && heartDraw.includes("viewBox='0 0 24 24'"), 'filled heart fills the Feather outline')
+  t.ok(starDraw.includes('<Polygon') && starDraw.includes('points={FEATHER_STAR}') && starDraw.includes('fill={tint}') && starDraw.includes('stroke={tint}') && starDraw.includes('strokeWidth={2}') && starDraw.includes("strokeLinejoin='round'"), 'filled star fills the Feather outline')
+  t.ok(icons.includes("const FEATHER_HEART = 'M20.84 4.61a5.5 5.5 0 0 0-7.78 0L12 5.67l-1.06-1.06a5.5 5.5 0 0 0-7.78 7.78l1.06 1.06L12 21.23l7.78-7.78 1.06-1.06a5.5 5.5 0 0 0 0-7.78z'"), 'heart geometry is the Feather heart')
+  t.ok(icons.includes("const FEATHER_STAR = '12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2'"), 'star geometry is the Feather star')
+  const license = icons.indexOf('Copyright (c) 2013-2017 Cole Bemis')
+  t.ok(license >= 0 && license < icons.indexOf('const FEATHER_HEART') && icons.indexOf('const FEATHER_HEART') < icons.indexOf('const FEATHER_STAR'), 'the Feather license note sits above the two shapes')
+  t.is((icons.match(/<Svg width=\{size\} height=\{size\} viewBox='0 0 24 24' style=\{style\}>/g) || []).length, 4, 'the four drawn glyphs are each a size box')
+  t.ok(drawn.cat_moveis !== 'archive' && feather.cat_moveis !== 'archive', 'furniture is not a storage box')
 })
 
 test('EmptyState renders an optional quiet secondary action', (t) => {
@@ -390,13 +428,26 @@ test('a sheet title shrinks to fit at large text before it is cut', (t) => {
   t.ok(modal.includes('fontSize: type.sheetTitle.fontSize * scale'), 'the font shrinks on every platform')
 })
 
-test('loadIcons loads each font apart, so a Feather failure still loads Ionicons', (t) => {
+test('loadIcons loads Feather inside its own try/catch and nothing loads Ionicons', (t) => {
   const fs = require('fs')
   const path = require('path')
   const icon = fs.readFileSync(path.join(__dirname, '..', 'src', 'ui', 'Icon.js'), 'utf8')
   const fn = icon.slice(icon.indexOf('export async function loadIcons'))
-  t.ok(fn.includes('try { await Feather.loadFont() } catch {}'))
-  t.ok(fn.includes('try { await Ionicons.loadFont() } catch {}'))
+  t.ok(fn.includes('try { await Feather.loadFont() } catch {}'), 'Feather still loads inside its own try/catch')
+  t.absent(fn.includes('Ionicons'), 'nothing in loadIcons loads Ionicons')
+  t.absent(icon.includes('@expo/vector-icons/Ionicons'), 'Icon does not import Ionicons')
+  t.absent(icon.includes('Ionicons.loadFont'), 'Icon does not call Ionicons.loadFont')
+  const srcRoot = path.join(__dirname, '..', 'src')
+  const hits = []
+  const walk = (dir) => {
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+      const full = path.join(dir, entry.name)
+      if (entry.isDirectory()) walk(full)
+      else if (fs.readFileSync(full, 'utf8').includes('Ionicons')) hits.push(path.relative(srcRoot, full))
+    }
+  }
+  walk(srcRoot)
+  t.alike(hits, [], 'no file under apps/app/src mentions Ionicons')
 })
 
 test('the top bar has no hairline, a raised back circle and an action capsule', (t) => {

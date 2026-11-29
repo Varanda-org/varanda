@@ -23,7 +23,13 @@ test('radio semantics, checked state and haptic stay', (t) => {
 })
 
 test('estrela has a solid variant so selection is not colour-only', (t) => {
-  t.ok(/name === 'estrela' && filled\) \{\s*return <Ionicons name='star'/.test(icons), 'filled star is Ionicons solid')
+  const branch = icons.match(/if \(name === 'estrela' && filled\) \{([\s\S]*?)\n {2}\}/)
+  t.ok(branch, 'filled star is its own branch')
+  t.ok(branch[1].includes('filledStar({ size, tint, style })'), 'the branch draws the filled star')
+  t.absent(branch[1].includes('<Feather') || branch[1].includes('Ionicons'), 'filled star is not the outline font glyph')
+  const draw = icons.slice(icons.indexOf('function filledStar ('), icons.indexOf('function shirt ('))
+  t.ok(draw.includes('<Polygon') && draw.includes('points={FEATHER_STAR}') && draw.includes('fill={tint}') && draw.includes('stroke={tint}'), 'drawn star is filled')
+  t.ok(icons.includes("const FEATHER_STAR = '12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2'"), 'drawn star uses the Feather star geometry')
   t.ok(icons.includes("estrela: 'star'"), 'outline stays Feather')
 })
 
