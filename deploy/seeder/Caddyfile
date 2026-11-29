@@ -152,7 +152,7 @@
 	# cache longo não fixa uma cópia partida. O resto de /srv/web (index.html,
 	# sw.js, o manifesto e os ícones) é revalidado pelo ETag a cada carga:
 	# no-cache. O service worker já serve os arquivos com hash do seu próprio
-	# cache conferido (instala com cache: 'reload').
+	# cache, conferido pelo sha256 na instalação, venha do cache HTTP ou da rede.
 	# /varanda.json e /.well-known/* têm o seu próprio no-store, /seeder fica como está,
 	# /account/* vem do serviço de conta com o no-store dele, /media/* vem do
 	# semeador com o cache longo dele, /blob/* vem do semeador com o cache

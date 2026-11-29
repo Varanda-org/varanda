@@ -466,6 +466,29 @@ test('install: wrong bytes on both fetches fail the install and store nothing', 
   t.is(storedCount(w), 0, 'nothing stored')
 })
 
+test('install: a rejected first body is cancelled before the reload starts', async (t) => {
+  const dist = makeDist()
+  quiet(() => finishWeb(dist))
+  const { code, precache } = readWorker(dist)
+  const order = []
+  // An SPA fallback answer: rejected as HTML before any byte of it is read.
+  const fallback = () => new Response(new ReadableStream({
+    start (c) { c.enqueue(new TextEncoder().encode('<!doctype html>')) },
+    cancel () { order.push('cancel') }
+  }), { headers: { 'content-type': 'text/html' } })
+  const { server, modes } = modeServer(dist, (p, mode, n) => {
+    if (p !== BUNDLE) return null
+    if (n === 0) return fallback()
+    order.push('reload')
+    return null
+  })
+  const w = loadWorker(code, server)
+  await lifecycle(w, 'install')
+  t.alike(modes.get(BUNDLE), ['default', 'reload'], 'one reload after the HTML answer')
+  t.alike(order, ['cancel', 'reload'], 'the first body is cancelled before the second fetch')
+  t.is(storedCount(w), precache.length, 'every entry stored')
+})
+
 test('install: a network error on the first fetch is retried once with reload; on the retry it fails the install', async (t) => {
   const dist = makeDist()
   quiet(() => finishWeb(dist))

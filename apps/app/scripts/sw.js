@@ -188,9 +188,14 @@ async function fetchEntry (entry) {
   // A hashed entry may come from the HTTP cache the page just filled: its
   // bytes face the same checks, so a stale or torn copy costs one network
   // fetch, never a stored mismatch.
+  let first = null
   try {
-    return await checkEntry(entry, await get('default'))
+    first = await get('default')
+    return await checkEntry(entry, first)
   } catch {
+    // An unread rejected body would hold its connection while the second
+    // download waits for one.
+    if (first !== null && first.body !== null && !first.bodyUsed) first.body.cancel().catch(() => {})
     return checkEntry(entry, await get('reload'))
   }
 }
