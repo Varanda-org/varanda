@@ -559,9 +559,8 @@ export function GrupoAjustes ({ group, visible, onClose, onLeft, onOpenMember })
               {opened.name
                 ? (
                   <View style={[styles.box, openField !== 'name' && styles.hidden]}>
-                    <Field label='Novo nome' value={nameDraft} onChangeText={setNameDraft} maxLength={MAX_GROUP_NAME * 2} placeholder={typeof info.name === 'string' ? displayText(info.name) : ''} />
+                    <Field label='Novo nome' value={nameDraft} onChangeText={setNameDraft} maxLength={MAX_GROUP_NAME * 2} placeholder={typeof info.name === 'string' ? displayText(info.name) : ''} error={nameRefused} />
                     {countChars(newName) > MAX_GROUP_NAME ? <Soft>{'No máximo ' + MAX_GROUP_NAME + ' caracteres.'}</Soft> : null}
-                    <ErrorText>{nameRefused}</ErrorText>
                     <Btn label='Renomear' onPress={() => rename(newName)} disabled={!nameOk || !node.online} pending={act.pending} />
                   </View>
                   )
@@ -571,9 +570,8 @@ export function GrupoAjustes ({ group, visible, onClose, onLeft, onOpenMember })
                   <OpenRow label='Descrição' open={openField === 'about'} onPress={() => toggleField('about')} />
                   {openField === 'about' && (
                     <View style={styles.box}>
-                      <Field label='Descrição' value={aboutText} onChangeText={setAboutDraft} editable={!act.pending} placeholder='Do que este grupo trata' />
+                      <Field label='Descrição' value={aboutText} onChangeText={setAboutDraft} editable={!act.pending} placeholder='Do que este grupo trata' error={aboutRefused} />
                       {countChars(about.value ?? '') > ABOUT_MAX ? <Soft>{'No máximo ' + ABOUT_MAX + ' caracteres.'}</Soft> : null}
-                      <ErrorText>{aboutRefused}</ErrorText>
                       <Btn label='Salvar descrição' onPress={() => saveAbout(about.value)} disabled={aboutDraft === null || !about.ok || aboutRefused !== '' || !node.online} pending={act.pending} />
                     </View>
                   )}

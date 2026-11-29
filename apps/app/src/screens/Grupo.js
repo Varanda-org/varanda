@@ -1,7 +1,7 @@
 // Grupo: one group's conversation, pushed above the tabs (nav.js screen
 // 'grupo', keyed by the group root). Props: { group, onBack,
 // onOpenCommunity(community, { group }?), onOpenMember(diary), onMessage(diary), onOpenMention(username),
-// onReport(target), onSeen(group), onOpenTopic(group, ref, root), isTop }, with `target` in Denunciar's shape
+// onReport(target), onSeen(group), onOpenTopic(group, ref, root), isTop, unreadHint }, with `target` in Denunciar's shape
 // { author, name, username, seq, text, group, writer, private }; onSeen runs
 // after every group.seen attempt, answered or not. Only what the person sees
 // is marked seen, up to the newest message of the read (a topic reply the chat
@@ -66,7 +66,7 @@ import { countChars } from '../format'
 import { groupRows, replyPreview } from '../group-screen'
 import { chatView, seenCut, topicList } from '../forum'
 import { heldBubble, pageDmClient, pinToEnd } from '../dm-screen'
-import { GROWTH_PLACES, atEnd, awayAfterFrame, groupTarget, jumpState, landingAway, latchOpen, openPlan, readCursor, SEEN_MAX_WAIT_MS, seenStep, settleStep, unreadBelow } from '../readPosition'
+import { GROWTH_PLACES, OPEN_CURTAIN_MS, atEnd, awayAfterFrame, groupTarget, jumpState, landingAway, latchOpen, openCurtain, openPlan, readCursor, SEEN_MAX_WAIT_MS, seenStep, settleStep, unreadBelow } from '../readPosition'
 import { UNNAMED, readsAs, whoOf } from '../who'
 import { copyText } from '../share'
 import { shareNav } from '../shareNav'
@@ -75,7 +75,7 @@ import {
   EMPTY_PAGES, OWN_LABEL, PAGE_GROUP_LOADING_TEXT, PAGE_NO_KEY_TEXT, PAGE_JOIN_LABEL, PAGE_LEAVE_LABEL, PAGE_REKEYING_TEXT, PAGE_SEAL_AGAIN_LABEL, REKEY_PENDING_LABEL,
   applyPage, mergeNewest, reloadDone, reloadWalks, can, canWriteHere, communitySlots, groupSlots, reserveReachedAny, reserveText, slotRefusal, needsReserveConfirm, itemsOf, knownVisibility, membersLabel, needsDeviceJoin, pageCan, pageGroupHideOp, pageGroupPostOp, pageGroupReactOp, pagePostVisibility, postAsPage, readAsPage, readMarks, pageCommunityToEnter, pageCommunities, pageGroupErrorText, groupNameText, isStandaloneInfo, nextLookup, outsideAbout, outsideNote, pageMode, pageRoleLabel, pageRoleOf, reconcile, roleLabel, roleOf, sealedLabel, visibilityLabel
 } from '../groups'
-import { Btn, ConfirmStack, ErrorText, Label, Notice, Soft, errorText, useAction, useNow } from '../ui'
+import { Btn, ConfirmStack, ErrorText, Label, Notice, Soft, errorText, useAction, useVisibleNow } from '../ui'
 import { useStyles, useTheme } from '../ui/ThemeProvider'
 import { Avatar } from '../ui/Avatar'
 import { Bubble } from '../ui/Bubble'
@@ -218,7 +218,7 @@ export function Grupo (props) {
   return <ChatSheetProvider><GrupoScreen {...props} /></ChatSheetProvider>
 }
 
-function GrupoScreen ({ group, onBack, onOpenCommunity, onOpenMember, onMessage, onOpenMention, onReport, onSeen, onOpenTopic, isTop = true }) {
+function GrupoScreen ({ group, onBack, onOpenCommunity, onOpenMember, onMessage, onOpenMention, onReport, onSeen, onOpenTopic, isTop = true, unreadHint }) {
   const styles = useStyles(makeStyles)
   const avoidKeyboard = useKeyboardAvoidEnabled()
   // A list row under the composer is not seen, and measureInWindow reports
@@ -897,7 +897,7 @@ function GrupoScreen ({ group, onBack, onOpenCommunity, onOpenMember, onMessage,
   const listed = reader || seedShown
   // The day chips ("hoje", "ontem") follow the clock: the rows are rebuilt
   // when the local day changes, even in a quiet group left open.
-  const now = useNow(60 * 1000)
+  const now = useVisibleNow(60 * 1000)
   const today = new Date(now).toDateString()
   // With marks the node says which messages open or belong to a topic: a root
   // shows as a compact card, what is inside a topic stays in Tópicos.
@@ -1682,6 +1682,23 @@ function GrupoScreen ({ group, onBack, onOpenCommunity, onOpenMember, onMessage,
   // Read by the effects of this same render.
   const planRef = useRef(plan)
   planRef.current = plan
+  const shownBeforePlanRef = useRef(false)
+  const openStartRef = useRef(0)
+  const curtainScopeRef = useRef('')
+  const curtainLatchRef = useRef(false)
+  const [, setCurtainTick] = useState(0)
+  const curtainScope = group + '|' + ownKey + '|' + asPage.key
+  // The ref would still say the previous chat was seen, and its clock would
+  // already be past the deadline, so the new open would never cover.
+  if (curtainScopeRef.current !== curtainScope) {
+    curtainScopeRef.current = curtainScope
+    shownBeforePlanRef.current = false
+    openStartRef.current = Date.now()
+  }
+  // Stored rows can paint before the read that plans the landing. Once that
+  // list was on screen with no unread hint, a later plan must not cover it.
+  if (rows.length > 0 && plan === null && unreadHint !== true) shownBeforePlanRef.current = true
+  curtainLatchRef.current = rows.length > 0 && plan === null && unreadHint !== true
   useEffect(() => {
     clearKeyboardTimers(keyboardTimers)
     away.current = false
@@ -1696,10 +1713,22 @@ function GrupoScreen ({ group, onBack, onOpenCommunity, onOpenMember, onMessage,
     setPlaced(false)
     setOpenFailed(false)
     setCursor(null)
+    // This runs after paint, so a latch this render took has to be put back.
+    shownBeforePlanRef.current = false
+    if (curtainLatchRef.current) shownBeforePlanRef.current = true
+    openStartRef.current = Date.now()
+    // The render reads the wall clock, which can still be a hair short of the
+    // deadline when the timer fires: the cover would then wait for the next render.
+    const curtainTimer = setTimeout(() => {
+      if (openRun.current.placed) return
+      openStartRef.current = Date.now() - OPEN_CURTAIN_MS
+      setCurtainTick((n) => n + 1)
+    }, OPEN_CURTAIN_MS)
     return () => {
       clearTimeout(openTimer.current)
       clearTimeout(quoteTimer.current)
       clearTimeout(jumpTimer.current)
+      clearTimeout(curtainTimer)
     }
   }, [group, ownKey, asPage.key])
 
@@ -2694,6 +2723,9 @@ function GrupoScreen ({ group, onBack, onOpenCommunity, onOpenMember, onMessage,
     )
   }
 
+  // A page read and the Tópicos tab open at the end: nothing to cover.
+  const covered = asPage.page || inTopics ? false : openCurtain({ placed, planKind: plan === null ? null : plan.kind, hint: unreadHint === true, elapsedMs: Date.now() - openStartRef.current, shownBeforePlan: shownBeforePlanRef.current })
+
   // The keyboard opens over the bottom composer unless the screen shrinks for
   // it: iOS never resizes, and Android runs edge to edge (targetSdk 36), where
   // adjustResize no longer resizes the window either. On the web it is a View.
@@ -2768,37 +2800,44 @@ function GrupoScreen ({ group, onBack, onOpenCommunity, onOpenMember, onMessage,
                 footer: <View>{heldBubble(postHold) !== null ? <Bubble item={heldBubble(postHold)} mine status='uncertain' shape='single' /> : null}{reactionError ? <View style={styles.note}><ErrorText>{reactionError}</ErrorText></View> : null}{act.error ? <View style={styles.note}><ErrorText>{act.error}</ErrorText></View> : null}{banNote}{checkNote}</View>
               }}
             >
-              <GroupChatList
-                perfId='grupo'
-                listRef={listRef}
-                data={listed ? rows : NO_ROWS}
-                keyExtractor={rowKeyOf}
-                renderItem={renderItem}
-                extraData={extra}
-                allRowsOnWeb
-                contentContainerStyle={styles.thread}
-                ListHeaderComponent={GroupListHeader}
-                ListEmptyComponent={GroupListEmpty}
-                ListFooterComponent={GroupListFooter}
-                onRefresh={refreshChat}
-                refreshing={refreshing}
-                // Only after the landing. On native, rows prepended under this
-                // prop hold the list's window until a scroll event comes, and
-                // the open walk prepends its older page to a list still shorter
-                // than its view, which never scrolls: it stayed at the first 8 rows.
-                keepVisiblePosition={placed}
-                onScrollFrame={trackBottom}
-                onLayout={chatLayout}
-                onContentSizeChange={chatContentSize}
-                onUserScroll={userScroll}
-                onScrollToIndexFailed={indexFailed}
-                onViewableItemsChanged={viewable}
-              />
+              <View style={styles.chatArea}>
+                {/* Never flattened: a flattened wrapper that gains or loses these props
+                    would move the list's native view at the moment it is uncovered. */}
+                <View style={styles.chatArea} collapsable={false} accessibilityElementsHidden={covered ? true : undefined} importantForAccessibility={covered ? 'no-hide-descendants' : undefined} aria-hidden={covered ? true : undefined}>
+                  <GroupChatList
+                    perfId='grupo'
+                    listRef={listRef}
+                    data={listed ? rows : NO_ROWS}
+                    keyExtractor={rowKeyOf}
+                    renderItem={renderItem}
+                    extraData={extra}
+                    allRowsOnWeb
+                    contentContainerStyle={styles.thread}
+                    ListHeaderComponent={GroupListHeader}
+                    ListEmptyComponent={GroupListEmpty}
+                    ListFooterComponent={GroupListFooter}
+                    onRefresh={refreshChat}
+                    refreshing={refreshing}
+                    // Only after the landing. On native, rows prepended under this
+                    // prop hold the list's window until a scroll event comes, and
+                    // the open walk prepends its older page to a list still shorter
+                    // than its view, which never scrolls: it stayed at the first 8 rows.
+                    keepVisiblePosition={placed}
+                    onScrollFrame={trackBottom}
+                    onLayout={chatLayout}
+                    onContentSizeChange={chatContentSize}
+                    onUserScroll={userScroll}
+                    onScrollToIndexFailed={indexFailed}
+                    onViewableItemsChanged={viewable}
+                  />
+                </View>
+                {covered ? <View style={styles.curtain}><Skeleton /></View> : null}
+              </View>
             </GroupListSlots.Provider>
           </EmbedBandBottom.Provider>
           )}
       {quoteToast && !inTopics ? <View pointerEvents='none' style={styles.quoteToast}><Text accessibilityLiveRegion='polite' style={styles.quoteToastText}>Mensagem fora do trecho carregado</Text></View> : null}
-      {!inTopics && jump.show ? <JumpToEnd text={jump.text} hint={jump.hint} onPress={scrollToEnd} /> : null}
+      {!inTopics && jump.show && !covered ? <JumpToEnd text={jump.text} hint={jump.hint} onPress={scrollToEnd} /> : null}
       {composer && !inTopics ? <View ref={composerBox} collapsable={false}>{composer}</View> : null}
       <ReactionPicker
         open={reactionPicker !== null && !reactionsDisabled && !reactionContext.sending.has(reactionPicker) && !reactionContext.unsure.has(reactionPicker)}
@@ -2931,6 +2970,8 @@ const makeStyles = (colors) => StyleSheet.create({
   quoteToast: { padding: 12, borderRadius: 12, marginHorizontal: 16, backgroundColor: colors.ink },
   quoteToastText: { color: colors.bg, textAlign: 'center' },
   root: { flex: 1, backgroundColor: colors.bg },
+  chatArea: { flex: 1 },
+  curtain: { ...StyleSheet.absoluteFillObject, backgroundColor: colors.bg },
   pressed: { opacity: 0.6 },
   community: {
     flexDirection: 'row',

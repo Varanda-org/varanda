@@ -123,8 +123,7 @@ export default function NovaPagina ({ onBack, onCreated }) {
   else {
     body = (
       <>
-        <Field label='@nome da página' value={handle} onChangeText={setHandle} editable={!action.pending && uncertain === null} placeholder='@minhapagina' />
-        {handle.trim() !== '' && username === null ? <ErrorText>{NAME_RULE}</ErrorText> : null}
+        <Field label='@nome da página' value={handle} onChangeText={setHandle} editable={!action.pending && uncertain === null} placeholder='@minhapagina' error={handle.trim() !== '' && username === null ? NAME_RULE : ''} quietError />
         <Field label={'nome (' + nameLen + '/' + MAX_NAME + ')'} value={name} onChangeText={setName} editable={!action.pending && uncertain === null} />
         <Field label={'bio (' + bioLen + '/' + MAX_BIO + ')'} value={bio} onChangeText={setBio} editable={!action.pending && uncertain === null} multiline lines={3} />
         {who.core ? <ActorKey actor={who.actor} /> : null}

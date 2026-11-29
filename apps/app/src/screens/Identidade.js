@@ -216,8 +216,7 @@ export function CertificateStep ({ publicKey, certText, onCertText, onSubmit, er
       </Buttons>
       {copyNote ? <Soft>{copyNote}</Soft> : null}
       <Body>{plain ? PLAIN_SEND_TEXT : 'Envie esta chave à associação; ela emite o certificado de membro (JSON), que você cola abaixo.'}</Body>
-      <Field label={plain ? PLAIN_CERT_LABEL : 'certificado de membro (JSON emitido pela associação)'} value={certText} onChangeText={onCertText} multiline lines={6} mono placeholder='{"...": "..."}' />
-      <ErrorText>{error}</ErrorText>
+      <Field label={plain ? PLAIN_CERT_LABEL : 'certificado de membro (JSON emitido pela associação)'} value={certText} onChangeText={onCertText} multiline lines={6} mono placeholder='{"...": "..."}' error={error} />
       <Btn label={plain ? PLAIN_SUBMIT : 'Gravar certificado'} onPress={onSubmit} pending={pending} disabled={certText.trim() === ''} {...big} />
     </>
   )
@@ -295,6 +294,8 @@ function LinkCard ({ publicKey, memberCert, active, quiet, recovering = false, s
   const busyRef = useRef(false)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
+  // A refused @nome is the @nome field's error, read with the field.
+  const [nameError, setNameError] = useState('')
   const [note, setNote] = useState('')
   const [, setPasteTick] = useState(0)
   // Sentence for a full member cap ('lista-de-espera'), or ''. Not an error.
@@ -369,6 +370,7 @@ function LinkCard ({ publicKey, memberCert, active, quiet, recovering = false, s
     busyRef.current = true
     setBusy(true)
     setError('')
+    setNameError('')
     setNote('')
     try {
       await fn()
@@ -456,11 +458,14 @@ function LinkCard ({ publicKey, memberCert, active, quiet, recovering = false, s
     })
   }, [active, quiet, busy, linked, status, memberCert, publicKey, nameFailed])
 
+  const typeName = (text) => { setName(text); setNameError('') }
+  const typeNewName = (text) => { setNewName(text); setNameError('') }
+
   const doLink = () => {
     const username = isUsername(name)
-    if (username === null) return setError(NAME_RULE)
+    if (username === null) return setNameError(NAME_RULE)
     const refused = refusalOf(username)
-    if (refused !== '') return setError(refused)
+    if (refused !== '') return setNameError(refused)
     run(async () => {
       let finishing = false
       let reload = false
@@ -535,9 +540,9 @@ function LinkCard ({ publicKey, memberCert, active, quiet, recovering = false, s
 
   const doRename = () => {
     const username = isUsername(newName)
-    if (username === null) return setError(NAME_RULE)
+    if (username === null) return setNameError(NAME_RULE)
     const refused = refusalOf(username)
-    if (refused !== '') return setError(refused)
+    if (refused !== '') return setNameError(refused)
     run(async () => {
       try {
         const { nonce } = await renameStart({ member: publicKey, username })
@@ -590,7 +595,7 @@ function LinkCard ({ publicKey, memberCert, active, quiet, recovering = false, s
         {!memberCert && status.cert && certTried.current.has(JSON.stringify(status.cert)) && !busy ? <Btn label='Tentar de novo' onPress={receive} {...big} /> : null}
         {memberCert && nameFailed && !busy ? <Btn label='Tentar enviar o @nome de novo' onPress={retryName} {...big} /> : null}
         {!renameOpen
-          ? <Btn label='Trocar @nome' secondary onPress={() => { setError(''); setNote(''); setRenameOpen(true) }} disabled={busy} {...big} />
+          ? <Btn label='Trocar @nome' secondary onPress={() => { setError(''); setNameError(''); setNote(''); setRenameOpen(true) }} disabled={busy} {...big} />
           : blocked
             ? (
               <>
@@ -600,7 +605,7 @@ function LinkCard ({ publicKey, memberCert, active, quiet, recovering = false, s
               )
             : (
               <>
-                <Field label='novo @nome' placeholder='@nome' value={newName} onChangeText={setNewName} mono />
+                <Field label='novo @nome' placeholder='@nome' value={newName} onChangeText={typeNewName} mono error={nameError} />
                 <Body>{RENAME_RULE}</Body>
                 <Group>
                   <Btn label={'Trocar para @' + displayText(typed || newName.trim().replace(/^@/, ''))} onPress={doRename} pending={busy} disabled={typed === null} {...big} />
@@ -653,7 +658,7 @@ function LinkCard ({ publicKey, memberCert, active, quiet, recovering = false, s
         {showForm && setup
           ? (
             <>
-              {inviteBlocked ? null : <Field label='@nome' placeholder='maria_silva' value={name} onChangeText={setName} mono />}
+              {inviteBlocked ? null : <Field label='@nome' placeholder='maria_silva' value={name} onChangeText={typeName} mono error={nameError} />}
               {inviteLine}
               {inviteBlocked
                 ? inviteNeeded
@@ -670,7 +675,7 @@ function LinkCard ({ publicKey, memberCert, active, quiet, recovering = false, s
                 ? inviteNeeded
                 : (
                   <>
-                    <Field label='@nome' placeholder='maria_silva' value={name} onChangeText={setName} mono />
+                    <Field label='@nome' placeholder='maria_silva' value={name} onChangeText={typeName} mono error={nameError} />
                     {waitlistNote || <Btn label={HANDLE_LABEL} onPress={doLink} pending={busy} disabled={linkDisabled} />}
                   </>
                   )}
@@ -678,7 +683,7 @@ function LinkCard ({ publicKey, memberCert, active, quiet, recovering = false, s
             )
           : null}
         {!showForm
-          ? <Btn label={LINK_LABEL} secondary onPress={() => { setError(''); setFormOpen(true) }} {...big} />
+          ? <Btn label={LINK_LABEL} secondary onPress={() => { setError(''); setNameError(''); setFormOpen(true) }} {...big} />
           : null}
       </>
     )
@@ -688,7 +693,7 @@ function LinkCard ({ publicKey, memberCert, active, quiet, recovering = false, s
     return (
       <View style={styles.stepBody}>
         {body}
-        <ErrorText>{acctError || error}</ErrorText>
+        <ErrorText announce>{acctError || error}</ErrorText>
         {note ? <StepNotice><Notice>{note}</Notice></StepNotice> : null}
         <Announcer text={note} />
         {acctError ? <Btn label='Tentar de novo' onPress={load} {...big} /> : null}
@@ -699,7 +704,7 @@ function LinkCard ({ publicKey, memberCert, active, quiet, recovering = false, s
     <Card>
       {setup ? null : <Label>conta</Label>}
       {body}
-      <ErrorText>{acctError || error}</ErrorText>
+      <ErrorText announce>{acctError || error}</ErrorText>
       <Notice>{note}</Notice>
       <Announcer text={note} />
       {acctError ? <Btn label='Tentar de novo' secondary onPress={load} /> : null}
@@ -1323,7 +1328,7 @@ export default function Identidade ({ active, embedded = false, setup = false, v
       entrar = passkey.error
         ? (
           <Box style={boxStyle}>
-            <ErrorText>{passkey.error}</ErrorText>
+            <ErrorText announce>{passkey.error}</ErrorText>
             <Btn label='Tentar de novo' onPress={() => passkey.refresh()} {...bigSetup} />
           </Box>
           )
@@ -1375,7 +1380,7 @@ export default function Identidade ({ active, embedded = false, setup = false, v
               )
             : <Btn label='Criar passkey nova' onPress={onFinishRecovery} pending={pkPending} {...bigSetup} />}
           <Btn label='Cancelar' secondary onPress={onCancelRecovery} disabled={pkPending} {...bigSetup} />
-          <ErrorText>{pkError}</ErrorText>
+          <ErrorText announce>{pkError}</ErrorText>
         </Box>
       )
     } else {
@@ -1473,7 +1478,7 @@ export default function Identidade ({ active, embedded = false, setup = false, v
           {offer.create && createAccepted && !showComplete ? <Soft>Termos aceitos. Toque em Criar minha conta.</Soft> : null}
           {offer.create ? criarBtn : null}
           {entrarBtn}
-          <ErrorText>{pkError}</ErrorText>
+          <ErrorText announce>{pkError}</ErrorText>
           <Notice>{pkNote}</Notice>
           {hasOther ? <OptionsToggle label={MORE_LABEL} open={moreOpen} onPress={() => setAdvanced(!moreOpen)} disabled={pkPending || (codeOpen && !showComplete)} /> : null}
           {hasOther && moreOpen
@@ -1559,7 +1564,7 @@ export default function Identidade ({ active, embedded = false, setup = false, v
         <Body>{EMPTY_TEXT}</Body>
         <Btn label={EMPTY_OTHER_LABEL} onPress={onEmptyOther} pending={pkPending} disabled={pkPending} {...bigSetup} />
         <Btn label={EMPTY_CREATE_LABEL} secondary onPress={onEmptyCreate} disabled={pkPending} {...bigSetup} />
-        <ErrorText>{pkError}</ErrorText>
+        <ErrorText announce>{pkError}</ErrorText>
       </>
     )
     return setup
@@ -1589,7 +1594,7 @@ export default function Identidade ({ active, embedded = false, setup = false, v
   return frame('Identidade', (
     <>
       <ErrorText>{loadError}</ErrorText>
-      <ErrorText>{withPasskey ? pkError : ''}</ErrorText>
+      <ErrorText announce>{withPasskey ? pkError : ''}</ErrorText>
       {withPasskey && regNote ? <Notice>{regNote}</Notice> : null}
       {/* In the setup the frame's title and spinner already say it. */}
       {recovering && !setup ? <Notice>Buscando sua conta…</Notice> : null}
@@ -1598,7 +1603,7 @@ export default function Identidade ({ active, embedded = false, setup = false, v
         ? (
           <>
             <Body>Você ainda não tem uma conta neste aparelho. Crie uma para começar.</Body>
-            <ErrorText>{create.error}</ErrorText>
+            <ErrorText announce>{create.error}</ErrorText>
             <Btn label='Criar conta' onPress={doCreate} pending={create.pending} block large />
           </>
           )
@@ -1607,7 +1612,7 @@ export default function Identidade ({ active, embedded = false, setup = false, v
         ? (
           <Card>
             <Body>Você ainda não tem uma conta neste aparelho. Crie uma para começar.</Body>
-            <ErrorText>{create.error}</ErrorText>
+            <ErrorText announce>{create.error}</ErrorText>
             <Btn label='Criar conta' onPress={doCreate} pending={create.pending} />
           </Card>
           )
@@ -1667,8 +1672,7 @@ export default function Identidade ({ active, embedded = false, setup = false, v
                 the certificate for this key, so it is shown here. */}
             <Label>{PLAIN_CODE_LABEL}</Label>
             <Mono>{displayText(info.publicKey)}</Mono>
-            <Field label={PLAIN_CERT_LABEL} value={certText} onChangeText={setCertText} multiline lines={6} mono placeholder='{"...": "..."}' />
-            <ErrorText>{certError || add.error}</ErrorText>
+            <Field label={PLAIN_CERT_LABEL} value={certText} onChangeText={setCertText} multiline lines={6} mono placeholder='{"...": "..."}' error={certError || add.error} />
             <Btn label={PLAIN_SUBMIT} onPress={doCert} pending={add.pending} disabled={certText.trim() === ''} block large />
           </>
           )
@@ -1676,8 +1680,7 @@ export default function Identidade ({ active, embedded = false, setup = false, v
       {showTech && needsCert && !withPasskey && !setup
         ? (
           <Card>
-            <Field label='certificado de membro (JSON emitido pela associação)' value={certText} onChangeText={setCertText} multiline lines={6} mono placeholder='{"...": "..."}' />
-            <ErrorText>{certError || add.error}</ErrorText>
+            <Field label='certificado de membro (JSON emitido pela associação)' value={certText} onChangeText={setCertText} multiline lines={6} mono placeholder='{"...": "..."}' error={certError || add.error} />
             <Btn label='Gravar certificado' onPress={doCert} pending={add.pending} disabled={certText.trim() === ''} />
           </Card>
           )
