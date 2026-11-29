@@ -1033,20 +1033,27 @@ function MensagemThread ({ peer, initial, oldPage, isTop = true, onBack, onOpenM
     shownBeforePlanRef.current = false
     if (curtainLatchRef.current) shownBeforePlanRef.current = true
     openStartRef.current = Date.now()
-    // The render reads the wall clock, which can still be a hair short of the
-    // deadline when the timer fires: the cover would then wait for the next render.
+    return () => {
+      clearTimeout(openTimer.current)
+      clearTimeout(quoteTimer.current)
+      clearTimeout(jumpTimer.current)
+    }
+  }, [peer, pageKey, ownKey])
+
+  // A locked thread draws no list, and the render restarts the open's clock at
+  // the first list it draws, so the deadline starts there too: an unlock after
+  // 2.5 s would otherwise find no timer left to lift the cover.
+  // The render reads the wall clock, which can still be a hair short of the
+  // deadline when the timer fires: the cover would then wait for the next render.
+  useEffect(() => {
+    if (!ready) return undefined
     const curtainTimer = setTimeout(() => {
       if (openRun.current.placed) return
       openStartRef.current = Date.now() - OPEN_CURTAIN_MS
       setCurtainTick((n) => n + 1)
     }, OPEN_CURTAIN_MS)
-    return () => {
-      clearTimeout(openTimer.current)
-      clearTimeout(quoteTimer.current)
-      clearTimeout(jumpTimer.current)
-      clearTimeout(curtainTimer)
-    }
-  }, [peer, pageKey, ownKey])
+    return () => clearTimeout(curtainTimer)
+  }, [curtainScope, ready])
 
   const endPin = useRef({ pinned: true, newest: '', lastY: null })
   // On the web the content size can change before FlatList measured the new
@@ -2228,7 +2235,7 @@ function MensagemThread ({ peer, initial, oldPage, isTop = true, onBack, onOpenM
         </View>
       </EmbedBandBottom.Provider>
       {quoteToast ? <View pointerEvents='none' style={styles.quoteToast}><Text accessibilityLiveRegion='polite' style={styles.quoteToastText}>Mensagem fora do trecho carregado</Text></View> : null}
-      {jump.show ? <JumpToEnd text={jump.text} hint={jump.hint} onPress={scrollToEnd} /> : null}
+      {jump.show && !covered ? <JumpToEnd text={jump.text} hint={jump.hint} onPress={scrollToEnd} /> : null}
       {composer ? <View ref={composerBox} collapsable={false}>{composer}</View> : null}
       <ReactionPicker
         open={reactionPicker !== null && !reactionsDisabled}

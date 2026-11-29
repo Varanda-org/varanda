@@ -39,7 +39,7 @@ function session (openCurtain) {
       openStartRef,
       curtainScopeRef,
       curtainLatchRef,
-      curtainScope: 'same',
+      curtainScope: patch.scope || 'same',
       openCurtain,
       Date: { now: () => clock.now }
     }
@@ -129,6 +129,34 @@ test('a hinted older walk uncovers at the deadline and stays open', async (t) =>
   t.absent(step(OPEN_CURTAIN_MS + 40))
 })
 
+// A core node learns its own key after the thread opens, which changes the scope mid-open.
+test('a scope change mid-open restarts the clock without covering a list already seen', async (t) => {
+  const { openCurtain } = await import('../src/readPosition.js')
+  const rows = [{ key: 'a' }]
+  const hinted = session(openCurtain)
+  t.alike([
+    hinted({ rows, plan: null, hint: true, placed: false, elapsed: 0, scope: 'peer|null|null' }),
+    hinted({ rows, plan: null, hint: true, placed: false, elapsed: 2000, scope: 'peer|null|me' }),
+    hinted({ rows, plan: { kind: 'row' }, hint: true, placed: false, elapsed: 4000, scope: 'peer|null|me' }),
+    hinted({ rows, plan: { kind: 'row' }, hint: true, placed: true, elapsed: 4100, scope: 'peer|null|me' })
+  ], [true, true, true, false], 'a hinted open stays covered across the change, its deadline counted from it')
+  const plain = session(openCurtain)
+  t.alike([
+    plain({ rows, plan: null, hint: undefined, placed: false, elapsed: 0, scope: 'peer|null|null' }),
+    plain({ rows, plan: null, hint: undefined, placed: false, elapsed: 10, scope: 'peer|null|me' }),
+    plain({ rows, plan: { kind: 'row' }, hint: undefined, placed: false, elapsed: 20, scope: 'peer|null|me' })
+  ], [false, false, false], 'stored rows seen before and after the change are never covered')
+})
+
+test('the list draws the rows the latch reads, and no jump button sits over the cover', (t) => {
+  t.is(src.split('data={rows}').length, 2, 'one list fed by rows')
+  const rowsAt = src.indexOf('  const rows = useMemo(')
+  t.ok(rowsAt > 0 && rowsAt < src.indexOf('  if (curtainScopeRef.current !== curtainScope) {'), 'the latch reads the rows built just above it')
+  t.ok(renderLatch && renderLatch.includes('rows.length > 0 && plan === null'))
+  t.is(src.split('<JumpToEnd ').length, 2)
+  t.ok(src.includes('{jump.show && !covered ? <JumpToEnd '), 'the landing walk under the cover counts as away, so the button waits for the cover to lift')
+})
+
 test('a new open drops the previous list and the scope effect keeps this render\'s latch', async (t) => {
   const { OPEN_CURTAIN_MS } = await import('../src/readPosition.js')
   t.ok(renderLatch, 'the render latch is in the screen')
@@ -209,14 +237,52 @@ test('a new open drops the previous list and the scope effect keeps this render\
   const kept = run(true)
   t.ok(kept.shown, 'the effect puts back a latch this render took')
   t.is(kept.openStart, 5000)
-  t.is(kept.delay, OPEN_CURTAIN_MS)
-  kept.fired()
-  t.is(kept.ticks, 1, 'the deadline forces one re-render')
-  t.is(kept.openStartNow, 5000 - OPEN_CURTAIN_MS, 'the deadline counts as reached even if the clock reads a hair early')
-  kept.openRun.current.placed = true
-  kept.fired()
-  t.is(kept.ticks, 1, 'a placed open is not rendered again')
+  t.is(kept.delay, null, 'the deadline timer has its own effect')
+  t.is(kept.ticks, 0)
   kept.cleanup()
-  t.ok(kept.cleared.includes(9), 'the deadline timer is cleared with the open')
-  t.absent(run(false).shown, 'a render that did not latch stays uncovered')
+  t.alike(kept.cleared, [4, 5, 6], 'the open clears its own timers')
+  t.absent(run(false).shown, 'a render that did not latch leaves the new open free to cover')
+})
+
+test('the deadline timer starts with the first render that draws the thread', async (t) => {
+  const { OPEN_CURTAIN_MS } = await import('../src/readPosition.js')
+  const start = src.indexOf('  useEffect(() => {\n    if (!ready) return undefined\n    const curtainTimer = setTimeout(')
+  const deps = src.indexOf('  }, [curtainScope, ready])', start)
+  t.ok(start > 0 && deps > start, 'one timer effect per open, armed once the thread is unlocked')
+  const effect = src.slice(start, src.indexOf('\n', deps) + 1)
+  const run = (ready) => {
+    const openStartRef = { current: 1 }
+    const openRun = { current: { placed: false } }
+    let delay = null
+    let fired = null
+    const cleared = []
+    let ticks = 0
+    let cleanup
+    runInNewContext(effect, {
+      ready,
+      curtainScope: 'peer|null|me',
+      openRun,
+      openStartRef,
+      setCurtainTick: () => { ticks++ },
+      OPEN_CURTAIN_MS,
+      Date: { now: () => 5000 },
+      setTimeout: (fn, ms) => { fired = fn; delay = ms; return 9 },
+      clearTimeout: (id) => { cleared.push(id) },
+      useEffect: (fn) => { cleanup = fn() }
+    })
+    return { delay, fired, cleared, cleanup, openRun, get ticks () { return ticks }, get openStart () { return openStartRef.current } }
+  }
+  const locked = run(false)
+  t.is(locked.delay, null, 'a locked thread arms no deadline')
+  t.is(locked.cleanup, undefined)
+  const open = run(true)
+  t.is(open.delay, OPEN_CURTAIN_MS)
+  open.fired()
+  t.is(open.ticks, 1, 'the deadline forces one re-render')
+  t.is(open.openStart, 5000 - OPEN_CURTAIN_MS, 'the deadline counts as reached even if the clock reads a hair early')
+  open.openRun.current.placed = true
+  open.fired()
+  t.is(open.ticks, 1, 'a placed open is not rendered again')
+  open.cleanup()
+  t.alike(open.cleared, [9], 'the deadline timer is cleared with the open')
 })
