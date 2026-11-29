@@ -31,6 +31,21 @@
 // decision cancelled after the operator pulled it is undone by appending the
 // inverse change ('compensado').
 //
+// Hiding a post (issue #225, the panel's "Ocultar"): a person decides
+// 'ocultar' on a report of a diary post, and the store queues a pending hide
+// in its own log, `hides`, beside `pending`: { id, op: 'hide'|'unhide',
+// member, seq, by, at, reportIds, claimedAt }, in insertion order, with the
+// same claim, compensate and ack rules per post (member, seq). The operator
+// signs the hidden-posts list (packages/core/lib/blocklist.js) through
+// `mod apply`; the store keeps no copy of that list, so the published mirror
+// stays the block snapshot alone. A hide row never enters `pending`, never
+// touches a block, and never names the author in an event: humanReversed
+// reads a human 'cancelado' or 'compensado' naming a diary as a cleared
+// block. The AI never hides, and neither does Excluir conta. The key is
+// written only when it holds a row, so an older binary fails closed
+// ('indisponivel' at load) on a file with `hides`, an 'ocultar' row or an
+// 'ocultar' event, and never rewrites such a file.
+//
 // Appeals (issue #22): a blocked member's signed request for review
 // (packages/core/lib/appeal.js), kept in their own collection beside the
 // reports. Accepting one appends an 'unblock' change like the panel's
@@ -63,15 +78,16 @@
 // decided one becomes a record with no quote and no anexo, which stays
 // until its target is due too. A stripped block becomes a record once its
 // key is no longer blocked. A row about the member that blocked a group key
-// stays while that group is blocked. The published snapshot and the pending
-// changes are never touched; a row a pending change names waits for its ack.
+// stays while that group is blocked. The published snapshot, the pending
+// changes and the pending hides are never touched; a row a pending change or
+// hide names waits for its ack.
 
 const fs = require('node:fs')
 const path = require('node:path')
 const crypto = require('node:crypto')
 const { writeJsonAtomic } = require('@varanda/core/lib/store')
 const { isLowerHex, isHex, isPlainObject, isCanonicalIso, refuseSymlinkDir, verifyModeratorCert } = require('@varanda/core/lib/cert')
-const { verifySnapshot, acceptSnapshot, blockedSet, MAX_BLOCKED } = require('@varanda/core/lib/blocklist')
+const { verifySnapshot, acceptSnapshot, blockedSet, verifyHiddenList, hiddenRef, MAX_BLOCKED } = require('@varanda/core/lib/blocklist')
 const { isUnsafe } = require('@varanda/core/lib/safe')
 const { MAX_TEXT, MAX_LOG_BLOCKS } = require('@varanda/core/lib/records')
 const { isDiaryOfSigner } = require('@varanda/core/lib/diary-signer')
@@ -123,6 +139,8 @@ const MAX_PER_REPORTER_DAY = 20
 const MAX_APPEALS = 2000
 const MAX_STORED_APPEALS = 20000
 const MAX_PENDING = 1000
+// Pending hides and unhides, as many as one hidden-posts list holds.
+const MAX_PENDING_HIDES = 512
 const MAX_EVENTS = 10000
 const NOTE_MAX = 280
 const BY_MAX = 254
@@ -145,8 +163,11 @@ const TEXT_MAX = 280
 const QUOTE_MAX = MAX_TEXT
 const SEQ_MAX = MAX_LOG_BLOCKS - 1
 const NONCE_RE = /^[A-Za-z0-9_-]{43,128}$/
-const STATUSES = ['aberta', 'bloquear', 'descartar']
+const STATUSES = ['aberta', 'bloquear', 'descartar', 'ocultar']
+// The decisions the AI may take too, and so the ones a reopened marker can
+// record. 'ocultar' is a person's only.
 const DECISIONS = ['bloquear', 'descartar']
+const DECIDE_DECISIONS = [...DECISIONS, 'ocultar']
 // 'encerrado': the key stopped being blocked while the appeal was open.
 const APPEAL_STATUSES = ['aberta', 'aceito', 'negado', 'encerrado']
 const APPEAL_DECISIONS = { aceitar: 'aceito', negar: 'negado' }
@@ -216,6 +237,10 @@ function copyChange (c) {
   return { ...c, reportIds: [...c.reportIds] }
 }
 
+function copyHide (h) {
+  return { ...h, reportIds: [...h.reportIds] }
+}
+
 function copySnapshot (s) {
   if (s === null) return null
   return { ...s, blocked: [...s.blocked], revokedIssuers: [...s.revokedIssuers] }
@@ -227,13 +252,23 @@ function emptyState () {
     reports: dict(),
     appeals: dict(),
     pending: [],
+    hides: [],
     published: { snapshot: null, at: null, moderatorDate: '' },
     events: []
   }
 }
 
+// What goes to disk: `hides` only when it holds a row, so a file with no
+// hide still reads in a binary that predates them.
+function toJson (s) {
+  if (s.hides.length > 0) return s
+  const out = { ...s }
+  delete out.hides
+  return out
+}
+
 const ID_RE = /^[A-Za-z0-9_-]{22}$/
-const EVENT_ACTIONS = ['bloquear', 'descartar', 'pedido', 'compensado', 'cancelado', 'ja-bloqueada', 'ja-desbloqueada', 'enviado', 'aplicado', 'exclusao', 'recurso-aceito', 'recurso-negado', 'recurso-encerrado', 'reaberto']
+const EVENT_ACTIONS = ['bloquear', 'descartar', 'ocultar', 'pedido', 'compensado', 'cancelado', 'ja-bloqueada', 'ja-desbloqueada', 'enviado', 'aplicado', 'exclusao', 'recurso-aceito', 'recurso-negado', 'recurso-encerrado', 'reaberto']
 const EVENT_KEYS = ['at', 'by', 'action', 'member', 'reportId', 'appealId', 'changeId', 'seq']
 const APPEAL_KEYS = ['id', 'at', 'member', 'text', 'nonce', 'signature', 'status', 'decidedBy', 'decidedAt', 'note']
 const REPORT_KEYS_V1 = ['id', 'at', 'kind', 'target', 'seq', 'quote', 'reporter', 'reason', 'text', 'nonce', 'signature', 'status', 'decidedBy', 'decidedAt', 'note']
@@ -247,6 +282,7 @@ const REPORT_KEYS = [...REPORT_KEYS_V2_EARLY, 'blocked']
 // the reporter's word only.
 const REPORT_KEYS_DM = ['id', 'at', 'kind', 'reporter', 'target', 'reason', 'text', 'quote', 'nonce', 'signature', 'status', 'decidedBy', 'decidedAt', 'note', 'blocked']
 const CHANGE_KEYS = ['id', 'op', 'member', 'by', 'at', 'reportIds', 'claimedAt']
+const HIDE_KEYS = ['id', 'op', 'member', 'seq', 'by', 'at', 'reportIds', 'claimedAt']
 const ANEXO_KEYS = ['sha256', 'mime', 'size']
 // `reopened`, on a row a person sent back with "Reabrir" (absent otherwise,
 // and never removed): when, and the AI decision it undid (`action`, the
@@ -318,7 +354,7 @@ function validReportRow (id, row) {
   let stripped = false
   if (has(row, 'stripped')) {
     if (!isCanonicalIso(row.stripped) || row.reporter !== null || row.text !== '' || row.nonce !== null || row.signature !== null) return false
-    if (row.status !== 'bloquear' && (row.status !== 'descartar' || row.quote !== '' || withAnexo)) return false
+    if (row.status !== 'bloquear' && ((row.status !== 'descartar' && row.status !== 'ocultar') || row.quote !== '' || withAnexo)) return false
     if (r === row) r = { ...row }
     delete r.stripped
     stripped = true
@@ -360,6 +396,9 @@ function validReportRow (id, row) {
   if (!boundedText(r.text, TEXT_MAX, false) || !boundedText(r.quote, QUOTE_MAX, true)) return false
   if (!stripped && (!isLowerHex(r.signature, 64) || typeof r.nonce !== 'string' || !NONCE_RE.test(r.nonce))) return false
   if (!STATUSES.includes(r.status)) return false
+  // Only a post on the author's own diary can be hidden, and only a person
+  // decides it (decide() refuses 'ocultar' for the AI and the owner).
+  if (r.status === 'ocultar' && (r.kind !== 'post' || r.writer !== null || r.group !== null || !Number.isInteger(r.seq) || r.decidedBy === AI_ACTOR || r.decidedBy === OWNER_ACTOR)) return false
   if (r.status === 'aberta') return r.decidedBy === null && r.decidedAt === null && r.note === ''
   return validBy(r.decidedBy) && isCanonicalIso(r.decidedAt) && boundedText(r.note, NOTE_MAX, true)
 }
@@ -388,6 +427,23 @@ function validChangeRow (c, reports) {
     (c.claimedAt === null || isCanonicalIso(c.claimedAt))
 }
 
+// A pending hide or unhide of post `seq` on diary `member`. Only a person
+// hides: never the AI, never Excluir conta.
+function validHideRow (h, reports) {
+  return isPlainObject(h) &&
+    exactKeys(h, HIDE_KEYS) &&
+    validId(h.id) &&
+    (h.op === 'hide' || h.op === 'unhide') &&
+    isLowerHex(h.member, 32) &&
+    Number.isInteger(h.seq) && h.seq >= 1 && h.seq <= SEQ_MAX &&
+    validBy(h.by) && h.by !== AI_ACTOR && h.by !== OWNER_ACTOR &&
+    isCanonicalIso(h.at) &&
+    Array.isArray(h.reportIds) &&
+    h.reportIds.every((id) => validId(id) && has(reports, id)) &&
+    new Set(h.reportIds).size === h.reportIds.length &&
+    (h.claimedAt === null || isCanonicalIso(h.claimedAt))
+}
+
 function validEvent (e) {
   if (!isPlainObject(e) || !Object.keys(e).every((k) => EVENT_KEYS.includes(k))) return false
   if (!isCanonicalIso(e.at) || !validBy(e.by) || !EVENT_ACTIONS.includes(e.action)) return false
@@ -407,7 +463,8 @@ function fromJson (obj, association) {
   const bad = () => new Error('moderação inválida')
   if (!isPlainObject(obj) || (obj.v !== 1 && obj.v !== 2 && obj.v !== VERSION)) throw bad()
   const keys = obj.v === VERSION ? ['v', 'reports', 'appeals', 'pending', 'published', 'events'] : ['v', 'reports', 'pending', 'published', 'events']
-  if (!exactKeys(obj, keys) && !(obj.v === VERSION && exactKeys(obj, [...keys, 'forgetMedia']))) throw bad()
+  const optional = obj.v === VERSION ? ['forgetMedia', 'hides'] : []
+  if (!keys.every((k) => has(obj, k)) || !Object.keys(obj).every((k) => keys.includes(k) || optional.includes(k))) throw bad()
   if (has(obj, 'forgetMedia') && !validForgetMedia(obj.forgetMedia)) throw bad()
   if (!isPlainObject(obj.reports) || !Array.isArray(obj.pending) || !Array.isArray(obj.events)) throw bad()
   if (obj.v === VERSION && !isPlainObject(obj.appeals)) throw bad()
@@ -444,6 +501,12 @@ function fromJson (obj, association) {
     if (!validChangeRow(c, reports) || ids.has(c.id)) throw bad()
     ids.add(c.id)
   }
+  const hides = has(obj, 'hides') ? obj.hides : []
+  if (!Array.isArray(hides) || hides.length > MAX_PENDING_HIDES) throw bad()
+  for (const h of hides) {
+    if (!validHideRow(h, reports) || ids.has(h.id)) throw bad()
+    ids.add(h.id)
+  }
   for (const e of obj.events) {
     if (!validEvent(e)) throw bad()
   }
@@ -452,6 +515,7 @@ function fromJson (obj, association) {
     reports,
     appeals,
     pending: obj.pending.map(copyChange),
+    hides: hides.map(copyHide),
     published: { snapshot: copySnapshot(p.snapshot), at: p.at, moderatorDate: p.moderatorDate },
     events: obj.events.map((e) => ({ ...e }))
   }
@@ -478,6 +542,7 @@ function cloneState (s) {
     reports: dict(s.reports),
     appeals: dict(s.appeals),
     pending: [...s.pending],
+    hides: [...s.hides],
     published: s.published,
     events: [...s.events]
   }
@@ -542,8 +607,8 @@ function lastIndexFor (changes, member) {
 //     (checkBudget) counts stored rows. It waits alone, with the events that
 //     name it: anyone can file a report about any key every day, so a recent
 //     row holding the member would keep the older rows past the retention.
-// `deferred`: rows to remove that a pending change still names
-// (validChangeRow needs them until the ack); while one about a member
+// `deferred`: rows to remove that a pending change or hide still names
+// (validChangeRow and validHideRow need them until the ack); while one about a member
 // waits, the other rows and the events about that member stay too, as
 // humanReversed reads them in order. That hold ends at the operator's ack.
 // -> { remove, strip, records, appeals, dropsEvent, events, deferred, kept }.
@@ -551,6 +616,7 @@ function deletedPlan (s, members, t) {
   const due = new Set(members)
   const named = new Set()
   for (const c of s.pending) for (const id of c.reportIds) named.add(id)
+  for (const h of s.hides) for (const id of h.reportIds) named.add(id)
   const published = blockedSet(s.published.snapshot)
   const pendingBlocks = new Set(s.pending.filter((c) => c.op === 'block').map((c) => c.member))
   const isBlocked = (k) => published.has(k) || pendingBlocks.has(k)
@@ -662,7 +728,7 @@ function openModerationStore (dataDir, { now = Date.now, association } = {}) {
   }
   if (missing) {
     state = emptyState()
-    writeJsonAtomic(file, state, 0o600)
+    writeJsonAtomic(file, toJson(state), 0o600)
   }
   const mediaDir = path.join(dataDir, MEDIA_DIR)
   let tail = Promise.resolve()
@@ -686,7 +752,7 @@ function openModerationStore (dataDir, { now = Date.now, association } = {}) {
   function persist (next) {
     revision++
     try {
-      writeJsonAtomic(file, next, 0o600)
+      writeJsonAtomic(file, toJson(next), 0o600)
     } catch (err) {
       resync()
       throw err
@@ -746,6 +812,41 @@ function openModerationStore (dataDir, { now = Date.now, association } = {}) {
     next.pending.push(change)
     event(next, { by, action: appendedAction, member, changeId: change.id })
     return { change, kind: 'novo' }
+  }
+
+  // Queues post `seq` of diary `member` to be hidden for report `id` in
+  // `next.hides`, reading only that post's rows in order: a hide already
+  // last takes the report while unclaimed; an unclaimed unhide last is
+  // dropped (net zero) and the report joins the unclaimed hide before it;
+  // otherwise a hide is appended. Its events carry no member (see the
+  // header). -> the row holding the report, or null.
+  function queueHide (next, id, member, seq, by) {
+    const rows = []
+    for (let i = 0; i < next.hides.length; i++) {
+      if (next.hides[i].member === member && next.hides[i].seq === seq) rows.push(i)
+    }
+    const last = rows.length > 0 ? rows[rows.length - 1] : -1
+    if (last !== -1 && next.hides[last].op === 'hide') return joinHide(next, last, id)
+    if (last !== -1 && next.hides[last].claimedAt === null) {
+      const dropped = next.hides[last]
+      next.hides = next.hides.slice(0, last).concat(next.hides.slice(last + 1))
+      event(next, { by, action: 'cancelado', changeId: dropped.id })
+      const before = rows.length > 1 ? rows[rows.length - 2] : -1
+      return before !== -1 && next.hides[before].op === 'hide' ? joinHide(next, before, id) : null
+    }
+    if (next.hides.length >= MAX_PENDING_HIDES) throw fail('lotado')
+    const row = { id: newId(), op: 'hide', member, seq, by, at: iso(now()), reportIds: [id], claimedAt: null }
+    next.hides.push(row)
+    event(next, { by, action: 'pedido', reportId: id, changeId: row.id })
+    return row
+  }
+
+  // A claimed row may already be signed: the report no longer joins it.
+  function joinHide (next, i, id) {
+    const h = next.hides[i]
+    if (h.claimedAt !== null) return null
+    if (!h.reportIds.includes(id)) next.hides[i] = { ...h, reportIds: [...h.reportIds, id] }
+    return next.hides[i]
   }
 
   // Writes the anexo bytes for report `id` (O_EXCL temp, fsync, rename, so a
@@ -1134,17 +1235,24 @@ function openModerationStore (dataDir, { now = Date.now, association } = {}) {
 
   // -> { report, change | null }. 'descartar' never touches pending changes.
   // `block` 'grupo' (a group report only) blocks the group root key instead
-  // of the author's diary.
+  // of the author's diary. 'ocultar' (a person, on a report of a post on the
+  // author's diary) queues a hide instead and touches no block:
+  // -> { report, change: null, hide | null }.
   function decide (id, { decision, by, note = '', block = 'diario' } = {}) {
     return enqueue(() => {
       usable()
       if (typeof id !== 'string' || !has(state.reports, id) || state.reports[id].status !== 'aberta') {
         throw fail('nao-encontrado')
       }
+      if (decision === 'ocultar') {
+        const r = state.reports[id]
+        if (by === AI_ACTOR || by === OWNER_ACTOR || block !== 'diario') throw fail('pedido-invalido')
+        if (r.kind !== 'post' || r.writer !== null || r.group !== null || !Number.isInteger(r.seq)) throw fail('pedido-invalido')
+      }
       // A report a person reopened is theirs: the AI never decides it again,
       // whatever the worker thinks (answered as if a person decided first).
       if (by === AI_ACTOR && (has(state.reports[id], 'reopened') || wasReopened(id))) throw fail('nao-encontrado')
-      if (!DECISIONS.includes(decision) || !validBy(by)) throw fail('pedido-invalido')
+      if (!DECIDE_DECISIONS.includes(decision) || !validBy(by)) throw fail('pedido-invalido')
       if (!boundedText(note, NOTE_MAX, true)) throw fail('pedido-invalido')
       if (!BLOCK_TARGETS.includes(block)) throw fail('pedido-invalido')
       if (block === 'grupo' && (state.reports[id].kind === 'dm' || state.reports[id].group === null)) throw fail('pedido-invalido')
@@ -1154,6 +1262,11 @@ function openModerationStore (dataDir, { now = Date.now, association } = {}) {
       const report = { ...state.reports[id], status: decision, decidedBy: by, decidedAt: iso(now()), note, blocked: decision === 'bloquear' ? block : null }
       next.reports[id] = report
       event(next, { by, action: decision, reportId: id })
+      if (decision === 'ocultar') {
+        const hide = queueHide(next, id, report.target, report.seq, by)
+        persist(next)
+        return { report: copyReport(report), change: null, hide: hide === null ? null : copyHide(hide) }
+      }
       let change = null
       if (decision === 'bloquear') {
         const r = setIntent(next, blockKey, true, by, [id], 'pedido')
@@ -1274,13 +1387,14 @@ function openModerationStore (dataDir, { now = Date.now, association } = {}) {
   // An unclaimed change is deleted. A claimed one is never deleted (the
   // operator may already have signed it): the change that brings the member
   // back to the state it would have without this one is appended instead
-  // ('compensado'), and the next apply undoes the decision.
+  // ('compensado'), and the next apply undoes the decision. A hide row
+  // (`hides`) follows the same rules per post: -> { change: null, hide }.
   function cancel (changeId, { by } = {}) {
     return enqueue(() => {
       usable()
       if (!validBy(by)) throw fail('pedido-invalido')
       const i = typeof changeId === 'string' ? state.pending.findIndex((c) => c.id === changeId) : -1
-      if (i === -1) throw fail('nao-encontrado')
+      if (i === -1) return cancelHide(changeId, by)
       const c = state.pending[i]
       if (c.by === OWNER_ACTOR) throw fail('conta-excluida')
       const before = netBlockedCount(state)
@@ -1305,11 +1419,40 @@ function openModerationStore (dataDir, { now = Date.now, association } = {}) {
     })
   }
 
-  // For the panel: every change in insertion order, claimed or not.
+  // Runs inside cancel()'s queue turn. The report rows stay as decided.
+  function cancelHide (id, by) {
+    const j = typeof id === 'string' ? state.hides.findIndex((h) => h.id === id) : -1
+    if (j === -1) throw fail('nao-encontrado')
+    if (by === AI_ACTOR || by === OWNER_ACTOR) throw fail('pedido-invalido')
+    const h = state.hides[j]
+    const next = cloneState(state)
+    let hide = null
+    if (h.claimedAt === null) {
+      next.hides.splice(j, 1)
+      event(next, { by, action: 'cancelado', changeId: h.id })
+    } else {
+      let last = -1
+      for (let k = 0; k < state.hides.length; k++) {
+        if (state.hides[k].member === h.member && state.hides[k].seq === h.seq) last = k
+      }
+      // A later row of the post already reverses this one.
+      if (last !== j) throw fail('ja-revertido')
+      if (next.hides.length >= MAX_PENDING_HIDES) throw fail('lotado')
+      hide = { id: newId(), op: h.op === 'hide' ? 'unhide' : 'hide', member: h.member, seq: h.seq, by, at: iso(now()), reportIds: [], claimedAt: null }
+      next.hides.push(hide)
+      event(next, { by, action: 'compensado', changeId: hide.id })
+    }
+    persist(next)
+    return { change: null, hide: hide === null ? null : copyHide(hide) }
+  }
+
+  // For the panel: every change and every hide in insertion order, claimed
+  // or not.
   function pending () {
     usable()
     return {
       changes: state.pending.map(copyChange),
+      hides: state.hides.map(copyHide),
       published: { snapshot: copySnapshot(state.published.snapshot), at: state.published.at }
     }
   }
@@ -1324,21 +1467,29 @@ function openModerationStore (dataDir, { now = Date.now, association } = {}) {
   // store. A human report that later joins an AI-created block change (see
   // decide()) keeps by 'ia', so the operator still reads it as an AI block
   // (conservative: they look twice); the reverse keeps 'pessoa'.
-  function pull () {
+  // With `hides: true` (an operator binary that signs the hidden-posts list)
+  // every hide row is claimed in the same write and returned as { id, op,
+  // post: '<member>:<seq>', at, actor: 'pessoa' }; without it no hide row is
+  // claimed, so an older operator binary never strands one.
+  function pull ({ hides = false } = {}) {
     return enqueue(() => {
       usable()
       const changes = state.pending.slice(0, MAX_PENDING)
-      if (changes.length > 0) {
+      const hideRows = hides === true ? state.hides : []
+      if (changes.length > 0 || hideRows.length > 0) {
         const t = iso(now())
         const next = cloneState(state)
         next.pending = state.pending.map((c, i) => i < MAX_PENDING ? { ...c, claimedAt: t } : c)
+        if (hideRows.length > 0) next.hides = state.hides.map((h) => ({ ...h, claimedAt: t }))
         event(next, { by: 'operador', action: 'enviado' })
         persist(next)
       }
-      return {
+      const out = {
         changes: changes.map(({ id, op, member, at, by }) => ({ id, op, member, at, actor: by === AI_ACTOR || by === OWNER_ACTOR ? by : HUMAN_ACTOR })),
         published: { snapshot: copySnapshot(state.published.snapshot) }
       }
+      if (hides === true) out.hides = hideRows.map(({ id, op, member, seq, at }) => ({ id, op, post: hiddenRef(member, seq), at, actor: HUMAN_ACTOR }))
+      return out
     })
   }
 
@@ -1353,9 +1504,13 @@ function openModerationStore (dataDir, { now = Date.now, association } = {}) {
   //     snapshot (a claimed block followed by its compensation means "not
   //     blocked");
   //   - keys the snapshot adds or drops that are in no listed change are the
-  //     operator's own edits and are accepted as they are.
+  //     operator's own edits and are accepted as they are;
+  //   - listed hide rows need `hiddenList`, the hidden-posts list the same
+  //     moderator signed, and follow the same prefix and agreement rules per
+  //     post; posts it holds that no listed row names are the operator's own
+  //     edits. A list with no hide id listed is refused.
   // Nothing is written unless every check passes.
-  function ack ({ changeIds, snapshot, moderatorCert } = {}) {
+  function ack ({ changeIds, snapshot, moderatorCert, hiddenList } = {}) {
     return enqueue(() => {
       usable()
       if (!verifySnapshot(snapshot, association).ok) throw fail('assinatura-invalida')
@@ -1367,11 +1522,41 @@ function openModerationStore (dataDir, { now = Date.now, association } = {}) {
         if (verdict.reason === 'stale') throw fail('defasado')
         throw fail('assinatura-invalida')
       }
-      if (!Array.isArray(changeIds) || changeIds.length > MAX_PENDING) throw fail('pedido-invalido')
+      if (!Array.isArray(changeIds) || changeIds.length > MAX_PENDING + MAX_PENDING_HIDES) throw fail('pedido-invalido')
       const listed = new Set()
       for (const id of changeIds) {
         if (typeof id !== 'string' || listed.has(id)) throw fail('pedido-invalido')
         listed.add(id)
+      }
+      const hideIds = new Set()
+      for (const h of state.hides) {
+        if (listed.has(h.id)) {
+          hideIds.add(h.id)
+          listed.delete(h.id)
+        }
+      }
+      const withList = hiddenList !== undefined && hiddenList !== null
+      if (hideIds.size > 0) {
+        if (!withList) throw fail('pedido-invalido')
+        if (!verifyHiddenList(hiddenList, association).ok) throw fail('assinatura-invalida')
+        if (hiddenList.moderator !== moderatorCert.moderator) throw fail('pedido-invalido')
+        const finalHide = new Map()
+        const skippedHide = new Set()
+        for (const h of state.hides) {
+          const ref = hiddenRef(h.member, h.seq)
+          if (hideIds.has(h.id)) {
+            if (skippedHide.has(ref)) throw fail('pedido-invalido')
+            finalHide.set(ref, h.op === 'hide')
+          } else {
+            skippedHide.add(ref)
+          }
+        }
+        const inHidden = new Set(hiddenList.hiddenPosts)
+        for (const [ref, hidden] of finalHide) {
+          if (inHidden.has(ref) !== hidden) throw fail('pedido-invalido')
+        }
+      } else if (withList) {
+        throw fail('pedido-invalido')
       }
       const final = new Map()
       const skipped = new Set()
@@ -1393,6 +1578,7 @@ function openModerationStore (dataDir, { now = Date.now, association } = {}) {
       const ids = new Set(changeIds)
       const next = cloneState(state)
       next.pending = state.pending.filter((c) => !ids.has(c.id))
+      next.hides = state.hides.filter((h) => !ids.has(h.id))
       const copy = copySnapshot(snapshot)
       next.published = { snapshot: copy, at: iso(now()), moderatorDate: copy.moderatorDate }
       event(next, { by: 'operador', action: 'aplicado', seq: copy.seq })
@@ -1478,7 +1664,7 @@ function openModerationStore (dataDir, { now = Date.now, association } = {}) {
     return {
       open,
       appeals,
-      pending: state.pending.length,
+      pending: state.pending.length + state.hides.length,
       blocked: blockedSet(s).size,
       publishedSeq: s === null ? null : s.seq
     }
@@ -1688,6 +1874,7 @@ module.exports = {
   MAX_REPORTS,
   MAX_PER_REPORTER_DAY,
   MAX_PENDING,
+  MAX_PENDING_HIDES,
   MAX_APPEALS,
   APPEAL_WINDOW_MS,
   MAX_EVENTS,

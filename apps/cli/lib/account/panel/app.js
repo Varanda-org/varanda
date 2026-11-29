@@ -46,9 +46,18 @@ const API_ERRORS = {
   defasado: 'a lista mudou, recarregue o painel e tente de novo',
   'grupo-nao-confirmado': 'o semeador não confirmou o grupo e a autoria: só é possível descartar',
   'alvo-nao-confirmado': 'o semeador não confirmou que esta chave é um diário: só é possível descartar',
+  // One line for every reason the seeder did not confirm a post just now
+  // (not a post, missing, timeout, no reader): the token stays off the screen.
+  'publicacao-nao-confirmada': 'o semeador não confirmou agora que isto é uma publicação: nada foi ocultado',
   // api/stats for a moderator who is not a stats admin (api/me hides the
   // tab then, so this is a stale page or a revoked grant).
   'nao-autorizado': 'sem acesso às estatísticas'
+}
+
+// A hide fills the store's pending queue, not the blocklist, so its
+// 'lotado' must not read as a full blocklist.
+const HIDE_API_ERRORS = {
+  lotado: 'a fila de mudanças pendentes está cheia; avise a operação'
 }
 
 // The AI triage (apps/cli/lib/account/ai) explains every abstention, and an
@@ -165,6 +174,7 @@ const TEXT = {
   blockWarning: 'O bloqueio vale para a conta inteira, incluindo suas publicações.',
   waiting: 'aguardando assinatura do operador',
   decided: 'Decisão registrada. Ela vale quando a operação assinar e publicar.',
+  hideQuestion: 'Ocultar esta publicação para todos? A conta continua ativa e as outras publicações dela continuam visíveis. Só vale quando a operação assinar e publicar a lista.',
   discarded: 'Denúncia descartada.',
   noOpen: 'Nenhuma denúncia aberta.',
   noAppeals: 'Nenhum recurso aberto.',
@@ -580,6 +590,29 @@ function groupInfoOf (json) {
   }
 }
 
+// Pending hides are a log of their own. They stay out of `net`: a hide is
+// not a block, and the open card reads the last row for that post.
+function hideList (blocked) {
+  const rows = has(blocked, 'hides') && Array.isArray(blocked.hides) ? blocked.hides : []
+  const hides = []
+  for (const c of rows) {
+    if (!has(c, 'id') || !ID_RE.test(str(c.id))) continue
+    if (c.op !== 'hide' && c.op !== 'unhide') continue
+    if (!HEX64.test(str(c.member))) continue
+    if (!Number.isInteger(c.seq)) continue
+    hides.push({
+      id: c.id,
+      op: c.op,
+      member: c.member,
+      seq: c.seq,
+      username: str(c.username),
+      at: str(c.at),
+      claimed: has(c, 'claimedAt') && typeof c.claimedAt === 'string' && c.claimedAt !== ''
+    })
+  }
+  return hides
+}
+
 function buildState ({ me, open, decided, blocked, appeals, appealsDecided, appealsError = '' } = {}) {
   const blockedRows = has(blocked, 'blocked') && Array.isArray(blocked.blocked) ? blocked.blocked : []
   const pendingRows = has(blocked, 'pending') && Array.isArray(blocked.pending) ? blocked.pending : []
@@ -629,7 +662,8 @@ function buildState ({ me, open, decided, blocked, appeals, appealsDecided, appe
     appealsError,
     blocked: list,
     pending,
-    net
+    net,
+    hides: hideList(blocked)
   }
 }
 
@@ -767,6 +801,10 @@ function createPanel (env) {
     const err = new Error(has(API_ERRORS, token) ? API_ERRORS[token] : 'erro no servidor')
     err.token = typeof token === 'string' ? token : ''
     return err
+  }
+
+  function hideRefused (err) {
+    if (err && has(HIDE_API_ERRORS, err.token)) err.message = HIDE_API_ERRORS[err.token]
   }
 
   async function call (method, url, body) {
@@ -1189,6 +1227,16 @@ function createPanel (env) {
     return n !== undefined && n.blocked && n.changes[n.changes.length - 1].op === 'block'
   }
 
+  // The last pending row for this post wins: an unhide after a hide means
+  // the post is visible again, so Ocultar stays available.
+  function hideStanding (member, seq) {
+    let last = null
+    for (const row of state.hides) {
+      if (row.member === member && row.seq === seq) last = row
+    }
+    return last !== null && last.op === 'hide'
+  }
+
   function renderOpen () {
     const { reports, truncated } = state.open
     // The server filters (kind=listing) before its page cut; the chip
@@ -1215,6 +1263,10 @@ function createPanel (env) {
       // Any key could be a group root: 'Bloquear'
       // waits for the seeder to confirm a served diary.
       const targetOk = grouped || !lookup || groupOk
+      // A diary check gates Bloquear only. Hiding one post is checked on
+      // decide, and only a post report (no group, no listing, with a seq)
+      // can ask for it.
+      const canHide = r.kind === 'post' && r.writer === null && r.group === null && r.seq !== null
       let targetLine = null
       if (!grouped && lookup) {
         targetLine = !groupChecked
@@ -1225,17 +1277,23 @@ function createPanel (env) {
         drafts.set(r.id, str(note.value).slice(0, NOTE_MAX))
         const body = { decision, note: str(note.value).slice(0, NOTE_MAX) }
         if (block !== undefined) body.block = block
-        return mutate(
-          decision !== 'bloquear'
+        const question = decision === 'ocultar'
+          ? TEXT.hideQuestion
+          : decision !== 'bloquear'
             ? 'Descartar esta denúncia?'
             : block === 'grupo'
               ? 'Bloquear o grupo de chave ' + r.group + '? ' + TEXT.groupBlockWarning
-              : 'Bloquear ' + target + '? ' + (listing ? TEXT.listingBlockWarning : TEXT.blockWarning),
+              : 'Bloquear ' + target + '? ' + (listing ? TEXT.listingBlockWarning : TEXT.blockWarning)
+        return mutate(
+          question,
           API + 'reports/' + encodeURIComponent(r.id) + '/decide',
           body,
-          decision === 'bloquear' ? TEXT.decided : TEXT.discarded,
+          decision === 'bloquear' || decision === 'ocultar' ? TEXT.decided : TEXT.discarded,
           () => { drafts.delete(r.id) },
-          (err) => { if (err && (err.token === 'grupo-nao-confirmado' || err.token === 'alvo-nao-confirmado')) groupInfo.set(r.id, { confirmed: false, name: null, creator: null, failed: true }) }
+          (err) => {
+            if (decision === 'ocultar') hideRefused(err)
+            if (err && (err.token === 'grupo-nao-confirmado' || err.token === 'alvo-nao-confirmado')) groupInfo.set(r.id, { confirmed: false, name: null, creator: null, failed: true })
+          }
         )
       }
       return h('div', { className: 'card' },
@@ -1268,6 +1326,7 @@ function createPanel (env) {
         // word only, with no AI read behind it (decide checks again).
         grouped ? button('Bloquear conta', () => decide('bloquear', 'diario'), { className: 'danger', disabled: busy || waiting || !groupOk }) : null,
         grouped && !rootMissing ? button('Bloquear grupo', () => decide('bloquear', 'grupo'), { className: 'danger', disabled: busy || groupWaiting || !groupOk }) : null,
+        canHide ? button('Ocultar publicação', () => decide('ocultar'), { disabled: busy || hideStanding(r.reported.member, r.seq) }) : null,
         button('Descartar', () => decide('descartar'), { disabled: busy })
       )
     })
@@ -1332,24 +1391,26 @@ function createPanel (env) {
 
   function renderPending () {
     const banner = h('p', { className: 'banner', text: TEXT.pendingBanner })
-    if (state.net.size === 0) return h('div', null, banner, h('p', { text: TEXT.noPending }))
+    if (state.net.size === 0 && state.hides.length === 0) return h('div', null, banner, h('p', { text: TEXT.noPending }))
+    const cancelButton = (c, hide) => button('cancelar', () => mutate(
+      c.claimed ? 'Cancelar? ' + TEXT.cancelClaimed + '.' : 'Cancelar esta mudança?',
+      API + 'pending/' + encodeURIComponent(c.id) + '/cancel',
+      {},
+      c.claimed ? 'Cancelamento registrado: ' + TEXT.cancelClaimed + '.' : 'Mudança cancelada.',
+      null,
+      hide ? hideRefused : null
+    ), { disabled: busy })
     const cards = []
     for (const n of state.net.values()) {
       const effect = n.blocked === n.listed
         ? 'efeito: nenhum (volta ao estado da lista publicada)'
         : n.blocked ? 'efeito: fica bloqueada' : 'efeito: fica desbloqueada'
-      // An Excluir conta block cannot be cancelled here (the server refuses it).
-      const cancelButton = (c) => button('cancelar', () => mutate(
-        c.claimed ? 'Cancelar? ' + TEXT.cancelClaimed + '.' : 'Cancelar esta mudança?',
-        API + 'pending/' + encodeURIComponent(c.id) + '/cancel',
-        {},
-        c.claimed ? 'Cancelamento registrado: ' + TEXT.cancelClaimed + '.' : 'Mudança cancelada.'
-      ), { disabled: busy })
       const changes = n.changes.map((c) => h('div', { className: 'change' },
         h('p', { text: (c.op === 'block' ? 'bloquear' : 'desbloquear') + ' · ' + formatDate(c.at) }),
         c.byAi ? h('p', { className: 'ai', text: TEXT.byAi }) : null,
         c.byOwner ? h('p', { className: 'ai', text: TEXT.byOwner }) : null,
         c.claimed ? h('p', { className: 'waiting', text: TEXT.claimed }) : null,
+        // An Excluir conta block cannot be cancelled here (the server refuses it).
         c.byOwner ? null : cancelButton(c)
       ))
       cards.push(h('div', { className: 'card' },
@@ -1357,6 +1418,15 @@ function createPanel (env) {
         h('p', { className: 'key', text: (n.kind === 'grupo' ? TEXT.groupKeyLabel : 'chave da conta: ') + n.member }),
         h('p', { text: effect }),
         ...changes
+      ))
+    }
+    for (const row of state.hides) {
+      cards.push(h('div', { className: 'card' },
+        h('h2', { text: who(row.member, row.username) }),
+        h('p', { className: 'meta', text: 'publicação nº ' + row.seq }),
+        h('p', { text: (row.op === 'hide' ? 'ocultar publicação' : 'desocultar publicação') + ' · ' + formatDate(row.at) }),
+        row.claimed ? h('p', { className: 'waiting', text: TEXT.claimed }) : null,
+        cancelButton(row, true)
       ))
     }
     return h('div', null, banner, h('div', { className: 'list' }, ...cards))
@@ -1390,7 +1460,7 @@ function createPanel (env) {
     const { reports, truncated, beyondLimit } = state.decided
     if (reports.length === 0) return h('p', { text: TEXT.noDecided })
     const cards = reports.map((r) => h('div', { className: 'card' },
-      h('h2', { text: r.status === 'descartar' ? 'descartada' : r.status === 'bloquear' ? 'bloquear' : '?' }),
+      h('h2', { text: r.status === 'descartar' ? 'descartada' : r.status === 'bloquear' ? 'bloquear' : r.status === 'ocultar' ? 'ocultar' : '?' }),
       h('p', { className: 'meta', text: reasonLabel(r.reason) + ' · ' + formatDate(r.decidedAt) + ' · ' + kindLabel(r) + (r.actor === 'ia' ? ' · pela IA' : ' · por uma pessoa') }),
       h('p', { text: 'denunciada: ' + who(r.reported.member, r.reported.username) }),
       r.reporter.member === '' ? h('p', { className: 'meta', text: 'denunciada por: ' + TEXT.reporterDeleted }) : null,

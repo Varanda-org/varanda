@@ -7,12 +7,17 @@
 // snapshot:
 //
 // 1. pull: GET api/challenge (op 'pull') for a single-use nonce, then POST
-//    api/pull { cert, nonce, signature } where the signature binds the
-//    public origin, the association, the moderator, the nonce, the op and
-//    the body bytes (packages/core/lib/mod-request.js). The answer is
-//    exactly { changes: [{ id, op, member, at, actor }], published:
-//    { snapshot } }, actor 'ia' (the AI triage decided), 'titular' (the
-//    member asked to delete their own account, Excluir conta) or 'pessoa'.
+//    api/pull { cert, nonce, signature, hides: true } where the signature
+//    binds the public origin, the association, the moderator, the nonce, the
+//    op and the body bytes (packages/core/lib/mod-request.js; the signed
+//    bytes stay canonicalBody('pull'), `hides` only asks for the hide queue).
+//    The answer is exactly { changes: [{ id, op, member, at, actor }],
+//    published: { snapshot } } (a server from before hides) or the same with
+//    `hides: [{ id, op: 'hide'|'unhide', post, at, actor }]` beside
+//    `changes`, change actor 'ia' (the AI triage decided), 'titular' (the
+//    member asked to delete their own account, Excluir conta) or 'pessoa',
+//    hide actor 'pessoa' only: the AI never hides, so any other actor makes
+//    the whole answer invalid and nothing is signed.
 // 2. reconcile: the local blocklist.json must not be behind the published
 //    snapshot (a restored old backup would otherwise sign a seq peers ignore
 //    as stale, or undo newer blocks); the changes are walked in `at` order
@@ -36,21 +41,44 @@
 //    accounts can poison its precedents into queueing a whole-account block
 //    of an innocent member. A block with at least one human block change is
 //    a human block and goes through --yes as before.
+//    Then the net change of each post ('ocultar <ref>', 'desocultar <ref>',
+//    an unhide of a post whose last hide was not the panel's marked ' (oculta
+//    pela operação)' and confirmed a second time at a terminal). --yes never
+//    changes a post's state: every post whose net effect is a hide or an
+//    unhide is held, none of its ids signed or acknowledged. Only the account
+//    server says that a ref '<diary>:<seq>' holds a post, and a node never
+//    fetches a listed seq it does not hold, so a compromised server could
+//    list a tombstone or a future seq of the author; a person signs every
+//    hide and unhide at a terminal. --yes still acknowledges the rows that
+//    change nothing (a hide and its compensating unhide) when the stored
+//    lists can carry the ack; when they cannot (no hidden-posts.json, even
+//    with --new-list, or no blocklist and no --new-list), every post is
+//    held. Either way the block side runs as if there were no hides: the
+//    hourly run is what signs human blocks and account deletions in time,
+//    and a hide must never stall it.
+// 2c. hides: when a hide id is acknowledged, ONE hidden-posts list (commands/
+//    mod.js applyHidden, seq + 1) is signed first if the set changes, the
+//    stored list is another moderator's (a rotation), there is none yet, or
+//    either stored list predates the current certificate (a renewal; the
+//    other one is re-signed with it): the ack carries the list and the
+//    server takes only this moderator's.
 // 3. one snapshot (commands/mod.js applySet, seq + 1), published to the
-//    seeder by its Noise key (mod-publish.js). Only a delivered publish is
-//    acknowledged: the panel's queue empties only for a list the seeder
-//    holds. An undelivered publish leaves the new list written; the next run
-//    finds the set unchanged and republishes the same bytes before the ack.
+//    seeder by its Noise key (mod-publish.js), then the stored hidden-posts
+//    list on channel 2. Only a delivered publish (both channels) is
+//    acknowledged: the panel's queue empties only for lists the seeder
+//    holds. An undelivered publish leaves the new lists written; the next run
+//    finds the sets unchanged and republishes the same bytes before the ack.
 // 4. ack: challenge (op 'ack'), then POST api/ack { cert, nonce, signature,
-//    changeIds, snapshot }.
+//    changeIds, snapshot }, plus hiddenList when changeIds names a hide (an
+//    ack without one keeps the exact bytes it had before hides).
 //
 // Every request: 10 s, no redirect, JSON only, bounded body. The caller
 // (commands/mod.js) holds the data-dir lock through all of it, so two
 // operator commands never sign two snapshots with one seq.
 const b4a = require('b4a')
 const { UsageError } = require('@varanda/core/lib/errors')
-const { verifySnapshot, validateSnapshotShape, compareSnapshots, blockedSet } = require('@varanda/core/lib/blocklist')
-const { signModRequest, canonicalBody, canonicalSnapshot, isOrigin, NONCE_RE, CHANGE_ID_RE } = require('@varanda/core/lib/mod-request')
+const { verifySnapshot, validateSnapshotShape, compareSnapshots, blockedSet, parseHiddenRef, hiddenRef } = require('@varanda/core/lib/blocklist')
+const { signModRequest, canonicalBody, canonicalSnapshot, canonicalHiddenList, isOrigin, NONCE_RE, CHANGE_ID_RE } = require('@varanda/core/lib/mod-request')
 const { jsonLine } = require('@varanda/core/lib/safe')
 const mod = require('./commands/mod')
 
@@ -62,10 +90,13 @@ const REQUEST_TIMEOUT_MS = 10000
 const TRANSFER_TIMEOUT_MS = 30000
 const BODY_CAP = 524288
 // D1: at most MAX_PENDING (1000) changes of at most ~220 bytes (64-character
-// ids) plus one snapshot of up to MAX_SNAPSHOT_BYTES (1179648) bytes: 1.5 MiB
-// leaves about 170 KB of room.
+// ids), MAX_HIDES hides of at most ~230 bytes and one snapshot of up to
+// MAX_SNAPSHOT_BYTES (1179648) bytes: 220000 + 117760 + 1179648 bytes, so
+// 1.5 MiB leaves about 55 KB of room.
 const PULL_BODY_CAP = 1572864
 const MAX_CHANGES = 1000
+// account/moderation-store.js MAX_PENDING_HIDES: as many as one list holds.
+const MAX_HIDES = 512
 // --yes (cron) signs at most this many new (human) blocks per run.
 const MAX_UNATTENDED_BLOCKS = 100
 const HEX64_RE = /^[0-9a-f]{64}$/
@@ -85,6 +116,8 @@ const AI_HELD = ' — aguarda revisão no terminal'
 const OWNER_MARK = ' (exclusão pedida pela pessoa)'
 const CONFIRM = 'Assinar e publicar estas mudanças? [s/N] '
 const CONFIRM_OPERATOR = 'Desbloquear também as chaves bloqueadas pela operação? [s/N] '
+const CONFIRM_HIDE_OPERATOR = 'Desocultar também as publicações ocultas pela operação? [s/N] '
+const HIDE_OPERATOR_MARK = ' (oculta pela operação)'
 const NO_LIST_NET = 'há decisões pendentes que se anulam e este diretório não tem lista; rode mod apply uma vez com --new-list para assinar a primeira lista e confirmá-las'
 
 // An origin exactly as the server signs against it: https, or plain http
@@ -231,29 +264,52 @@ function validChange (c) {
     typeof c.at === 'string' && ISO_RE.test(c.at) && new Date(c.at).toISOString() === c.at
 }
 
-// D1: exactly { changes, published: { snapshot } }, every change exactly
-// { id, op, member, at, actor }, unique ids, a snapshot that is null or verifies
-// for this association.
+function validAt (at) {
+  return typeof at === 'string' && ISO_RE.test(at) && new Date(at).toISOString() === at
+}
+
+// Only a person hides: an 'ia' or 'titular' hide means a server that broke
+// that rule, so nothing of its answer is signed. Only the canonical ref: two
+// spellings of one post would be two rows for the same post.
+function validHide (h) {
+  if (!exactKeys(h, ['id', 'op', 'post', 'at', 'actor']) || h.actor !== 'pessoa') return false
+  if (typeof h.id !== 'string' || !CHANGE_ID_RE.test(h.id)) return false
+  if (h.op !== 'hide' && h.op !== 'unhide') return false
+  const ref = parseHiddenRef(h.post)
+  return ref !== null && hiddenRef(ref.author, ref.seq) === h.post && validAt(h.at)
+}
+
+// D1: exactly { changes, published: { snapshot } } or { changes, hides,
+// published: { snapshot } }, every change exactly { id, op, member, at,
+// actor }, every hide exactly { id, op, post, at, actor }, ids unique across
+// both, a snapshot that is null or verifies for this association.
 function checkPull (value, association) {
-  if (!exactKeys(value, ['changes', 'published']) || !exactKeys(value.published, ['snapshot'])) return null
+  const withHides = exactKeys(value, ['changes', 'hides', 'published'])
+  if ((!withHides && !exactKeys(value, ['changes', 'published'])) || !exactKeys(value.published, ['snapshot'])) return null
   const { changes } = value
+  const hides = withHides ? value.hides : []
   if (!Array.isArray(changes) || changes.length > MAX_CHANGES) return null
+  if (!Array.isArray(hides) || hides.length > MAX_HIDES) return null
   const ids = new Set()
   for (const c of changes) {
     if (!validChange(c) || ids.has(c.id)) return null
     ids.add(c.id)
   }
+  for (const h of hides) {
+    if (!validHide(h) || ids.has(h.id)) return null
+    ids.add(h.id)
+  }
   const snapshot = value.published.snapshot
   if (snapshot !== null) {
     if (validateSnapshotShape(snapshot) !== null || !verifySnapshot(snapshot, association).ok) return null
   }
-  return { changes, published: snapshot === null ? null : canonicalSnapshot(snapshot) }
+  return { changes, hides, published: snapshot === null ? null : canonicalSnapshot(snapshot) }
 }
 
 async function pull (ctx) {
   const nonce = await challenge(ctx, 'pull')
   const signature = sign(ctx, nonce, 'pull', canonicalBody('pull'))
-  const body = JSON.stringify({ cert: ctx.certificate, nonce, signature })
+  const body = JSON.stringify({ cert: ctx.certificate, nonce, signature, hides: true })
   const { status, value } = await request(ctx.fetch, ctx.server + '/account/mod/api/pull', { body, cap: PULL_BODY_CAP, timeoutMs: TRANSFER_TIMEOUT_MS })
   if (status !== 200) throw refused(value)
   const result = checkPull(value, ctx.association)
@@ -261,10 +317,15 @@ async function pull (ctx) {
   return result
 }
 
-async function ack (ctx, changeIds, snapshot) {
+// `hiddenList` (the stored list) only when changeIds names a hide: without
+// it the signed bytes and the body are exactly those of an ack before hides.
+async function ack (ctx, changeIds, snapshot, hiddenList = null) {
   const nonce = await challenge(ctx, 'ack')
-  const signature = sign(ctx, nonce, 'ack', canonicalBody('ack', { changeIds, snapshot }))
-  const body = JSON.stringify({ cert: ctx.certificate, nonce, signature, changeIds, snapshot: canonicalSnapshot(snapshot) })
+  const data = hiddenList === null ? { changeIds, snapshot } : { changeIds, snapshot, hiddenList }
+  const signature = sign(ctx, nonce, 'ack', canonicalBody('ack', data))
+  const fields = { cert: ctx.certificate, nonce, signature, changeIds, snapshot: canonicalSnapshot(snapshot) }
+  if (hiddenList !== null) fields.hiddenList = canonicalHiddenList(hiddenList)
+  const body = JSON.stringify(fields)
   const { status, value } = await request(ctx.fetch, ctx.server + '/account/mod/api/ack', { body, timeoutMs: TRANSFER_TIMEOUT_MS })
   if (status === 409 && isPlainObject(value) && value.error === 'defasado') {
     throw new Error('o servidor tem uma lista mais nova; restaure o backup')
@@ -314,20 +375,30 @@ async function apply ({
   checkMode({ yes, interactive })
   const reviewing = !yes
   const { keyPair, publicKey, certificate } = mod.loadModerator(dir, association)
-  const local = mod.loadSnapshot(dir, association)
-  if (local !== null && newList) throw new Error('este diretório já tem uma lista')
+  let local = mod.loadSnapshot(dir, association)
+  const hidden = mod.loadHiddenList(dir, association)
+  // With both lists here --new-list has no first list to sign. Never refused
+  // after the pull: the pull claims every row it returns and nothing
+  // unclaims them, so a refusal then would strand them with nothing signed.
+  if (local !== null && hidden !== null && newList) throw new Error('este diretório já tem uma lista')
   const ctx = { fetch, server, association, moderator: publicKey, keyPair, certificate }
   // At a terminal the review is always shown, also with --json (whose JSON
   // stays the last line).
   const say = (line) => { if (!json || reviewing) print(line) }
   let held = []
-  const done = (outcome, changeIds, snapshot, line) => {
-    if (json) print(jsonLine({ op: 'apply', outcome, changeIds, snapshot, held: held.length }))
-    else print(line)
+  let heldRefs = []
+  // `hiddenList`: the list the ack carried, only when it named a hide.
+  const done = (outcome, changeIds, snapshot, line, hiddenList = null) => {
+    if (json) {
+      const out = { op: 'apply', outcome, changeIds, snapshot, held: held.length + heldRefs.length }
+      if (hiddenList !== null) out.hiddenSeq = hiddenList.seq
+      print(jsonLine(out))
+    } else if (hiddenList === null) print(line)
+    else print(line + ', ' + hiddenList.hiddenPosts.length + ' publicações ocultas (lista seq ' + hiddenList.seq + ')')
     return 0
   }
 
-  const { changes, published } = await pull(ctx)
+  const { changes, hides, published } = await pull(ctx)
 
   // Reconcile before writing anything: a local list behind the published
   // one (an old backup) would sign a seq the nodes reject, or drop blocks.
@@ -371,6 +442,28 @@ async function apply ({
   // Unattended, the AI's blocks wait for a terminal (header 2b).
   const aiBlocks = yes ? blocks.filter((k) => members.get(k).ai) : []
 
+  // The same walk for the posts, in the server's order: ref -> { hidden
+  // (final state), ids }.
+  const hiddenBase = new Set(hidden === null ? [] : hidden.hiddenPosts)
+  const posts = new Map()
+  for (const h of hides) {
+    let entry = posts.get(h.post)
+    if (!entry) {
+      entry = { hidden: hiddenBase.has(h.post), ids: [] }
+      posts.set(h.post, entry)
+    }
+    entry.hidden = h.op === 'hide'
+    entry.ids.push(h.id)
+  }
+  const netHides = []
+  const netUnhides = []
+  for (const [ref, entry] of posts) {
+    if (entry.hidden && !hiddenBase.has(ref)) netHides.push(ref)
+    else if (!entry.hidden && hiddenBase.has(ref)) netUnhides.push(ref)
+  }
+  const postSources = netUnhides.length > 0 ? mod.hideSources(dir, netUnhides) : new Map()
+  const hiddenByOperator = netUnhides.filter((r) => postSources.get(r) !== mod.SOURCE_PANEL)
+
   // The review: one line per member.
   for (const [member, entry] of members) {
     if (entry.blocked) {
@@ -379,18 +472,50 @@ async function apply ({
     } else if (base.has(member)) say('desbloquear ' + member + (byOperator.includes(member) ? OPERATOR_MARK : ''))
     else say('não estava bloqueada ' + member)
   }
+  // Refs are checked canonical (validHide): hex and digits only.
+  for (const [ref, entry] of posts) {
+    if (entry.hidden) say((hiddenBase.has(ref) ? 'já estava oculta ' : 'ocultar ') + ref)
+    else if (hiddenBase.has(ref)) say('desocultar ' + ref + (hiddenByOperator.includes(ref) ? HIDE_OPERATOR_MARK : ''))
+    else say('não estava oculta ' + ref)
+  }
 
+  let holdAllPosts = false
   if (yes) {
     // Unattended: human blocks only, a bounded number of them; every unblock
     // and every AI block waits for a terminal.
     if (blocks.length - aiBlocks.length > MAX_UNATTENDED_BLOCKS) throw new Error(TOO_MANY_BLOCKS)
     held = [...unblocks, ...aiBlocks]
-  } else if (blocks.length + unblocks.length > 0) {
+    // Every net hide and net unhide waits for a terminal: only the account
+    // server says a ref holds a post, and a listed seq that holds none is
+    // never fetched, so a person signs each one (header 2b). Rows that net
+    // to nothing are acknowledged when the stored lists can carry the ack;
+    // otherwise every post waits and the block side runs as if there were
+    // none. Not even --new-list starts a hidden-posts list here: a first
+    // list signed from empty would undo every post a rotated dir lost.
+    heldRefs = [...netHides, ...netUnhides]
+    if (posts.size > heldRefs.length && (hidden === null || (local === null && !newList))) {
+      holdAllPosts = true
+      heldRefs = [...posts.keys()]
+    }
+  } else if (blocks.length + unblocks.length + netHides.length + netUnhides.length > 0) {
+    // A post other than an operator unhide is acknowledged whatever the
+    // answers, so NO_LIST and NO_HIDDEN_LIST, which depend only on local
+    // state, come before the question; the 'lista cheia' of applyHidden
+    // still comes after a 's'.
+    if (posts.size > hiddenByOperator.length && !newList) {
+      if (local === null) throw new Error(mod.NO_LIST)
+      if (hidden === null) throw new Error(mod.NO_HIDDEN_LIST)
+    }
     if (!accepted(await ask(CONFIRM))) throw new Error(REFUSED)
     if (byOperator.length > 0 && !accepted(await ask(CONFIRM_OPERATOR))) held = byOperator
+    if (hiddenByOperator.length > 0 && !accepted(await ask(CONFIRM_HIDE_OPERATOR))) heldRefs = hiddenByOperator
   }
   const heldUnblocks = held.length - aiBlocks.length
   if (heldUnblocks > 0) say('desbloqueios aguardando revisão no terminal: ' + heldUnblocks)
+  const heldHides = holdAllPosts ? heldRefs.length : heldRefs.filter((r) => posts.get(r).hidden).length
+  const heldUnhides = holdAllPosts ? 0 : heldRefs.length - heldHides
+  if (heldHides > 0) say('ocultações aguardando revisão no terminal: ' + heldHides)
+  if (heldUnhides > 0) say('desocultações aguardando revisão no terminal: ' + heldUnhides)
   const holding = new Set(held)
 
   const next = new Set(base)
@@ -402,15 +527,51 @@ async function apply ({
     changeIds.push(...entry.ids)
   }
 
+  const holdingRefs = new Set(heldRefs)
+  const hide = []
+  const unhide = []
+  const hideIds = []
+  for (const [ref, entry] of posts) {
+    if (holdingRefs.has(ref)) continue
+    if (entry.hidden && !hiddenBase.has(ref)) hide.push(ref)
+    else if (!entry.hidden && hiddenBase.has(ref)) unhide.push(ref)
+    hideIds.push(...entry.ids)
+  }
+
+  // Header 2c, before any block-side write: an ack naming a hide carries a
+  // hidden-posts list this moderator signed.
+  if (hideIds.length > 0) {
+    // That ack needs a snapshot too, and the first one of a dir only comes
+    // with --new-list: refused now, before the hidden-posts list is written.
+    if (local === null && !newList) throw new Error(mod.NO_LIST)
+    // Same key, renewed certificate: a list still under the older
+    // certificate date beside one under the newer is refused by a node that
+    // adopted the newer (blocklist.js, one certificate floor), so both are
+    // re-signed under the current one before they are acknowledged.
+    const older = (doc) => doc !== null && Date.parse(doc.moderatorDate) < Date.parse(certificate.date)
+    if (hide.length + unhide.length > 0 || hidden === null || hidden.moderator !== ctx.moderator || older(hidden) || older(local)) {
+      if (hidden === null && !newList) throw new Error(mod.NO_HIDDEN_LIST)
+      mod.applyHidden(dir, { hide, unhide }, { association, newList: hidden === null && newList, now })
+      // After a rotation applyHidden re-signs the stored snapshot too.
+      local = mod.loadSnapshot(dir, association)
+    }
+  }
+  const withHidden = hideIds.length > 0
+  const ids = [...changeIds, ...hideIds]
+  const storedHidden = () => withHidden ? mod.loadHiddenList(dir, association) : null
+  // applySet starts a first snapshot only in a dir without one: with a
+  // blocklist here, --new-list was meant for the hidden-posts list.
+  const opts = { association, newList: local === null && newList, publish, now }
+
   if (sameSet(next, base)) {
     if (local === null) {
-      if (changeIds.length === 0) return done('nada', [], null, 'nada a aplicar')
+      if (ids.length === 0) return done('nada', [], null, 'nada a aplicar')
       // Pending changes that cancel out (a claimed block and its
       // compensating unblock, D6) in a dir with no list: they stay pending
       // until a list is acknowledged, and the first list of a dir is signed
       // only with --new-list (signNext: never from empty sets by accident).
       if (!newList) throw new Error(NO_LIST_NET)
-      return signPublishAck(ctx, dir, changeIds, { association, newList, publish, now }, done)
+      return signPublishAck(ctx, dir, ids, opts, done, {}, withHidden)
     }
     // After a moderator rotation (README: blocklist.json copied into the new
     // dir) the stored list is signed by the OLD moderator; the server refuses
@@ -418,33 +579,41 @@ async function apply ({
     // the same sets are signed again here (seq + 1, this dir's certificate,
     // whose newer moderatorDate wins on every node).
     if (local.moderator !== ctx.moderator) {
-      return signPublishAck(ctx, dir, changeIds, { association, newList, publish, now }, done)
+      return signPublishAck(ctx, dir, ids, opts, done, {}, withHidden)
     }
     if (published === null || compareSnapshots(local, published) > 0) {
       // A list signed here that the panel has not acknowledged yet (a B2
       // list from before the panel, or a run whose publish failed): send
       // the same bytes again, then acknowledge it.
       await publishOrFail(publish, local, dir, association)
-      await ack(ctx, changeIds, local)
-      return done('confirmado', changeIds, local, 'confirmado: seq ' + local.seq)
+      const list = storedHidden()
+      await ack(ctx, ids, local, list)
+      return done('confirmado', ids, local, 'confirmado: seq ' + local.seq, list)
     }
-    if (changeIds.length === 0) return done('nada', [], local, 'nada a aplicar')
-    await ack(ctx, changeIds, local)
-    return done('aplicado', changeIds, local, 'aplicado: seq ' + local.seq + ', ' + local.blocked.length + ' chaves bloqueadas')
+    if (ids.length === 0) return done('nada', [], local, 'nada a aplicar')
+    // The hidden-posts list may be new (or one whose channel 2 publish
+    // failed last run): the seeder gets it, after the snapshot it follows,
+    // before the panel's queue empties.
+    if (withHidden) await publishOrFail(publish, local, dir, association)
+    const list = storedHidden()
+    await ack(ctx, ids, local, list)
+    return done('aplicado', ids, local, 'aplicado: seq ' + local.seq + ', ' + local.blocked.length + ' chaves bloqueadas', list)
   }
 
   const block = [...next].filter((k) => !base.has(k))
   const unblock = [...base].filter((k) => !next.has(k))
-  return signPublishAck(ctx, dir, changeIds, { association, newList, publish, now }, done, { block, unblock })
+  return signPublishAck(ctx, dir, ids, opts, done, { block, unblock }, withHidden)
 }
 
 // ONE new snapshot (commands/mod.js applySet, seq + 1, or seq 1 with
-// --new-list), published, then acknowledged only once delivered.
-async function signPublishAck (ctx, dir, changeIds, opts, done, edits = {}) {
+// --new-list), published with the stored hidden-posts list, then
+// acknowledged only once both are delivered.
+async function signPublishAck (ctx, dir, changeIds, opts, done, edits = {}, withHidden = false) {
   const { snapshot, published: delivered, result, failed } = await mod.applySet(dir, edits, opts)
   if (!delivered) throw new Error(mod.publishFailedMessage(result, failed))
-  await ack(ctx, changeIds, snapshot)
-  return done('aplicado', changeIds, snapshot, 'aplicado: seq ' + snapshot.seq + ', ' + snapshot.blocked.length + ' chaves bloqueadas')
+  const list = withHidden ? mod.loadHiddenList(dir, opts.association) : null
+  await ack(ctx, changeIds, snapshot, list)
+  return done('aplicado', changeIds, snapshot, 'aplicado: seq ' + snapshot.seq + ', ' + snapshot.blocked.length + ' chaves bloqueadas', list)
 }
 
-module.exports = { apply, checkServer, checkMode, REQUEST_TIMEOUT_MS, TRANSFER_TIMEOUT_MS, BODY_CAP, PULL_BODY_CAP, MAX_CHANGES, MAX_UNATTENDED_BLOCKS }
+module.exports = { apply, checkServer, checkMode, REQUEST_TIMEOUT_MS, TRANSFER_TIMEOUT_MS, BODY_CAP, PULL_BODY_CAP, MAX_CHANGES, MAX_HIDES, MAX_UNATTENDED_BLOCKS }

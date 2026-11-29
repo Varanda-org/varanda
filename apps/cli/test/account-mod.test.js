@@ -17,8 +17,8 @@ const { spawnSync } = require('node:child_process')
 const b4a = require('b4a')
 const crypto = require('hypercore-crypto')
 const { createIssuerCert, createModeratorCert } = require('@varanda/core/lib/cert')
-const { createSnapshot, MAX_BLOCKED, MAX_SNAPSHOT_BYTES } = require('@varanda/core/lib/blocklist')
-const { signReport, signListingReport, verifyReportBySigner } = require('@varanda/core/lib/report')
+const { createSnapshot, createHiddenList, hiddenRef, MAX_BLOCKED, MAX_SNAPSHOT_BYTES } = require('@varanda/core/lib/blocklist')
+const { signReport, signListingReport, signDmReport, verifyReportBySigner } = require('@varanda/core/lib/report')
 const { signAppeal } = require('@varanda/core/lib/appeal')
 const { diaryKeyOfSigner } = require('@varanda/core/lib/diary-signer')
 const { signModRequest, canonicalBody, MAX_CHANGE_IDS } = require('@varanda/core/lib/mod-request')
@@ -179,7 +179,7 @@ async function fakeSeeder (t, groups = {}) {
 }
 const SEEDER_TOKEN = 'e5'.repeat(32)
 
-async function setup (t, { emails = [EMAIL_MOD.toLowerCase()], panelDir, statsEmails = [], usage = null, triage = null, groupCheck } = {}) {
+async function setup (t, { emails = [EMAIL_MOD.toLowerCase()], panelDir, statsEmails = [], usage = null, triage = null, groupCheck, postReader = null } = {}) {
   const root = tmpDir(t)
   const dir = path.join(root, 'account')
   const c = { offset: 0 }
@@ -226,6 +226,7 @@ async function setup (t, { emails = [EMAIL_MOD.toLowerCase()], panelDir, statsEm
     usage,
     triage,
     groupCheck,
+    postReader,
     panelDir
   })
   const listener = await server.listen({ host: '127.0.0.1', port: 0 })
@@ -2066,4 +2067,281 @@ test('Reabrir on an AI block stripped of its deleted reporter is refused with se
   const res = await s.api('POST', '/account/mod/api/reports/' + r.body.id + '/reopen', { cookie, body: {} })
   t.alike([res.status, res.body], [403, { error: 'sem-permissao' }], res.text)
   t.is(s.moderation.get(r.body.id).status, 'bloquear', 'the row stays decided')
+})
+
+// --- Ocultar (issue #225) -------------------------------------------------
+
+const HIDE_KEYS = ['id', 'op', 'member', 'seq', 'username', 'at', 'reportIds', 'claimedAt']
+
+// A post reader stand-in: `answer` is what the next read resolves (or a
+// function that throws); every read lands in `reads`.
+function fakePostReader (answer = { ok: true, text: 'post', seq: 1 }) {
+  const reader = {
+    answer,
+    reads: [],
+    read: async (args) => {
+      reader.reads.push(args)
+      if (typeof reader.answer === 'function') return reader.answer()
+      return reader.answer
+    }
+  }
+  return reader
+}
+
+function hookTriage () {
+  const calls = []
+  return {
+    calls,
+    triage: {
+      onReport: () => {},
+      onHumanDecision: (r) => calls.push(['onHumanDecision', r.id, r.status]),
+      onCancel: (c) => calls.push(['onCancel', c.id]),
+      onUnblock: () => {},
+      suggestionOf: () => null,
+      verifiedOf: () => null
+    }
+  }
+}
+
+const settle = () => new Promise((resolve) => setImmediate(resolve))
+
+async function sendDm (s, reporter, target) {
+  const started = await s.api('POST', '/account/report/start', { body: { member: reporter.hex } })
+  const nonce = started.body.nonce
+  const fields = { nonce, member: reporter.hex, association: s.iss.association, target, reason: 'spam', text: '', quote: 'mensagem privada' }
+  return s.api('POST', '/account/report', { body: { member: reporter.hex, nonce, target, kind: 'dm', reason: 'spam', text: '', quote: 'mensagem privada', signature: signDmReport(fields, reporter.kp) } })
+}
+
+test('ocultar: a confirming reader, or edicao-incerta, queues a hide and calls onHumanDecision', async (t) => {
+  const reader = fakePostReader()
+  const { calls, triage } = hookTriage()
+  const s = await setup(t, { postReader: reader, triage })
+  const r1 = await sendReport(s, s.ana, s.bia.hex, { seq: 3, quote: 'ofensa' })
+  const r2 = await sendReport(s, s.ana, s.bia.hex, { seq: 4, quote: 'editada' })
+  const { session } = await signIn(s)
+  const cookie = sessionCookie(session)
+
+  const ok = await s.api('POST', '/account/mod/api/reports/' + r1.body.id + '/decide', { cookie, body: { decision: 'ocultar', note: 'fora das regras' } })
+  t.is(ok.status, 200, ok.text)
+  t.alike(Object.keys(ok.body), ['report', 'change', 'hide'])
+  t.is(ok.body.report.status, 'ocultar')
+  t.is(ok.body.report.actor, 'pessoa')
+  t.is(ok.body.change, null)
+  t.alike(Object.keys(ok.body.hide), HIDE_KEYS)
+  t.is(ok.body.hide.op, 'hide')
+  t.is(ok.body.hide.member, s.bia.hex)
+  t.is(ok.body.hide.seq, 3)
+  t.is(ok.body.hide.username, 'bia')
+  t.alike(ok.body.hide.reportIds, [r1.body.id])
+  t.is(ok.body.hide.claimedAt, null)
+  t.absent(ok.text.includes('@'), 'never the moderator e-mail')
+  t.alike(reader.reads, [{ diaryKey: s.bia.hex, seq: 3 }], 'the seeder copy of the reported post')
+
+  reader.answer = { ok: false, code: 'edicao-incerta' }
+  const uncertain = await s.api('POST', '/account/mod/api/reports/' + r2.body.id + '/decide', { cookie, body: { decision: 'ocultar' } })
+  t.is(uncertain.status, 200, uncertain.text)
+  t.is(uncertain.body.hide.seq, 4)
+  t.is(s.moderation.pending().hides.length, 2)
+  t.is(s.moderation.pending().changes.length, 0, 'no block queued')
+
+  await settle()
+  t.alike(calls, [['onHumanDecision', r1.body.id, 'ocultar'], ['onHumanDecision', r2.body.id, 'ocultar']])
+  noLeak(t, s)
+})
+
+test('ocultar: a reader that does not confirm the post answers 409 publicacao-nao-confirmada and stores nothing', async (t) => {
+  const reader = fakePostReader()
+  const { calls, triage } = hookTriage()
+  const s = await setup(t, { postReader: reader, triage })
+  const r = await sendReport(s, s.ana, s.bia.hex, { seq: 3 })
+  const { session } = await signIn(s)
+  const cookie = sessionCookie(session)
+  const answers = [
+    [{ ok: false, code: 'nao-e-publicacao' }, 'nao-e-publicacao'],
+    [{ ok: false, code: 'ausente' }, 'ausente'],
+    [{ ok: false, code: 'timeout' }, 'timeout'],
+    [() => { throw new Error('boom') }, 'recusado']
+  ]
+  for (const [answer, code] of answers) {
+    reader.answer = answer
+    s.logs.length = 0
+    const res = await s.api('POST', '/account/mod/api/reports/' + r.body.id + '/decide', { cookie, body: { decision: 'ocultar' } })
+    t.is(res.status, 409, code)
+    t.alike(res.body, { error: 'publicacao-nao-confirmada' }, code)
+    t.alike(s.logs.filter((l) => l.includes('publicacao"')), [JSON.stringify({ event: 'publicacao', reason: code })], 'the reason token is logged: ' + code)
+    t.ok(s.logs.every((l) => Object.keys(JSON.parse(l)).join() === 'event,reason'), 'tokens only: ' + code)
+  }
+  t.is(reader.reads.length, 4)
+  t.is(s.moderation.get(r.body.id).status, 'aberta')
+  t.is(s.moderation.pending().hides.length, 0)
+  await settle()
+  t.alike(calls, [], 'no human decision reached the triage')
+
+  // No reader at all (no VARANDA_TRIAGE_TOKEN): the same refusal.
+  const none = await setup(t)
+  const r2 = await sendReport(none, none.ana, none.bia.hex, { seq: 3 })
+  const signed = await signIn(none)
+  const refused = await none.api('POST', '/account/mod/api/reports/' + r2.body.id + '/decide', { cookie: sessionCookie(signed.session), body: { decision: 'ocultar' } })
+  t.alike([refused.status, refused.body], [409, { error: 'publicacao-nao-confirmada' }])
+  t.ok(none.logs.includes(JSON.stringify({ event: 'publicacao', reason: 'config' })))
+  t.is(none.moderation.get(r2.body.id).status, 'aberta')
+  t.is(none.moderation.pending().hides.length, 0)
+})
+
+test('ocultar: group, listing, account and dm reports, and a block field, answer 400 without reading the post', async (t) => {
+  const reader = fakePostReader()
+  const s = await setup(t, { postReader: reader })
+  const writer = keys().hex
+  const group = keys().hex
+  const inGroup = await sendReport(s, s.ana, s.bia.hex, { seq: 1, quote: 'mensagem', writer, group })
+  const listing = (await sendListing(s, s.ana, s.bia.hex)).res
+  const account = await sendReport(s, s.ana, s.bia.hex)
+  const dm = await sendDm(s, s.ana, s.bia.hex)
+  const post = await sendReport(s, s.ana, s.bia.hex, { seq: 3 })
+  for (const r of [inGroup, listing, account, dm, post]) t.is(r.status, 200, r.text)
+  const { session } = await signIn(s)
+  const cookie = sessionCookie(session)
+  for (const [r, label] of [[inGroup, 'group'], [listing, 'listing'], [account, 'account'], [dm, 'dm']]) {
+    const res = await s.api('POST', '/account/mod/api/reports/' + r.body.id + '/decide', { cookie, body: { decision: 'ocultar' } })
+    t.alike([res.status, res.body], [400, { error: 'pedido-invalido' }], label)
+    t.is(s.moderation.get(r.body.id).status, 'aberta', label)
+  }
+  for (const block of ['diario', 'grupo', null]) {
+    const res = await s.api('POST', '/account/mod/api/reports/' + post.body.id + '/decide', { cookie, body: { decision: 'ocultar', block } })
+    t.alike([res.status, res.body], [400, { error: 'pedido-invalido' }], 'block ' + block)
+  }
+  t.is(reader.reads.length, 0, 'the seeder is never asked')
+  t.is(s.moderation.pending().hides.length, 0)
+})
+
+test('ocultar: api/blocked lists the hide, never to its author; me counts it; cancel drops it without onCancel', async (t) => {
+  const reader = fakePostReader()
+  const { calls, triage } = hookTriage()
+  const s = await setup(t, { postReader: reader, triage })
+  const r = await sendReport(s, s.ana, s.bia.hex, { seq: 3 })
+  const own = await sendReport(s, s.bia, s.carol.hex, { seq: 5 })
+  const { session } = await signIn(s)
+  const cookie = sessionCookie(session)
+  const decided = await s.api('POST', '/account/mod/api/reports/' + r.body.id + '/decide', { cookie, body: { decision: 'ocultar' } })
+  t.is(decided.status, 200, decided.text)
+  // Another moderator hides a post of this moderator's own diary.
+  const ownHide = (await s.moderation.decide(own.body.id, { decision: 'ocultar', by: 'outra moderadora' })).hide
+
+  const blocked = await s.api('GET', '/account/mod/api/blocked', { cookie })
+  t.is(blocked.status, 200, blocked.text)
+  t.alike(blocked.body.pending, [])
+  t.is(blocked.body.hides.length, 1, 'the hide of their own post is not listed')
+  t.alike(Object.keys(blocked.body.hides[0]), HIDE_KEYS)
+  t.alike(blocked.body.hides[0], decided.body.hide)
+  t.absent(blocked.text.includes(s.carol.hex), 'their own key does not appear')
+  t.absent(blocked.text.includes('@'), 'never an e-mail')
+  t.absent(blocked.text.includes('"by"'), 'never by')
+
+  const me = await s.api('GET', '/account/mod/api/me', { cookie })
+  t.is(me.body.pending, 1, 'the hide counts, their own does not')
+
+  const ownCancel = await s.api('POST', '/account/mod/api/pending/' + ownHide.id + '/cancel', { cookie, body: {} })
+  t.alike([ownCancel.status, ownCancel.body], [404, { error: 'nao-encontrado' }])
+
+  const cancel = await s.api('POST', '/account/mod/api/pending/' + decided.body.hide.id + '/cancel', { cookie, body: {} })
+  t.is(cancel.status, 200, cancel.text)
+  t.alike(cancel.body, { change: null, hide: null }, 'an unclaimed hide is simply dropped')
+  t.alike(s.moderation.pending().hides.map((h) => h.id), [ownHide.id])
+  t.is((await s.api('GET', '/account/mod/api/me', { cookie })).body.pending, 0)
+
+  // A claimed hide is compensated by an unhide.
+  const r2 = await sendReport(s, s.ana, s.bia.hex, { seq: 7 })
+  const second = await s.api('POST', '/account/mod/api/reports/' + r2.body.id + '/decide', { cookie, body: { decision: 'ocultar' } })
+  await s.moderation.pull({ hides: true })
+  const compensated = await s.api('POST', '/account/mod/api/pending/' + second.body.hide.id + '/cancel', { cookie, body: {} })
+  t.is(compensated.status, 200, compensated.text)
+  t.is(compensated.body.change, null)
+  t.alike(Object.keys(compensated.body.hide), HIDE_KEYS)
+  t.is(compensated.body.hide.op, 'unhide')
+  t.is(compensated.body.hide.seq, 7)
+
+  // A deleted author's hide is not cancelled from the panel.
+  await s.accounts.deleteMember(s.bia.hex)
+  const deleted = await s.api('POST', '/account/mod/api/pending/' + compensated.body.hide.id + '/cancel', { cookie, body: {} })
+  t.alike([deleted.status, deleted.body], [409, { error: 'conta-excluida' }])
+
+  await settle()
+  t.absent(calls.some(([hook]) => hook === 'onCancel'), 'the triage never hears of a hide cancel')
+  noLeak(t, s)
+})
+
+test('operator: pull hands out hides only on request; ack carries the hidden-posts list', async (t) => {
+  const reader = fakePostReader()
+  const s = await setup(t, { postReader: reader })
+  const block = await sendReport(s, s.ana, s.bia.hex)
+  const post = await sendReport(s, s.bia, s.ana.hex, { seq: 3 })
+  const { session } = await signIn(s)
+  const cookie = sessionCookie(session)
+  t.is((await s.api('POST', '/account/mod/api/reports/' + block.body.id + '/decide', { cookie, body: { decision: 'bloquear' } })).status, 200)
+  t.is((await s.api('POST', '/account/mod/api/reports/' + post.body.id + '/decide', { cookie, body: { decision: 'ocultar' } })).status, 200)
+
+  const modKeys = keys()
+  const modCert = createModeratorCert({ moderator: modKeys.hex, date: '2026-10-01T00:00:00.000Z' }, s.iss.assoc)
+  const challenge = async (op) => (await s.api('GET', '/account/mod/api/challenge?moderator=' + modKeys.hex + '&op=' + op)).body.nonce
+  const signed = (op, nonce, data) => signModRequest({ origin: ORIGIN, association: s.iss.association, moderator: modKeys.hex, nonce, op, body: canonicalBody(op, data) }, modKeys.kp)
+
+  let nonce = await challenge('pull')
+  const older = await s.api('POST', '/account/mod/api/pull', { origin: null, body: { cert: modCert, nonce, signature: signed('pull', nonce) } })
+  t.is(older.status, 200, older.text)
+  t.alike(Object.keys(older.body), ['changes', 'published'], 'an older operator CLI gets the answer it always got')
+  t.is(s.moderation.pending().hides[0].claimedAt, null, 'and claims no hide')
+
+  nonce = await challenge('pull')
+  const pulled = await s.api('POST', '/account/mod/api/pull', { origin: null, body: { cert: modCert, nonce, signature: signed('pull', nonce), hides: true } })
+  t.is(pulled.status, 200, pulled.text)
+  t.alike(Object.keys(pulled.body), ['changes', 'hides', 'published'])
+  t.is(pulled.body.hides.length, 1)
+  t.alike(pulled.body.hides[0], { id: s.moderation.pending().hides[0].id, op: 'hide', post: hiddenRef(s.ana.hex, 3), at: pulled.body.hides[0].at, actor: 'pessoa' })
+  t.alike(Object.keys(pulled.body.hides[0]), ['id', 'op', 'post', 'at', 'actor'])
+  t.is(typeof s.moderation.pending().hides[0].claimedAt, 'string', 'the hide is claimed')
+  t.absent(pulled.text.includes('@'), 'never an e-mail')
+
+  const changeIds = [pulled.body.changes[0].id, pulled.body.hides[0].id]
+  const snapshot = createSnapshot({ seq: 1, blocked: [s.bia.hex] }, modKeys.kp, modCert)
+  const list = createHiddenList({ seq: 1, hiddenPosts: [hiddenRef(s.ana.hex, 3)] }, modKeys.kp, modCert)
+  const other = keys()
+  const otherCert = createModeratorCert({ moderator: other.hex, date: '2026-10-01T00:00:00.000Z' }, s.iss.assoc)
+  const foreign = createHiddenList({ seq: 1, hiddenPosts: [hiddenRef(s.ana.hex, 3)] }, other.kp, otherCert)
+  const missing = createHiddenList({ seq: 1, hiddenPosts: [] }, modKeys.kp, modCert)
+  const ack = async (body) => s.api('POST', '/account/mod/api/ack', { origin: null, body })
+
+  nonce = await challenge('ack')
+  const noList = await ack({ cert: modCert, nonce, signature: signed('ack', nonce, { changeIds, snapshot }), changeIds, snapshot })
+  t.alike([noList.status, noList.body], [400, { error: 'pedido-invalido' }], 'a hide id with no list')
+  nonce = await challenge('ack')
+  const byOther = await ack({ cert: modCert, nonce, signature: signed('ack', nonce, { changeIds, snapshot, hiddenList: foreign }), changeIds, snapshot, hiddenList: foreign })
+  t.alike([byOther.status, byOther.body], [400, { error: 'pedido-invalido' }], 'another moderator signed the list')
+  nonce = await challenge('ack')
+  const withoutRef = await ack({ cert: modCert, nonce, signature: signed('ack', nonce, { changeIds, snapshot, hiddenList: missing }), changeIds, snapshot, hiddenList: missing })
+  t.alike([withoutRef.status, withoutRef.body], [400, { error: 'pedido-invalido' }], 'the list does not hold the post')
+  nonce = await challenge('ack')
+  const twoKey = await ack({ cert: modCert, nonce, signature: signed('ack', nonce, { changeIds, snapshot }), changeIds, snapshot, hiddenList: list })
+  t.is(twoKey.status, 403, 'a signature over the two-key body does not cover the list')
+  t.is(s.moderation.stats().pending, 2, 'nothing acked')
+
+  nonce = await challenge('ack')
+  const acked = await ack({ cert: modCert, nonce, signature: signed('ack', nonce, { changeIds, snapshot, hiddenList: list }), changeIds, snapshot, hiddenList: list })
+  t.is(acked.status, 200, acked.text)
+  t.alike(acked.body, { ok: true, seq: 1 })
+  t.is(s.moderation.stats().pending, 0, 'the block and the hide are cleared')
+
+  // A block-only ack keeps the old two-key bytes.
+  const later = await sendReport(s, s.bia, s.ana.hex)
+  t.is((await s.api('POST', '/account/mod/api/reports/' + later.body.id + '/decide', { cookie, body: { decision: 'bloquear' } })).status, 200)
+  nonce = await challenge('pull')
+  const blockPull = await s.api('POST', '/account/mod/api/pull', { origin: null, body: { cert: modCert, nonce, signature: signed('pull', nonce) } })
+  const blockIds = blockPull.body.changes.map((c) => c.id)
+  const next = createSnapshot({ seq: 2, blocked: [s.ana.hex, s.bia.hex].sort() }, modKeys.kp, modCert)
+  nonce = await challenge('ack')
+  const oldBody = canonicalBody('ack', { changeIds: blockIds, snapshot: next }).toString()
+  t.is(oldBody, JSON.stringify({ changeIds: [...blockIds].sort(), snapshot: next }), 'the two-key bytes are unchanged')
+  const blockAck = await ack({ cert: modCert, nonce, signature: signed('ack', nonce, { changeIds: blockIds, snapshot: next }), changeIds: blockIds, snapshot: next })
+  t.is(blockAck.status, 200, blockAck.text)
+  t.alike(blockAck.body, { ok: true, seq: 2 })
+  noLeak(t, s)
 })

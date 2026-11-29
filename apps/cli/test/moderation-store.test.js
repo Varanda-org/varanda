@@ -10,13 +10,15 @@ const test = require('brittle')
 const b4a = require('b4a')
 const crypto = require('hypercore-crypto')
 const { createModeratorCert } = require('@varanda/core/lib/cert')
-const { createSnapshot } = require('@varanda/core/lib/blocklist')
+const { createSnapshot, createHiddenList } = require('@varanda/core/lib/blocklist')
 const { diaryKeyOfSigner } = require('@varanda/core/lib/diary-signer')
 const {
   openModerationStore,
   FILE,
   MAX_REPORTS,
   MAX_PER_REPORTER_DAY,
+  MAX_PENDING,
+  MAX_PENDING_HIDES,
   MAX_BLOCKED,
   NOTE_MAX,
   AI_ACTOR,
@@ -2454,4 +2456,370 @@ test('a stripped row on disk must be a decided row without reporter, comment, no
   t.is(reopen().get(r.id).status, 'descartar', 'a dismissed record reads')
   fs.writeFileSync(path.join(dir, FILE), JSON.stringify(good), { mode: 0o600 })
   t.is(reopen().get(r.id).reporter, null, 'the good file reads')
+})
+
+// Issue #225: the panel's 'ocultar' queues a pending hide of a diary post in
+// its own log (`hides`), apart from the block changes.
+
+const ISO0 = new Date(T0).toISOString()
+
+function rowId () {
+  return require('node:crypto').randomBytes(16).toString('base64url')
+}
+
+function hiddenListOf (m, seq, hiddenPosts = [], kp = m.kp, cert = m.cert) {
+  return createHiddenList({ seq, date: ISO0, hiddenPosts }, kp, cert)
+}
+
+// A report of post `seq` on `target`'s diary, decided 'ocultar' by MOD.
+async function hiddenPost (store, target = key(), seq = 3) {
+  const r = (await store.add(report(target, key(), { seq }))).report
+  const res = await store.decide(r.id, { decision: 'ocultar', by: MOD })
+  return { r, ...res }
+}
+
+// The events written for the hide rows `ids` (every hide row id ever seen).
+function hideEvents (dir, ids) {
+  return onDisk(dir).events.filter((e) => ids.includes(e.changeId))
+}
+
+test('hides: a version 3 file written before hides loads and is rewritten without a hides key', async (t) => {
+  const { dir, m, disk } = await wellFormed(t)
+  t.absent(Object.hasOwn(disk, 'hides'), 'no hides key when nothing is hidden')
+  fs.writeFileSync(path.join(dir, FILE), JSON.stringify(disk), { mode: 0o600 })
+  const store = openModerationStore(dir, { now: () => T0, association: m.association })
+  t.is(store.stats().pending, 1)
+  t.alike(store.pending().hides, [])
+  await store.add(report(key()))
+  t.absent(Object.hasOwn(onDisk(dir), 'hides'), 'rewritten without hides')
+  t.is(onDisk(dir).v, 3)
+})
+
+test('hides: a file with both hides and forgetMedia loads; the key goes once the last hide does', async (t) => {
+  const { dir, store, open } = setup(t)
+  const { hide } = await hiddenPost(store)
+  const disk = onDisk(dir)
+  t.is(disk.hides.length, 1)
+  disk.forgetMedia = [rowId()]
+  fs.writeFileSync(path.join(dir, FILE), JSON.stringify(disk), { mode: 0o600 })
+  const again = open()
+  t.alike(again.pending().hides, [hide])
+  t.is(again.stats().pending, 1)
+  await again.cancel(hide.id, { by: MOD })
+  t.absent(Object.hasOwn(onDisk(dir), 'hides'), 'an empty log is not written')
+  t.alike(open().pending().hides, [])
+})
+
+test('ocultar queues one hide and leaves pending changes, held and humanReversed unchanged', async (t) => {
+  const { dir, store, open } = setup(t)
+  const T = key()
+  const blocker = (await store.add(report(T, key(), { seq: 9 }))).report
+  await store.decide(blocker.id, { decision: 'bloquear', by: MOD })
+  const B = key()
+  const before = { changes: store.pending().changes, held: [store.held(T), store.held(B)], reversed: [store.humanReversed(T), store.humanReversed(B)] }
+  const { r, report: row, change, hide } = await hiddenPost(store, T)
+  const { hide: other } = await hiddenPost(store, B, 5)
+  t.is(change, null)
+  t.alike([row.status, row.decidedBy, row.decidedAt, row.blocked], ['ocultar', MOD, ISO0, null])
+  t.alike(hide, { id: hide.id, op: 'hide', member: T, seq: 3, by: MOD, at: ISO0, reportIds: [r.id], claimedAt: null })
+  t.alike(store.pending().changes, before.changes, 'block changes untouched')
+  t.alike(store.pending().hides, [hide, other])
+  t.alike([store.held(T), store.held(B)], before.held, 'held unchanged')
+  t.alike([store.held(T), store.held(B)], [true, false])
+  t.alike([store.humanReversed(T), store.humanReversed(B)], before.reversed, 'humanReversed unchanged')
+  t.alike([store.humanReversed(T), store.humanReversed(B)], [false, false])
+  t.is(store.stats().pending, 3)
+  t.is(store.stats().blocked, 0)
+  const events = onDisk(dir).events
+  t.ok(events.some((e) => e.action === 'ocultar' && e.reportId === r.id && e.by === MOD), 'decision event')
+  const pedido = events.find((e) => e.changeId === hide.id)
+  t.alike(pedido, { at: ISO0, by: MOD, action: 'pedido', reportId: r.id, changeId: hide.id })
+  const evs = hideEvents(dir, [hide.id, other.id])
+  t.is(evs.length, 2)
+  for (const e of evs) t.absent(Object.hasOwn(e, 'member'), 'a hide event never names the author')
+  t.alike(open().pending().hides, [hide, other], 'reads back')
+  t.is(open().get(r.id).status, 'ocultar')
+})
+
+test('ocultar: the AI, the owner, a block value and any report but a diary post are refused with nothing written', async (t) => {
+  const { dir, store } = setup(t)
+  const T = key()
+  const post = (await store.add(report(T))).report
+  const listing = (await store.add(report(T, key(), { kind: 'listing' }))).report
+  const groupMsg = (await store.add(report(T, key(), { writer: key(), group: key() }))).report
+  const account = (await store.add(report(T, key(), { seq: null, quote: '' }))).report
+  const dm = (await store.addDm({ reporter: key(), target: T, reason: 'assedio', text: '', quote: 'oi', signature: SIG, nonce: NONCE })).report
+  const bytes = fs.readFileSync(path.join(dir, FILE), 'utf8')
+  const cases = [
+    [post.id, { by: AI_ACTOR }, 'the AI'],
+    [post.id, { by: OWNER_ACTOR }, 'the owner'],
+    [post.id, { by: MOD, block: 'grupo' }, 'block grupo'],
+    [post.id, { by: MOD, block: 'conta' }, 'another block value'],
+    [listing.id, { by: MOD }, 'a listing'],
+    [groupMsg.id, { by: MOD }, 'a group message'],
+    [groupMsg.id, { by: MOD, block: 'grupo' }, 'a group message, block grupo'],
+    [account.id, { by: MOD }, 'an account report'],
+    [dm.id, { by: MOD }, 'a dm']
+  ]
+  for (const [id, extra, msg] of cases) {
+    await rejects(t, store.decide(id, { decision: 'ocultar', ...extra }), 'pedido-invalido', msg)
+  }
+  t.is(fs.readFileSync(path.join(dir, FILE), 'utf8'), bytes, 'nothing written')
+  for (const r of [post, listing, groupMsg, account, dm]) t.is(store.get(r.id).status, 'aberta')
+  t.alike(store.pending().hides, [])
+  const ok = await store.decide(post.id, { decision: 'ocultar', by: MOD, block: 'diario', note: 'ofensivo' })
+  t.is(ok.report.note, 'ofensivo', 'the default block, given explicitly, is accepted')
+})
+
+test('hides: a malformed hide row or ocultar row on disk makes the store indisponivel', async (t) => {
+  const { dir, store, m } = setup(t)
+  const { r } = await hiddenPost(store)
+  const blockR = (await store.add(report(key()))).report
+  await store.decide(blockR.id, { decision: 'bloquear', by: MOD })
+  const disk = onDisk(dir)
+  t.is(disk.hides.length, 1)
+  const many = (s) => {
+    const base = s.hides[0]
+    s.hides = Array.from({ length: MAX_PENDING_HIDES + 1 }, (_, i) => ({ ...base, id: rowId(), seq: i + 1, reportIds: [] }))
+  }
+  const cases = [
+    ['by ia', (s) => { s.hides[0].by = AI_ACTOR }],
+    ['by titular', (s) => { s.hides[0].by = OWNER_ACTOR }],
+    ['bad op', (s) => { s.hides[0].op = 'block' }],
+    ['seq 0', (s) => { s.hides[0].seq = 0 }],
+    ['seq not an integer', (s) => { s.hides[0].seq = '3' }],
+    ['extra key', (s) => { s.hides[0].post = 'x' }],
+    ['missing claimedAt', (s) => { delete s.hides[0].claimedAt }],
+    ['upper-case member', (s) => { s.hides[0].member = s.hides[0].member.toUpperCase() }],
+    ['unknown report id', (s) => { s.hides[0].reportIds = [rowId()] }],
+    ['repeated report id', (s) => { s.hides[0].reportIds = [r.id, r.id] }],
+    ['id shared with a pending change', (s) => { s.hides[0].id = s.pending[0].id }],
+    ['not an array', (s) => { s.hides = {} }],
+    ['too many rows', many],
+    ['ocultar on a group message', (s) => { s.reports[r.id].writer = key(); s.reports[r.id].group = key() }],
+    ['ocultar on an account report', (s) => { s.reports[r.id].seq = null; s.reports[r.id].quote = '' }],
+    ['ocultar with blocked', (s) => { s.reports[r.id].blocked = 'diario' }],
+    ['ocultar decided by ia', (s) => { s.reports[r.id].decidedBy = AI_ACTOR }],
+    ['ocultar decided by titular', (s) => { s.reports[r.id].decidedBy = OWNER_ACTOR }],
+    ['reopened marker recording ocultar', (s) => { s.reports[r.id].reopened = { at: ISO0, action: 'ocultar', decidedAt: ISO0 } }],
+    ['hides in a v2 file', (s) => { s.v = 2; delete s.appeals }]
+  ]
+  for (const [msg, breakIt] of cases) {
+    const state = structuredClone(disk)
+    breakIt(state)
+    await opensUnavailable(t, dir, m, state, msg)
+  }
+  fs.writeFileSync(path.join(dir, FILE), JSON.stringify(disk), { mode: 0o600 })
+  t.is(openModerationStore(dir, { now: () => T0, association: m.association }).stats().pending, 2, 'the untouched file opens')
+})
+
+test('ocultar: a second report of the same post joins the unclaimed hide, never a claimed one', async (t) => {
+  const { store } = setup(t)
+  const T = key()
+  const first = await hiddenPost(store, T)
+  const second = await hiddenPost(store, T)
+  t.is(second.hide.id, first.hide.id)
+  t.alike(second.hide.reportIds, [first.r.id, second.r.id])
+  t.is(store.pending().hides.length, 1)
+  await store.pull({ hides: true })
+  const third = await hiddenPost(store, T)
+  t.is(third.hide, null, 'a claimed hide takes no report')
+  t.alike(store.pending().hides.map((h) => h.reportIds), [[first.r.id, second.r.id]])
+  const otherSeq = await hiddenPost(store, T, 4)
+  t.alike(store.pending().hides.map((h) => h.id), [first.hide.id, otherSeq.hide.id], 'another post is another row')
+})
+
+test('ocultar after an unclaimed unhide drops it; the report joins the hide before it only while unclaimed', async (t) => {
+  const { dir, store } = setup(t)
+  const T = key()
+  const first = await hiddenPost(store, T)
+  await store.pull({ hides: true })
+  const undo = (await store.cancel(first.hide.id, { by: MOD })).hide
+  t.is(undo.op, 'unhide')
+  const again = await hiddenPost(store, T)
+  t.is(again.hide, null)
+  t.alike(store.pending().hides.map((h) => h.id), [first.hide.id], 'the unhide is gone, the claimed hide stays')
+  t.ok(onDisk(dir).events.some((e) => e.action === 'cancelado' && e.changeId === undo.id && !Object.hasOwn(e, 'member')))
+  t.is(store.humanReversed(T), false)
+})
+
+test('ocultar: a full hide log is lotado with nothing written', async (t) => {
+  const { dir, open } = setup(t)
+  const disk = onDisk(dir)
+  disk.hides = Array.from({ length: MAX_PENDING_HIDES }, (_, i) => ({ id: rowId(), op: 'hide', member: key(), seq: i + 1, by: MOD, at: ISO0, reportIds: [], claimedAt: null }))
+  fs.writeFileSync(path.join(dir, FILE), JSON.stringify(disk), { mode: 0o600 })
+  const full = open()
+  t.is(full.stats().pending, MAX_PENDING_HIDES)
+  const r = (await full.add(report(key()))).report
+  const bytes = fs.readFileSync(path.join(dir, FILE), 'utf8')
+  await rejects(t, full.decide(r.id, { decision: 'ocultar', by: MOD }), 'lotado', 'full')
+  t.is(fs.readFileSync(path.join(dir, FILE), 'utf8'), bytes, 'nothing written')
+  t.is(full.get(r.id).status, 'aberta')
+})
+
+test('cancel of a hide: unclaimed removed, claimed compensated, not last ja-revertido, the AI refused; never a reversal', async (t) => {
+  const { dir, store } = setup(t)
+  const T = key()
+  const heldBefore = store.held(T)
+
+  const a = await hiddenPost(store, T, 3)
+  await rejects(t, store.cancel(a.hide.id, { by: AI_ACTOR }), 'pedido-invalido', 'the AI')
+  await rejects(t, store.cancel(a.hide.id, { by: OWNER_ACTOR }), 'pedido-invalido', 'the owner')
+  t.alike(await store.cancel(a.hide.id, { by: MOD }), { change: null, hide: null })
+  t.alike(store.pending().hides, [])
+  t.is(store.get(a.r.id).status, 'ocultar', 'the report row stays decided')
+  t.ok(onDisk(dir).events.some((e) => e.action === 'cancelado' && e.changeId === a.hide.id))
+
+  const b = await hiddenPost(store, T, 3)
+  await store.pull({ hides: true })
+  const unhide = (await store.cancel(b.hide.id, { by: 'outra@example.test' })).hide
+  t.alike(unhide, { id: unhide.id, op: 'unhide', member: T, seq: 3, by: 'outra@example.test', at: ISO0, reportIds: [], claimedAt: null })
+  t.ok(onDisk(dir).events.some((e) => e.action === 'compensado' && e.changeId === unhide.id))
+  await rejects(t, store.cancel(b.hide.id, { by: MOD }), 'ja-revertido', 'a later unhide reverses it')
+
+  await store.pull({ hides: true })
+  const rehide = (await store.cancel(unhide.id, { by: MOD })).hide
+  t.is(rehide.op, 'hide', 'a claimed unhide is compensated by a hide')
+  t.alike(store.pending().hides.map((h) => h.op), ['hide', 'unhide', 'hide'])
+  await rejects(t, store.cancel(rehide.id, { by: AI_ACTOR }), 'pedido-invalido', 'the AI on an unclaimed row')
+  await rejects(t, store.cancel('x'.repeat(22), { by: MOD }), 'nao-encontrado', 'unknown id')
+
+  const evs = hideEvents(dir, [a.hide.id, b.hide.id, unhide.id, rehide.id])
+  t.alike(evs.map((e) => e.action), ['pedido', 'cancelado', 'pedido', 'compensado', 'compensado'])
+  for (const e of evs) t.absent(Object.hasOwn(e, 'member'), 'a hide cancel event never names the author: ' + e.action)
+  t.is(store.humanReversed(T), false, 'no block reversal')
+  t.is(store.held(T), heldBefore)
+  t.alike(store.pending().changes, [])
+})
+
+test('pull leaves hides alone unless asked; pull({ hides: true }) projects them with actor pessoa and claims them', async (t) => {
+  const { dir, store, c } = setup(t)
+  const T = key()
+  const { hide } = await hiddenPost(store, T, 7)
+  const bytes = fs.readFileSync(path.join(dir, FILE), 'utf8')
+  const plain = await store.pull()
+  t.absent(Object.hasOwn(plain, 'hides'), 'no hides key')
+  t.is(store.pending().hides[0].claimedAt, null, 'not claimed')
+  t.is(fs.readFileSync(path.join(dir, FILE), 'utf8'), bytes, 'nothing written')
+  const notTrue = await store.pull({ hides: 'sim' })
+  t.absent(Object.hasOwn(notTrue, 'hides'), 'only true asks')
+  c.t += 1000
+  const pulled = await store.pull({ hides: true })
+  t.alike(pulled.hides, [{ id: hide.id, op: 'hide', post: T + ':7', at: hide.at, actor: 'pessoa' }])
+  t.alike(pulled.changes, [])
+  t.is(store.pending().hides[0].claimedAt, new Date(T0 + 1000).toISOString())
+  t.absent(JSON.stringify(pulled).includes('@'), 'never an e-mail')
+})
+
+test('ack of hides: a verified list of the same moderator agreeing with the rows; refusals write nothing', async (t) => {
+  const { dir, store, m } = setup(t)
+  const T = key()
+  const { r, hide } = await hiddenPost(store, T, 3)
+  const blocked = (await store.add(report(key()))).report
+  await store.decide(blocked.id, { decision: 'bloquear', by: MOD })
+  const pulled = await store.pull({ hides: true })
+  const changeId = pulled.changes[0].id
+  const blockedKey = pulled.changes[0].member
+  const ref = T + ':3'
+  const snap = m.snap(1, [blockedKey])
+  const bytes = fs.readFileSync(path.join(dir, FILE), 'utf8')
+  const kp2 = crypto.keyPair()
+  const cert2 = createModeratorCert({ moderator: b4a.toString(kp2.publicKey, 'hex'), date: '2026-10-01T00:00:00.000Z' }, m.assoc)
+  const ids = [changeId, hide.id]
+  await rejects(t, store.ack({ changeIds: ids, snapshot: snap, moderatorCert: m.cert, hiddenList: hiddenListOf(m, 1, []) }), 'pedido-invalido', 'a list without the ref')
+  await rejects(t, store.ack({ changeIds: ids, snapshot: snap, moderatorCert: m.cert, hiddenList: hiddenListOf(m, 1, [ref], kp2, cert2) }), 'pedido-invalido', 'another moderator')
+  await rejects(t, store.ack({ changeIds: ids, snapshot: snap, moderatorCert: m.cert, hiddenList: { ...hiddenListOf(m, 1, [ref]), seq: 2 } }), 'assinatura-invalida', 'a forged list')
+  await rejects(t, store.ack({ changeIds: ids, snapshot: snap, moderatorCert: m.cert }), 'pedido-invalido', 'no list')
+  await rejects(t, store.ack({ changeIds: ids, snapshot: snap, moderatorCert: m.cert, hiddenList: null }), 'pedido-invalido', 'a null list')
+  await rejects(t, store.ack({ changeIds: [changeId], snapshot: snap, moderatorCert: m.cert, hiddenList: hiddenListOf(m, 1, [ref]) }), 'pedido-invalido', 'a list with no hide id')
+  await rejects(t, store.ack({ changeIds: [], snapshot: m.snap(1, []), moderatorCert: m.cert, hiddenList: hiddenListOf(m, 1, [ref]) }), 'pedido-invalido', 'a list with no id at all')
+  t.is(fs.readFileSync(path.join(dir, FILE), 'utf8'), bytes, 'nothing written')
+  t.is(store.pending().hides.length, 1)
+
+  const res = await store.ack({ changeIds: ids, snapshot: snap, moderatorCert: m.cert, hiddenList: hiddenListOf(m, 1, [ref, key() + ':9']) })
+  t.alike(res, { ok: true, seq: 1 })
+  t.alike(store.pending().hides, [])
+  t.alike(store.pending().changes, [])
+  t.alike(Object.keys(onDisk(dir).published).sort(), ['at', 'moderatorDate', 'snapshot'], 'the mirror keeps its three keys')
+  t.absent(Object.hasOwn(onDisk(dir), 'hides'))
+  t.is(store.get(r.id).status, 'ocultar')
+  t.is(store.humanReversed(T), false)
+  t.is(store.held(T), false)
+})
+
+test('ack of hides: the listed ids are a prefix per post and the last one agrees with the list', async (t) => {
+  const { dir, store, m } = setup(t)
+  const T = key()
+  const ref = T + ':3'
+  const { hide } = await hiddenPost(store, T, 3)
+  await store.pull({ hides: true })
+  const unhide = (await store.cancel(hide.id, { by: MOD })).hide
+  await store.pull({ hides: true })
+  const snap = m.snap(1)
+  const bytes = fs.readFileSync(path.join(dir, FILE), 'utf8')
+  await rejects(t, store.ack({ changeIds: [unhide.id], snapshot: snap, moderatorCert: m.cert, hiddenList: hiddenListOf(m, 1, []) }), 'pedido-invalido', 'not a prefix')
+  await rejects(t, store.ack({ changeIds: [hide.id, unhide.id], snapshot: snap, moderatorCert: m.cert, hiddenList: hiddenListOf(m, 1, [ref]) }), 'pedido-invalido', 'the unhide is last: the ref must be absent')
+  t.is(fs.readFileSync(path.join(dir, FILE), 'utf8'), bytes, 'nothing written')
+  // A prefix alone: the hide, with the post in the list.
+  t.is((await store.ack({ changeIds: [hide.id], snapshot: snap, moderatorCert: m.cert, hiddenList: hiddenListOf(m, 1, [ref]) })).ok, true)
+  t.alike(store.pending().hides.map((h) => h.id), [unhide.id])
+  t.is((await store.ack({ changeIds: [unhide.id], snapshot: snap, moderatorCert: m.cert, hiddenList: hiddenListOf(m, 2, []) })).ok, true)
+  t.alike(store.pending().hides, [])
+  t.is(store.humanReversed(T), false)
+})
+
+test('ack: more than MAX_PENDING ids are accepted, up to MAX_PENDING + MAX_PENDING_HIDES', async (t) => {
+  const { dir, m, open } = setup(t)
+  const disk = onDisk(dir)
+  const members = Array.from({ length: MAX_PENDING }, () => key())
+  disk.pending = members.map((member) => ({ id: rowId(), op: 'block', member, by: MOD, at: ISO0, reportIds: [], claimedAt: ISO0 }))
+  const refs = []
+  disk.hides = Array.from({ length: MAX_PENDING_HIDES }, (_, i) => {
+    const member = key()
+    refs.push(member + ':' + (i + 1))
+    return { id: rowId(), op: 'hide', member, seq: i + 1, by: MOD, at: ISO0, reportIds: [], claimedAt: ISO0 }
+  })
+  fs.writeFileSync(path.join(dir, FILE), JSON.stringify(disk), { mode: 0o600 })
+  const store = open()
+  t.is(store.stats().pending, MAX_PENDING + MAX_PENDING_HIDES)
+  const ids = [...disk.pending.map((c) => c.id), ...disk.hides.map((h) => h.id)]
+  t.is(ids.length, 1512)
+  const snap = m.snap(1, members)
+  const list = hiddenListOf(m, 1, refs)
+  await rejects(t, store.ack({ changeIds: [...ids, rowId()], snapshot: snap, moderatorCert: m.cert, hiddenList: list }), 'pedido-invalido', 'one more id is refused (as an unknown id; the length bound itself is not reachable here)')
+  t.alike(await store.ack({ changeIds: ids, snapshot: snap, moderatorCert: m.cert, hiddenList: list }), { ok: true, seq: 1 })
+  t.is(store.stats().pending, 0)
+})
+
+test('forgetDeleted: the reporter of an ocultar row waits for the hide ack, then leaves a record the store reloads', async (t) => {
+  const { store, m, c, open } = setup(t)
+  const D = key()
+  const T = key()
+  const r = (await store.add(report(T, D))).report
+  const { hide } = await store.decide(r.id, { decision: 'ocultar', by: MOD, note: 'ofensivo' })
+  aged(c)
+  const waiting = await store.forgetDeleted(D)
+  t.alike([waiting.records, waiting.deferred], [0, 1], 'a row a pending hide names waits')
+  t.is(open().get(r.id).reporter, D)
+  await store.pull({ hides: true })
+  await store.ack({ changeIds: [hide.id], snapshot: m.snap(1), moderatorCert: m.cert, hiddenList: hiddenListOf(m, 1, [T + ':3']) })
+  const res = await store.forgetDeleted(D)
+  t.is(res.records, 1)
+  const row = open().get(r.id)
+  t.alike([row.status, row.reporter, row.quote, row.text, row.note], ['ocultar', null, '', '', 'ofensivo'], 'an ocultar record reads back')
+  t.is(store.holdsDeleted(D), false)
+})
+
+test('forgetDeleted: an ocultar row about the deleted author waits for the hide ack, then goes', async (t) => {
+  const { store, m, c, open } = setup(t)
+  const D = key()
+  const { r, hide } = await hiddenPost(store, D)
+  aged(c)
+  const waiting = await store.forgetDeleted(D)
+  t.alike([waiting.reports, waiting.deferred], [0, 1])
+  t.ok(store.get(r.id))
+  await store.pull({ hides: true })
+  await store.ack({ changeIds: [hide.id], snapshot: m.snap(1), moderatorCert: m.cert, hiddenList: hiddenListOf(m, 1, [D + ':3']) })
+  t.is((await store.forgetDeleted(D)).reports, 1)
+  t.is(open().get(r.id), null)
 })

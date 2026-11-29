@@ -425,6 +425,29 @@ async function applySet (dataDir, { block = [], unblock = [] } = {}, { associati
   return { snapshot, hiddenList, ...await publishBoth(publish, snapshot, companion) }
 }
 
+// `mod apply` for the panel's 'ocultar' decisions: ONE hidden-posts list
+// (seq + 1 even with no edit, so a moderator rotation can re-sign it) with
+// next = (current ∪ hide) − unhide, one audit line per ref with source
+// 'painel'. Signs and writes only: the caller holds the data-dir lock and
+// publishes. Every ref is checked before anything is read or written.
+// -> { list, snapshot }, snapshot being the blocklist re-signed under the
+// current certificate (resignOlder) or null.
+function applyHidden (dataDir, { hide = [], unhide = [] } = {}, { association, newList = false, now = () => new Date() } = {}) {
+  const edits = []
+  for (const ref of hide) edits.push({ op: 'hide', ref: checkedRef(ref) })
+  for (const ref of unhide) edits.push({ op: 'unhide', ref: checkedRef(ref) })
+  const { list, snapshot } = signNextHidden(dataDir, association, edits, newList, now().toISOString(), SOURCE_PANEL)
+  return { list, snapshot }
+}
+
+// Only the canonical form: a different spelling of the same post would make
+// two audit lines (and two panel decisions) disagree on which post it was.
+function checkedRef (ref) {
+  const parsed = parseHiddenRef(ref)
+  if (parsed === null || hiddenRef(parsed.author, parsed.seq) !== ref) throw new TypeError('invalid post ref')
+  return ref
+}
+
 // `publish(doc, protocol)` the snapshot, then `hiddenList` (or null) on
 // channel 2 once the snapshot is delivered. -> { published, result, failed },
 // `failed` the document the last publish sent.
@@ -686,9 +709,19 @@ async function republish (flags, dataDir, association, seeder) {
 // without the field read as 'operacao': a block made outside the panel.
 // Unreadable lines are skipped.
 function blockSources (dataDir, keys) {
-  const wanted = new Set(keys)
+  return lastSources(dataDir, keys, 'block', 'member')
+}
+
+// hideSources is blockSources for the hidden-posts list: ref -> source of
+// the LAST 'hide' line of each of `refs`.
+function hideSources (dataDir, refs) {
+  return lastSources(dataDir, refs, 'hide', 'post')
+}
+
+function lastSources (dataDir, values, op, field) {
+  const wanted = new Set(values)
   const sources = new Map()
-  for (const key of wanted) sources.set(key, SOURCE_OPERATOR)
+  for (const value of wanted) sources.set(value, SOURCE_OPERATOR)
   if (wanted.size === 0) return sources
   let text
   try {
@@ -705,8 +738,8 @@ function blockSources (dataDir, keys) {
     } catch {
       continue
     }
-    if (line === null || typeof line !== 'object' || line.op !== 'block' || !wanted.has(line.member)) continue
-    sources.set(line.member, line.source === SOURCE_PANEL ? SOURCE_PANEL : SOURCE_OPERATOR)
+    if (line === null || typeof line !== 'object' || line.op !== op || !wanted.has(line[field])) continue
+    sources.set(line[field], line.source === SOURCE_PANEL ? SOURCE_PANEL : SOURCE_OPERATOR)
   }
   return sources
 }
@@ -729,8 +762,12 @@ function loadModerator (dataDir, association) {
 
 module.exports = {
   applySet,
+  applyHidden,
   publishBoth,
   blockSources,
+  hideSources,
+  NO_LIST,
+  NO_HIDDEN_LIST,
   SOURCE_OPERATOR,
   SOURCE_PANEL,
   loadModerator,

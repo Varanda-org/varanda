@@ -14,9 +14,9 @@
 // (createBrowserNode over memory storage), two linked by phone and the
 // moderator seeded in the store: the panel admits a moderator only through
 // the Google account linked to a diary, and `mod apply --server`
-// as a child process with --yes (blocks only; a net unblock is held) or
-// in-process with a scripted terminal review (interactive, `ask`) for the
-// unblocks.
+// as a child process with --yes (blocks only; a net unblock and a net
+// hide are held) or in-process with a scripted terminal review
+// (interactive, `ask`) for the unblocks and the hides.
 // The service's origin is http://127.0.0.1:<port> with the port reserved
 // first (plan D2): the operator's signature binds the origin
 // (packages/core/lib/mod-request.js) and the panel's POSTs must carry it as
@@ -29,7 +29,12 @@
 // wire (a cancelled unclaimed decision is never signed; a cancel after the
 // operator pulled is compensated by the next apply); an unattended --yes
 // run never signs an unblock; a moderator never sees a report filed from
-// their own diary, and one without a linked diary gets no session.
+// their own diary, and one without a linked diary gets no session; a panel
+// 'ocultar' (#225) is held by --yes and becomes, through `mod apply
+// --new-list` at a terminal, the first
+// hidden-posts list the seeder adopts on channel 2 and enforces on that one
+// post only, and a hide cancelled after a pull that signed nothing is acked
+// with no new list.
 const test = require('brittle')
 const fs = require('node:fs')
 const net = require('node:net')
@@ -44,17 +49,18 @@ const { createClient, parseMessage, EVENTS, MAX_MESSAGE } = require('@varanda/rp
 const { Seeder } = require('@varanda/core/lib/seeder')
 const assoc = require('@varanda/core/lib/assoc')
 const { createModeratorCert } = require('@varanda/core/lib/cert')
-const { readBlocklist, lockDataDir } = require('@varanda/core/lib/store')
+const { readBlocklist, readHiddenList, lockDataDir } = require('@varanda/core/lib/store')
 const { signModRequest, canonicalBody } = require('@varanda/core/lib/mod-request')
 const { testnet, tmpDir, until, localSwarmOptions, bootstrapFlags } = require('./helpers/net')
 const { linkByPhone, phoneServerOptions } = require('./helpers/phone-link')
 const { createGoogle } = require('../lib/account/google')
 const { openAccountStore } = require('../lib/account/store')
-const { openModerationStore } = require('../lib/account/moderation-store')
+const { openModerationStore, AI_ACTOR } = require('../lib/account/moderation-store')
 const { createAccountServer, loadIssuer } = require('../lib/account/server')
 const { startSeedWs } = require('../lib/seed-ws')
 const modApply = require('../lib/mod-apply')
 const modPublish = require('../lib/mod-publish')
+const modCommands = require('../lib/commands/mod')
 // The browser node lives in packages/web-member; apps/cli does not depend
 // on it, so it is reached by path (as account-e2e.test.js does).
 const { createBrowserNode } = require('../../../packages/web-member/lib/node')
@@ -342,8 +348,8 @@ function noPersonalData (t, text, label, phoneNumbers) {
   t.absent(text.includes(CLIENT_SECRET), label + ': no secret')
 }
 
-test('e2e: report, panel decision, mod apply, seeder enforcement, unblock and the D6 intent log', async (t) => {
-  t.timeout(175000)
+test('e2e: report, panel decision, mod apply, seeder enforcement, unblock, the D6 intent log and ocultar', async (t) => {
+  t.timeout(280000)
   const { bootstrap } = await testnet(t)
   const flags = bootstrapFlags(bootstrap)
   const root = tmpDir(t, 'varanda-mode2e-')
@@ -413,7 +419,18 @@ test('e2e: report, panel decision, mod apply, seeder enforcement, unblock and th
     check: async () => ({ ok: false, code: 'config' }),
     checkDiary: async ({ diary }) => servedTargets.has(diary) ? { ok: true } : { ok: false, code: 'ausente' }
   }
+  // The seeder's reading of a reported post, as ./ai/read-post.js answers
+  // it: only the posts reported for 'ocultar' below are confirmed.
+  const confirmedPosts = new Set()
+  const postReads = []
+  const postReader = {
+    read: async ({ diaryKey, seq }) => {
+      postReads.push(diaryKey + ':' + seq)
+      return confirmedPosts.has(diaryKey + ':' + seq) ? { ok: true } : { ok: false, code: 'nao-e-publicacao' }
+    }
+  }
   const store = openAccountStore(accountDir)
+  const moderation = openModerationStore(accountDir, { association })
   const phoneOptions = phoneServerOptions()
   const phoneNumbers = []
   const phoneClient = {
@@ -425,6 +442,7 @@ test('e2e: report, panel decision, mod apply, seeder enforcement, unblock and th
   }
   const server = createAccountServer({
     groupCheck,
+    postReader,
     association,
     origin: ORIGIN,
     google: googleFor('/account/callback'),
@@ -433,7 +451,7 @@ test('e2e: report, panel decision, mod apply, seeder enforcement, unblock and th
     phoneClient,
     issuer,
     log: (e) => logs.push(JSON.stringify(e)),
-    moderation: openModerationStore(accountDir, { association }),
+    moderation,
     googleMod: googleFor('/account/mod/callback'),
     modEmails: [MODERATOR.email, UNLINKED_MODERATOR.email]
   })
@@ -454,7 +472,7 @@ test('e2e: report, panel decision, mod apply, seeder enforcement, unblock and th
   // commands/mod.js runs it (the data-dir lock held throughout, no
   // --new-list, publish = mod-publish.js to the seeder by its key), the
   // review answered 's'. -> { status, stdout, asked }.
-  const appliedAtTerminal = async (label) => {
+  const appliedAtTerminal = async (label, { newList = false } = {}) => {
     const lines = []
     const asked = []
     const release = await lockDataDir(modDir)
@@ -464,12 +482,12 @@ test('e2e: report, panel decision, mod apply, seeder enforcement, unblock and th
         dir: modDir,
         association,
         server: ORIGIN,
-        newList: false,
+        newList,
         json: false,
         yes: false,
         interactive: true,
         ask: async (q) => { asked.push(q); return 's' },
-        publish: (s) => modPublish.publish({ snapshot: s, association, seeder: seederKey, bootstrap, host: '127.0.0.1', timeoutMs: 30000 }),
+        publish: (s, protocol) => modPublish.publish({ snapshot: s, protocol, association, seeder: seederKey, bootstrap, host: '127.0.0.1', timeoutMs: 30000 }),
         print: (line) => lines.push(line)
       })
     } finally {
@@ -491,7 +509,7 @@ test('e2e: report, panel decision, mod apply, seeder enforcement, unblock and th
   // Linked or not, every 'Bloquear' asks the seeder for a served diary.
   servedTargets.add(alice.key)
   const aliceLink = await link(t, ORIGIN, alice, 'ana')
-  await link(t, ORIGIN, bob, 'bia')
+  const bobLink = await link(t, ORIGIN, bob, 'bia')
   // The moderator's own diary, linked to their Google account (the panel's
   // sign-in requires it); neither a reporter nor a target of the reports
   // below until the own-report step.
@@ -688,6 +706,193 @@ test('e2e: report, panel decision, mod apply, seeder enforcement, unblock and th
   t.is(blocked.body.published.seq, 5)
   t.alike(blocked.body.pending, [], 'both ids acked')
 
+  // ---- ocultar (#225): one post hidden, the diary and its other posts served ----
+  // Bob publishes his certificate and three posts; the seeder admits him.
+  t.alike(await gatedWrite(t, bob.web, 'cert.add', { cert: bobLink.cert }, 'bob cert.add'), { seq: 0 })
+  for (const [seq, text] of [[1, 'primeira de bia'], [2, 'segunda de bia'], [3, 'terceira de bia']]) {
+    t.alike(await gatedWrite(t, bob.web, 'post.create', { text }, 'bob post ' + seq), { seq, ref: bob.key + ':' + seq })
+  }
+  await until(() => seeder.admittedKeys().includes(bob.key), { ...WAIT, name: 'semeador admite Bia' })
+  await until(async () => (await seeder.postBlock(bob.key, 3)) !== null, { ...WAIT, name: 'semeador serve os posts de Bia' })
+  t.ok(await seeder.postBlock(bob.key, 2), 'post 2 is served before the hide')
+  const hiddenRef1 = bob.key + ':2'
+  const hiddenRef2 = bob.key + ':3'
+  confirmedPosts.add(hiddenRef1)
+  confirmedPosts.add(hiddenRef2)
+  const hiddenFile = path.join(modDir, 'hidden-posts.json')
+  t.absent(fs.existsSync(hiddenFile), 'the moderation dir has no hidden-posts list yet')
+
+  const rh1 = await report(ORIGIN, alice, { target: bob.key, seq: 2, reason: 'spam', text: 'post repetido', quote: 'segunda de bia' })
+  t.is(rh1.status, 200, 'Alice reports Bob\'s post 2')
+  t.is(rh1.body.duplicate, false)
+  // A seq the seeder does not hand out as a post is never hidden.
+  const rBad = await report(ORIGIN, alice, { target: bob.key, seq: 9, reason: 'spam', text: 'post inexistente', quote: 'nada' })
+  t.is(rBad.status, 200)
+  const readsBefore = postReads.length
+  const badHide = await panel.post('/account/mod/api/reports/' + rBad.body.id + '/decide', { decision: 'ocultar', note: '' })
+  t.alike([badHide.status, badHide.body], [409, { error: 'publicacao-nao-confirmada' }], 'an unconfirmed seq answers publicacao-nao-confirmada')
+  t.alike(postReads.slice(readsBefore), [bob.key + ':9'], 'the seeder was asked about that seq')
+  // The AI never hides, whatever reaches the store.
+  await t.exception(moderation.decide(rh1.body.id, { decision: 'ocultar', by: AI_ACTOR }), /pedido-invalido/, 'the store refuses ocultar by the AI')
+  const openNow = await panel.get('/account/mod/api/reports?estado=aberta')
+  t.ok(openNow.body.reports.some((r) => r.id === rh1.body.id), 'the report stays open after the AI refusal')
+  t.ok(openNow.body.reports.some((r) => r.id === rBad.body.id), 'and the unconfirmed one too')
+  t.alike((await panel.get('/account/mod/api/blocked')).body.hides, [], 'no hide queued by either')
+
+  const hid = await panel.post('/account/mod/api/reports/' + rh1.body.id + '/decide', { decision: 'ocultar', note: '' })
+  t.is(hid.status, 200, 'decide ocultar')
+  t.is(hid.body.change, null, 'ocultar blocks nothing')
+  t.is(hid.body.report.status, 'ocultar')
+  t.alike([hid.body.hide.op, hid.body.hide.member, hid.body.hide.seq], ['hide', bob.key, 2], 'a pending hide of post 2')
+  blocked = await panel.get('/account/mod/api/blocked')
+  t.alike(blocked.body.pending, [], 'no block change')
+  t.alike(blocked.body.hides.map((h) => [h.id, h.op, h.claimedAt]), [[hid.body.hide.id, 'hide', null]], 'one unclaimed hide')
+  t.is((await panel.get('/account/mod/api/me')).body.pending, 1, 'counted in Pendentes')
+  // Unattended (--yes), the hide is held: only the account server says the
+  // seq is a post, so a person signs it at a terminal.
+  const heldHide = await applied('unattended apply holds the hide')
+  t.ok(heldHide.stdout.includes('ocultar ' + hiddenRef1 + '\n'), 'the review names the hide')
+  t.ok(heldHide.stdout.includes('ocultações aguardando revisão no terminal: 1\n'), 'and holds it: ' + heldHide.stdout)
+  t.ok(heldHide.stdout.includes('nada a aplicar'), 'nothing signed')
+  t.absent(fs.existsSync(hiddenFile), 'no hidden-posts list written')
+  t.alike((await panel.get('/account/mod/api/blocked')).body.hides.map((h) => h.id), [hid.body.hide.id], 'the hide stays pending')
+  // At a terminal, in a dir with a blocklist but no hidden-posts.json:
+  // --new-list signs the first hidden-posts list (seq 1) and leaves the
+  // blocklist at seq 5.
+  const hideApply = await appliedAtTerminal('apply --new-list signs the hide at a terminal', { newList: true })
+  t.alike(hideApply.asked, [CONFIRM], 'one confirmation asked')
+  t.ok(hideApply.stdout.includes('ocultar ' + hiddenRef1 + '\n'), 'the review names the hide')
+  t.ok(hideApply.stdout.includes('aplicado: seq 5, 1 chaves bloqueadas, 1 publicações ocultas (lista seq 1)\n'), 'aplicado with hidden list seq 1: ' + hideApply.stdout)
+  const localHidden = JSON.parse(fs.readFileSync(hiddenFile, 'utf8')).list
+  t.is(localHidden.seq, 1, 'hidden-posts.json seq 1')
+  t.alike(localHidden.hiddenPosts, [hiddenRef1], 'only post 2 is hidden')
+  t.is(localHidden.moderator, moderator, 'signed by the certified moderator')
+  const hiddenBytes = fs.readFileSync(hiddenFile, 'utf8')
+  const seederHidden = () => {
+    const d = readHiddenList(seedDir)
+    return d === null ? null : d.snapshot
+  }
+  await until(() => { const l = seederHidden(); return l !== null && l.seq === 1 }, { ...WAIT, name: 'semeador adota a lista de ocultas seq 1' })
+  t.alike(seederHidden(), localHidden, 'the seeder holds the signed hidden-posts list')
+  t.is(seeder.stats().blocklistSeq, 5, 'the blocklist stays at seq 5')
+  t.alike(seederList().blocked, [zed], 'and blocks only Zed')
+  await until(async () => (await seeder.postBlock(bob.key, 2)) === null, { ...WAIT, name: 'semeador deixa de servir o post 2' })
+  t.pass('the seeder stopped serving post 2')
+  t.ok(await seeder.postBlock(bob.key, 1), 'post 1 is still served')
+  t.ok(await seeder.postBlock(bob.key, 3), 'post 3 is still served')
+  t.ok(seeder.admittedKeys().includes(bob.key), 'Bob\'s diary stays admitted')
+  const decidedList = await panel.get('/account/mod/api/reports?estado=decidida')
+  t.is(decidedList.status, 200)
+  const decidedRow = decidedList.body.reports.find((r) => r.id === rh1.body.id)
+  t.ok(decidedRow, 'the report is in the decided list')
+  t.is(decidedRow && decidedRow.status, 'ocultar', 'decided as ocultar')
+  blocked = await panel.get('/account/mod/api/blocked')
+  t.alike(blocked.body.pending, [], 'Pendentes holds no block change')
+  t.alike(blocked.body.hides, [], 'nor a hide after the ack')
+  t.alike(blocked.body.blocked.map((b) => b.member), [zed], 'Bob is not blocked')
+  t.is((await panel.get('/account/mod/api/me')).body.pending, 0)
+
+  // ---- a hide claimed by a pull that signed nothing, then cancelled ----
+  const rh2 = await report(ORIGIN, alice, { target: bob.key, seq: 3, reason: 'spam', text: 'outro post', quote: 'terceira de bia' })
+  t.is(rh2.status, 200)
+  const hid2 = await panel.post('/account/mod/api/reports/' + rh2.body.id + '/decide', { decision: 'ocultar', note: '' })
+  t.is(hid2.status, 200)
+  t.alike([hid2.body.hide.op, hid2.body.hide.seq], ['hide', 3], 'a pending hide of post 3')
+  // At a terminal the operator pulls, reads the review and declines it.
+  const declinedLines = []
+  const declinedAsked = []
+  const releaseLock = await lockDataDir(modDir)
+  let declined = null
+  try {
+    await modApply.apply({
+      dir: modDir,
+      association,
+      server: ORIGIN,
+      newList: false,
+      json: false,
+      yes: false,
+      interactive: true,
+      ask: async (q) => { declinedAsked.push(q); return 'n' },
+      publish: async () => { throw new Error('a declined review must publish nothing') },
+      print: (line) => declinedLines.push(line)
+    })
+  } catch (err) {
+    declined = err
+  } finally {
+    releaseLock()
+  }
+  applyOutputs.push(declinedLines.join('\n'))
+  t.is(declined && declined.message, 'nada assinado', 'the declined review signs nothing')
+  t.alike(declinedAsked, [CONFIRM], 'one confirmation asked')
+  t.ok(declinedLines.includes('ocultar ' + hiddenRef2), 'the review named the hide of post 3')
+  t.is(fs.readFileSync(hiddenFile, 'utf8'), hiddenBytes, 'hidden-posts.json is untouched')
+  blocked = await panel.get('/account/mod/api/blocked')
+  t.is(blocked.body.hides.length, 1)
+  t.ok(blocked.body.hides[0].claimedAt !== null, 'the hide is claimed by that pull')
+  const cancelHide = await panel.post('/account/mod/api/pending/' + hid2.body.hide.id + '/cancel', {})
+  t.is(cancelHide.status, 200)
+  t.is(cancelHide.body.change, null)
+  t.alike([cancelHide.body.hide.op, cancelHide.body.hide.member, cancelHide.body.hide.seq], ['unhide', bob.key, 3], 'a claimed hide is compensated by an unhide')
+  blocked = await panel.get('/account/mod/api/blocked')
+  t.alike(blocked.body.hides.map((h) => [h.op, h.seq]), [['hide', 3], ['unhide', 3]], 'both rows pending')
+  // 'Ocultar' is for a post on the author's own diary only: a group
+  // message, a Feira listing, an account and a private message report are
+  // refused before the seeder is asked, and never reach a pull.
+  const signedReport = async (dev, method, signParams, body) => {
+    const b = browser(ORIGIN)
+    const start = await b.post('/account/report/start', { member: dev.key })
+    if (start.status !== 200) return start
+    const { signature } = await dev.web.request(method, { ...signParams, nonce: start.body.nonce })
+    return b.post('/account/report', { ...body, member: dev.key, nonce: start.body.nonce, signature })
+  }
+  const writerKey = hex(crypto.keyPair().publicKey)
+  const groupKey = hex(crypto.keyPair().publicKey)
+  const inGroup = await signedReport(alice, 'report.sign',
+    { target: bob.key, seq: 2, writer: writerKey, group: groupKey, reason: 'spam', text: 'no grupo', quote: 'mensagem' },
+    { target: bob.key, seq: 2, writer: writerKey, group: groupKey, reason: 'spam', text: 'no grupo', quote: 'mensagem' })
+  const listing = await signedReport(alice, 'report.sign',
+    { kind: 'listing', target: bob.key, seq: 2, reason: 'spam', text: 'golpe na feira', quote: 'bicicleta' },
+    { kind: 'listing', target: bob.key, seq: 2, reason: 'spam', text: 'golpe na feira', quote: 'bicicleta' })
+  const account = await report(ORIGIN, alice, { target: bob.key, reason: 'spam', text: 'conta inteira' })
+  const dm = await signedReport(alice, 'dm.reportSign',
+    { target: bob.key, reason: 'spam', text: '', quote: 'mensagem privada' },
+    { kind: 'dm', target: bob.key, reason: 'spam', text: '', quote: 'mensagem privada' })
+  const readsBeforeKinds = postReads.length
+  for (const [r, label] of [[inGroup, 'group'], [listing, 'listing'], [account, 'account'], [dm, 'dm']]) {
+    t.is(r.status, 200, label + ' report filed: ' + r.text)
+    const res = await panel.post('/account/mod/api/reports/' + r.body.id + '/decide', { decision: 'ocultar', note: '' })
+    t.alike([res.status, res.body], [400, { error: 'pedido-invalido' }], 'ocultar on the ' + label + ' report is refused')
+  }
+  t.is(postReads.length, readsBeforeKinds, 'the seeder is never asked for them')
+  t.alike((await panel.get('/account/mod/api/blocked')).body.hides.map((h) => [h.op, h.seq]), [['hide', 3], ['unhide', 3]], 'no hide queued for them')
+
+  // Unattended, the hide and its compensation are acked together: the post
+  // was never in the list, so no new list is signed.
+  const netZero = await applied('apply acks the cancelled hide')
+  t.ok(netZero.stdout.includes('não estava oculta ' + hiddenRef2 + '\n'), 'the review names post 3 as never hidden')
+  t.absent(/^ocultar /m.test(netZero.stdout), 'no post is hidden by this run')
+  t.ok(netZero.stdout.includes('aplicado: seq 5, 1 chaves bloqueadas, 1 publicações ocultas (lista seq 1)\n'), 'acked under the same list seq 1: ' + netZero.stdout)
+  t.is(fs.readFileSync(hiddenFile, 'utf8'), hiddenBytes, 'hidden-posts.json is byte for byte the same')
+  t.alike(seederHidden(), localHidden, 'the seeder keeps hidden list seq 1')
+  t.is(seeder.stats().blocklistSeq, 5, 'the blocklist stays at seq 5')
+  t.ok(await seeder.postBlock(bob.key, 3), 'post 3 is still served')
+  t.is(await seeder.postBlock(bob.key, 2), null, 'post 2 stays hidden')
+  blocked = await panel.get('/account/mod/api/blocked')
+  t.alike(blocked.body.pending, [], 'Pendentes is empty')
+  t.alike(blocked.body.hides, [], 'both hide ids acked')
+  t.is((await panel.get('/account/mod/api/me')).body.pending, 0)
+  // A pull that asks for hides finds none: the refused decisions never
+  // queued one.
+  const operator = modCommands.loadModerator(modDir, association)
+  const pullCh = await fetch(ORIGIN + '/account/mod/api/challenge?moderator=' + moderator + '&op=pull')
+  const { nonce: pullNonce } = await pullCh.json()
+  const pullSig = signModRequest({ origin: ORIGIN, association, moderator, nonce: pullNonce, op: 'pull', body: canonicalBody('pull') }, operator.keyPair)
+  const lastPull = await fetch(ORIGIN + '/account/mod/api/pull', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ cert: operator.certificate, nonce: pullNonce, signature: pullSig, hides: true }) })
+  t.is(lastPull.status, 200)
+  const pulled = await lastPull.json()
+  t.alike([pulled.changes, pulled.hides], [[], []], 'nothing left to pull')
+  t.is(pulled.published.snapshot.seq, 5)
+
   // ---- negative: pulls not signed by the certified moderator ----
   const fresh = crypto.keyPair()
   const freshHex = hex(fresh.publicKey)
@@ -708,7 +913,7 @@ test('e2e: report, panel decision, mod apply, seeder enforcement, unblock and th
   t.is(status.body.linked, true)
   t.absent(status.text.includes('@'), 'account status carries no e-mail')
   t.absent(phoneNumbers.some((phone) => status.text.includes(phone) || status.text.includes(phone.slice(3))), 'account status carries no phone number')
-  for (const id of [r1.body.id, r2.body.id, r4.body.id, r5.body.id, own.body.id]) t.absent(status.text.includes(id), 'and no report')
+  for (const id of [r1.body.id, r2.body.id, r4.body.id, r5.body.id, own.body.id, rh1.body.id, rh2.body.id]) t.absent(status.text.includes(id), 'and no report')
   const serviceLog = logs.join('\n')
   t.ok(logs.length > 0, 'the service logged')
   t.absent(serviceLog.includes('@'), 'no e-mail in the service log')
