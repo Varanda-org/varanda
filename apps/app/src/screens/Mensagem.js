@@ -1042,7 +1042,9 @@ function MensagemThread ({ peer, initial, oldPage, isTop = true, onBack, onOpenM
 
   // A locked thread draws no list, and the render restarts the open's clock at
   // the first list it draws, so the deadline starts there too: an unlock after
-  // 2.5 s would otherwise find no timer left to lift the cover.
+  // 2.5 s would otherwise find no timer left to lift the cover. A thread
+  // locked again before it lands keeps that clock, so the timer waits only
+  // for what is left of it.
   // The render reads the wall clock, which can still be a hair short of the
   // deadline when the timer fires: the cover would then wait for the next render.
   useEffect(() => {
@@ -1051,7 +1053,7 @@ function MensagemThread ({ peer, initial, oldPage, isTop = true, onBack, onOpenM
       if (openRun.current.placed) return
       openStartRef.current = Date.now() - OPEN_CURTAIN_MS
       setCurtainTick((n) => n + 1)
-    }, OPEN_CURTAIN_MS)
+    }, Math.max(0, OPEN_CURTAIN_MS - (Date.now() - openStartRef.current)))
     return () => clearTimeout(curtainTimer)
   }, [curtainScope, ready])
 

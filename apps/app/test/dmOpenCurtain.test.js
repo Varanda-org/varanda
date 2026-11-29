@@ -250,8 +250,8 @@ test('the deadline timer starts with the first render that draws the thread', as
   const deps = src.indexOf('  }, [curtainScope, ready])', start)
   t.ok(start > 0 && deps > start, 'one timer effect per open, armed once the thread is unlocked')
   const effect = src.slice(start, src.indexOf('\n', deps) + 1)
-  const run = (ready) => {
-    const openStartRef = { current: 1 }
+  const run = (ready, openStart = 5000) => {
+    const openStartRef = { current: openStart }
     const openRun = { current: { placed: false } }
     let delay = null
     let fired = null
@@ -285,4 +285,6 @@ test('the deadline timer starts with the first render that draws the thread', as
   t.is(open.ticks, 1, 'a placed open is not rendered again')
   open.cleanup()
   t.alike(open.cleared, [9], 'the deadline timer is cleared with the open')
+  t.is(run(true, 5000 - 1000).delay, OPEN_CURTAIN_MS - 1000, 'a thread unlocked again mid-open waits only for what is left of the deadline')
+  t.is(run(true, 1).delay, 0, 'a deadline already past fires at once')
 })
