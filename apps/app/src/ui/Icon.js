@@ -1,9 +1,11 @@
 // The app's icons: Feather glyphs from @expo/vector-icons under Portuguese
-// names. The mock draws the active tab with a thicker stroke (2.3); a font
-// glyph has one fixed weight, so the colour carries the active state instead.
+// names. Drawn shapes cover filled marks and glyphs that font lacks, so the
+// app loads one icon font. The mock draws the active tab with a thicker
+// stroke (2.3); a font glyph has one fixed weight, so the colour carries the
+// active state instead.
 
 import Feather from '@expo/vector-icons/Feather'
-import Ionicons from '@expo/vector-icons/Ionicons'
+import Svg, { Path, Polygon } from 'react-native-svg'
 import { View } from 'react-native'
 import { useTheme } from './ThemeProvider'
 
@@ -87,11 +89,70 @@ const GLYPHS = {
   sair: 'log-out'
 }
 
-// Feather's archive reads as a storage box. Clothing and furniture use
-// Ionicons outlines (the set already loaded for the filled heart).
-const ION_GLYPHS = {
-  cat_roupa: 'shirt-outline',
-  cat_moveis: 'bed-outline'
+// Feather icon geometry, MIT licensed (Copyright (c) 2013-2017 Cole Bemis),
+// the same set the app already ships as a font.
+const FEATHER_HEART = 'M20.84 4.61a5.5 5.5 0 0 0-7.78 0L12 5.67l-1.06-1.06a5.5 5.5 0 0 0-7.78 7.78l1.06 1.06L12 21.23l7.78-7.78 1.06-1.06a5.5 5.5 0 0 0 0-7.78z'
+const FEATHER_STAR = '12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2'
+
+function filledHeart ({ size, tint, style }) {
+  return (
+    <Svg width={size} height={size} viewBox='0 0 24 24' style={style}>
+      <Path d={FEATHER_HEART} fill={tint} stroke={tint} strokeWidth={2} strokeLinejoin='round' />
+    </Svg>
+  )
+}
+
+function filledStar ({ size, tint, style }) {
+  return (
+    <Svg width={size} height={size} viewBox='0 0 24 24' style={style}>
+      <Polygon points={FEATHER_STAR} fill={tint} stroke={tint} strokeWidth={2} strokeLinejoin='round' />
+    </Svg>
+  )
+}
+
+// Feather's archive reads as a storage box, and Feather has no shirt.
+// Outlines on its grid sit beside the font glyphs at the same stroke weight.
+function shirt ({ size, tint, style }) {
+  return (
+    <Svg width={size} height={size} viewBox='0 0 24 24' style={style}>
+      <Path
+        d='M9 4 C10 7 14 7 15 4 L22 8 L19.5 12.5 L16 11 V22 H8 V11 L4.5 12.5 L2 8 Z'
+        fill='none'
+        stroke={tint}
+        strokeWidth={2}
+        strokeLinecap='round'
+        strokeLinejoin='round'
+      />
+    </Svg>
+  )
+}
+
+function bed ({ size, tint, style }) {
+  return (
+    <Svg width={size} height={size} viewBox='0 0 24 24' style={style}>
+      <Path
+        d='M3 5 V19 M3 16 H21 V19 M3 11 H18 A3 3 0 0 1 21 14 V16'
+        fill='none'
+        stroke={tint}
+        strokeWidth={2}
+        strokeLinecap='round'
+        strokeLinejoin='round'
+      />
+      <Path
+        d='M6 11 V10 A2 2 0 0 1 8 8 H10 A2 2 0 0 1 12 10 V11'
+        fill='none'
+        stroke={tint}
+        strokeWidth={2}
+        strokeLinecap='round'
+        strokeLinejoin='round'
+      />
+    </Svg>
+  )
+}
+
+const SVG_GLYPHS = {
+  cat_roupa: shirt,
+  cat_moveis: bed
 }
 
 // lineHeight = size: the glyph's box is exactly `size` tall (on the web the
@@ -154,25 +215,23 @@ export function Icon ({ name, size = 24, color, style, filled }) {
       </View>
     )
   }
-  // Feather has outline glyphs only: a liked heart is the solid Ionicons one.
+  // Feather has outline glyphs only: a liked heart fills that same outline.
   if (name === 'coracao' && filled) {
-    return <Ionicons name='heart' size={size} color={tint} style={[{ lineHeight: size }, style]} />
+    return filledHeart({ size, tint, style })
   }
   // Same for a chosen rating star: solid against Feather's outline, so the
   // choice shows by shape and not only by colour.
   if (name === 'estrela' && filled) {
-    return <Ionicons name='star' size={size} color={tint} style={[{ lineHeight: size }, style]} />
+    return filledStar({ size, tint, style })
   }
-  if (ION_GLYPHS[name]) {
-    return <Ionicons name={ION_GLYPHS[name]} size={size} color={tint} style={[{ lineHeight: size }, style]} />
+  if (SVG_GLYPHS[name]) {
+    return SVG_GLYPHS[name]({ size, tint, style })
   }
   return <Feather name={GLYPHS[name] || name} size={size} color={tint} style={[{ lineHeight: size }, style]} />
 }
 
-// Loads the icon fonts; resolves even when loading fails (glyphs then show
+// Loads the icon font; resolves even when loading fails (glyphs then show
 // as blanks rather than crashing the app).
 export async function loadIcons () {
-  // Apart: a Feather failure must not skip the Ionicons heart.
   try { await Feather.loadFont() } catch {}
-  try { await Ionicons.loadFont() } catch {}
 }
