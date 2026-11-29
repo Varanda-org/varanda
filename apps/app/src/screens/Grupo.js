@@ -1717,7 +1717,13 @@ function GrupoScreen ({ group, onBack, onOpenCommunity, onOpenMember, onMessage,
     shownBeforePlanRef.current = false
     if (curtainLatchRef.current) shownBeforePlanRef.current = true
     openStartRef.current = Date.now()
-    const curtainTimer = setTimeout(() => setCurtainTick((n) => n + 1), OPEN_CURTAIN_MS)
+    // The render reads the wall clock, which can still be a hair short of the
+    // deadline when the timer fires: the cover would then wait for the next render.
+    const curtainTimer = setTimeout(() => {
+      if (openRun.current.placed) return
+      openStartRef.current = Date.now() - OPEN_CURTAIN_MS
+      setCurtainTick((n) => n + 1)
+    }, OPEN_CURTAIN_MS)
     return () => {
       clearTimeout(openTimer.current)
       clearTimeout(quoteTimer.current)
@@ -2795,7 +2801,9 @@ function GrupoScreen ({ group, onBack, onOpenCommunity, onOpenMember, onMessage,
               }}
             >
               <View style={styles.chatArea}>
-                <View style={styles.chatArea} accessibilityElementsHidden={covered ? true : undefined} importantForAccessibility={covered ? 'no-hide-descendants' : undefined} aria-hidden={covered ? true : undefined}>
+                {/* Never flattened: a flattened wrapper that gains or loses these props
+                    would move the list's native view at the moment it is uncovered. */}
+                <View style={styles.chatArea} collapsable={false} accessibilityElementsHidden={covered ? true : undefined} importantForAccessibility={covered ? 'no-hide-descendants' : undefined} aria-hidden={covered ? true : undefined}>
                   <GroupChatList
                     perfId='grupo'
                     listRef={listRef}

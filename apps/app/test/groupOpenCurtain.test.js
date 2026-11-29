@@ -174,6 +174,7 @@ test('a new open drops the previous list and the scope effect keeps this render\
     const cleared = []
     let ticks = 0
     let cleanup
+    const openRun = { current: null }
     runInNewContext(effect, {
       clearKeyboardTimers () {},
       keyboardTimers: { current: [] },
@@ -184,7 +185,7 @@ test('a new open drops the previous list and the scope effect keeps this render\
       setShowJump () {},
       setFlashKey () {},
       setQuoteToast () {},
-      openRun: { current: null },
+      openRun,
       cursorRef: { current: 'a' },
       viewableRef: { current: ['a'] },
       setPlaced () {},
@@ -206,7 +207,7 @@ test('a new open drops the previous list and the scope effect keeps this render\
       asPage: { key: 'p' },
       useEffect: (fn) => { cleanup = fn() }
     })
-    return { shown: shownBeforePlanRef.current, openStart: openStartRef.current, delay, fired, cleared, get ticks () { return ticks }, cleanup }
+    return { shown: shownBeforePlanRef.current, openStart: openStartRef.current, delay, fired, cleared, get ticks () { return ticks }, get openStartNow () { return openStartRef.current }, openRun, cleanup }
   }
   const kept = run(true)
   t.ok(kept.shown, 'the effect puts back a latch this render took')
@@ -214,6 +215,10 @@ test('a new open drops the previous list and the scope effect keeps this render\
   t.is(kept.delay, OPEN_CURTAIN_MS)
   kept.fired()
   t.is(kept.ticks, 1, 'the deadline forces one re-render')
+  t.is(kept.openStartNow, 5000 - OPEN_CURTAIN_MS, 'the deadline counts as reached even if the clock reads a hair early')
+  kept.openRun.current.placed = true
+  kept.fired()
+  t.is(kept.ticks, 1, 'a placed open is not rendered again')
   kept.cleanup()
   t.ok(kept.cleared.includes(9), 'the deadline timer is cleared with the open')
   t.absent(run(false).shown, 'a render that did not latch stays uncovered')
