@@ -24,8 +24,8 @@ const denied = new Set()
 // has, nothing of a stranger may be kept: a blocked author is not denied yet.
 let blocksKnown = false
 // Whether a stored block list (saved by an earlier run of this identity) was
-// adopted since the last wipe. It lets a copy already on disk be read, never
-// a stranger's photo be written: only blocksKnown does that.
+// adopted since the last wipe. It lets a copy or peek file already on disk be
+// read, never a stranger's photo be written: only blocksKnown does that.
 let blocksSeeded = false
 // Bumped by every wipe only (an identity may have changed), unlike the cache
 // generation, which every purge bumps, the deny of a list read included.
@@ -49,6 +49,7 @@ export function setAllowedAuthors (keys) {
   }
   const set = keySet(keys)
   if (set !== null) allowed = set
+  notePeekKeepOpen()
 }
 
 // -> false for a dropped author; else true while no complete set is known,
@@ -72,6 +73,7 @@ export function wipeEpoch () {
 export function noteBlocksKnown (since) {
   if (since !== wipes) return
   blocksKnown = true
+  notePeekKeepOpen()
 }
 
 // -> whether a photo of `key` may go to the peek kinds: only once the blocks
@@ -81,6 +83,35 @@ export function peekKeepAllowed (key) {
   if (typeof key !== 'string' || !blocksKnown || allowed === null) return false
   const k = key.toLowerCase()
   return !denied.has(k) && !allowed.has(k)
+}
+
+// -> whether peekKeepAllowed refuses `key` only because the gate is not
+// known yet: the blocks not known in this run or the allowed set unknown,
+// with nothing that already says no (a denied or followed author).
+export function peekKeepPending (key) {
+  if (typeof key !== 'string') return false
+  const k = key.toLowerCase()
+  if (denied.has(k) || (allowed !== null && allowed.has(k))) return false
+  return !blocksKnown || allowed === null
+}
+
+const peekOpenListeners = new Set()
+
+// fn: called each time the blocks and the allowed set are both known after
+// noteBlocksKnown, setAllowedAuthors or keepOnlyAuthors, so a peek photo held
+// while peekKeepPending may now be written. -> a function that unsubscribes.
+export function onPeekKeepOpen (fn) {
+  if (typeof fn !== 'function') return () => {}
+  const own = (...a) => fn(...a)
+  peekOpenListeners.add(own)
+  return () => { peekOpenListeners.delete(own) }
+}
+
+function notePeekKeepOpen () {
+  if (!blocksKnown || allowed === null) return
+  for (const fn of [...peekOpenListeners]) {
+    try { fn() } catch {}
+  }
 }
 
 // Called once a stored block list was adopted (its keys denied through
@@ -114,6 +145,15 @@ export function followedAuthor (key) {
 export function copyReadAllowed (key) {
   if (typeof key !== 'string' || (!blocksKnown && !blocksSeeded)) return false
   return !denied.has(key.toLowerCase())
+}
+
+// -> whether a peek-kind photo of `key` already on disk may be read, on
+// copyReadAllowed's rule, so a reopened Espiadinha draws its saved rows
+// before block.list answers. No allowed set is needed: a peek file only
+// answers for a persist 'peek' entry (media/keptLoad.js storeKindOf).
+// Writing one still needs peekKeepAllowed.
+export function peekReadAllowed (key) {
+  return copyReadAllowed(key)
 }
 
 // -> whether a private group picture by `author` may be kept: once this
@@ -191,6 +231,7 @@ export function keepOnlyAuthors (keys) {
   const set = keySet(keys)
   if (set !== null) allowed = set
   forward('keepOnlyAuthors', keys)
+  notePeekKeepOpen()
 }
 
 // -> the keys of `next` (a Set) that `prev` lacks.

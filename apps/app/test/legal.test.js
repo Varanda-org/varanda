@@ -7,9 +7,9 @@ const load = () => import('../src/legal.js')
 
 test('legal: version, date and review note', async (t) => {
   const { LEGAL_VERSION, LEGAL_DATE, REVIEW_NOTE } = await load()
-  t.is(LEGAL_VERSION, 116)
-  t.is(LEGAL_DATE, '27/11/2026')
-  t.is(REVIEW_NOTE, 'Versão 116, sujeita a revisão jurídica. Não é parecer jurídico.')
+  t.is(LEGAL_VERSION, 117)
+  t.is(LEGAL_DATE, '28/11/2026')
+  t.is(REVIEW_NOTE, 'Versão 117, sujeita a revisão jurídica. Não é parecer jurídico.')
 })
 
 test('legal: version 112 lists the native social and invite phrases', async (t) => {
@@ -40,6 +40,28 @@ test('legal: version 111 describes muting a person and what the seen block keeps
     'nas vagas que os bloqueios deixam livres entre essas 128 mudanças',
     'o navegador guarda uma cópia dessas chaves para silenciar os avisos push dessas pessoas. A pessoa silenciada não recebe nem vê nada sobre isso.'
   ]) t.ok(privacy.includes(statement), 'Privacidade: ' + statement)
+})
+
+test('legal: version 117 says the node keeps peeked diaries for up to 7 days while unlocked', async (t) => {
+  const { TERMS, PRIVACY, LEGAL_VERSION, LEGAL_DATE } = await load()
+  t.is(LEGAL_VERSION, 117)
+  t.is(LEGAL_DATE, '28/11/2026')
+  const privacy = PRIVACY.sections.flatMap((s) => s.paragraphs).join(' ')
+  const terms = TERMS.sections.flatMap((s) => s.paragraphs).join(' ')
+  const count = (text, part) => text.split(part).length - 1
+  t.ok(privacy.includes('Na memória do nó, a lista que você rola vale por até 5 minutos.'), 'Privacidade: the 5-minute list')
+  // The Espiadinha cache, the page diary, retention and sharing must all say the same.
+  for (const statement of [
+    'O nó também guarda no aparelho, por até 7 dias, as publicações, o perfil e o @nome já conferidos dos diários que a Espiadinha espiou, com limite de 64 diários e 4 MiB, para não baixar de novo um diário que não mudou.',
+    'Ele só usa e atualiza essa cópia com a sessão desbloqueada (com a sessão bloqueada, só apaga uma cópia vencida), e ela não é compartilhada nem anunciada.',
+    'A cópia é apagada ao Sair, ao Recomeçar, ao bloquear a sessão, ao trocar de conta ou de instalação e quando você bloqueia alguém.',
+    'Se o app fechar sem bloquear a sessão, ela continua no aparelho até vencer ou até um desses momentos.'
+  ]) t.is(count(privacy, statement), 4, 'Privacidade, 4 places: ' + statement)
+  t.absent(privacy.toLowerCase().includes('enquanto a sessão está desbloqueada, o nó guarda'), 'Privacidade: no promise that it is kept only while unlocked')
+  t.absent(privacy.includes('No nó, a cópia guardada vale por até 5 minutos.'), 'Privacidade: the 5-minute node copy is gone')
+  t.absent(terms.includes('No nó, a cópia guardada vale por até 5 minutos.'), 'Termos: the 5-minute node copy is gone')
+  t.absent(privacy.includes('\u2014'), 'Privacidade: no em dash')
+  t.absent(terms.includes('\u2014'), 'Termos: no em dash')
 })
 
 test('legal: version 116 names Bunny as the CDN edge, still off, and what it keeps', async (t) => {
@@ -712,7 +734,7 @@ test('legal: group images describe visibility, encryption and retention', async 
 test('legal: published text is pinned to its acceptance version', async (t) => {
   const { LEGAL_VERSION, TERMS, PRIVACY } = await load()
   const digest = createHash('sha256').update(JSON.stringify({ LEGAL_VERSION, TERMS, PRIVACY })).digest('hex')
-  t.is(digest, 'cba08e02c4dccabe0c461a4c1aadf5504e7599f4b724d6189b114ba0a086f7b7', 'o texto mudou: suba LEGAL_VERSION (e TERMS_VERSION em @varanda/core lib/terms.js) e atualize este digest')
+  t.is(digest, 'ae2fcd8f9706436ddd8880e3291ff9210d9ca74ca3ae87e5cc58d5a0d7d48cb0', 'o texto mudou: suba LEGAL_VERSION (e TERMS_VERSION em @varanda/core lib/terms.js) e atualize este digest')
 })
 
 test('legal: version 41 describes group and conversation reactions and chat formatting', async (t) => {
