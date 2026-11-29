@@ -19,7 +19,7 @@ test('chat lists use row skeletons for the first load', (t) => {
     t.ok(src.includes('[0, 1, 2].map((key) => <SkeletonRow key={key} />)'), 'a list of placeholders')
     t.absent(/<Spinner\b|<Skeleton\s/.test(src), 'no bare spinner or post placeholder')
   }
-  t.ok(/if \(!loaded\) footer = <View>.*<SkeletonRow/.test(conversations))
+  t.ok(/if \(listSkeleton\(\{ loaded, count: data\.length \}\)\) footer = <View>.*<SkeletonRow/.test(conversations), 'skeleton only while the list is empty')
   t.ok(/else if \(!loaded\) empty = <View>.*<SkeletonRow/.test(messages))
   t.ok(/else if \(!list.loaded\) \{\s+empty = <View>.*<SkeletonRow/.test(communities))
   t.ok(/else if \(info === null\) \{\s+body = <View>.*<SkeletonRow/.test(community))
