@@ -34,7 +34,7 @@ import { displayText } from '@varanda/rpc'
 import { perfMarks, useNode } from '../node'
 import { useNames } from '../names'
 import { readBlockedPeek, useBlocks } from '../blocksProvider'
-import { pinnedContentStyle } from '../profileBar'
+import { newItemsPillTop, pinnedContentStyle } from '../profileBar'
 import { BLOCK_TEXTS } from '../memberBlocks'
 import { MUTE_TEXTS } from '../memberMutes'
 import { useMutes } from '../mutesProvider'
@@ -1673,7 +1673,7 @@ function MembroList ({ entry, ownKey, onBack, onFollowsChanged, onMessage, onRep
           onScrollFrame={bar.handleScrollFrame}
           onDragState={bar.handleDragState}
           listRef={listRef}
-          newItemsTop={bar.interactive ? insets.top + BAR + (bar.pinned && segmentedHeight !== null ? segmentedHeight : 0) + 8 : undefined}
+          newItemsTop={newItemsPillTop(insets.top, BAR, bar.interactive, bar.pinned && segmentedHeight !== null ? segmentedHeight : 0)}
           newItems={{ label: 'ver novidades', visible: !depo && posts.newer > 0, onPress: showNewerPosts }}
         />
         <ProfileBar bar={bar} topInset={insets.top} title={displayText(who.title)} onBack={onBack} tabs={<Segmented options={tabs} selected={shownTab} onSelect={selectPinnedTab} />} />

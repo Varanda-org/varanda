@@ -163,3 +163,17 @@ test('NoteBar preserves a caller inset, close label and hit slop', (t) => {
     t.ok(styleOf(button).minHeight >= 44)
   }
 })
+
+test('NoteBar places a trailing control after the text and before close, and adds nothing without it', (t) => {
+  const render = load()
+  const help = { type: 'HelpButton', props: { accessibilityLabel: 'Ajuda' } }
+  const row = render({ text: 'Sincronização pausada nos dados móveis', trailing: help, onClose () {} })
+  const kids = row.props.children.filter((child) => child && typeof child === 'object')
+  const at = kids.indexOf(help)
+  t.ok(at > 0, 'trailing renders inside the row')
+  t.is(kids[at - 1].props.style.flex, 1, 'after the text block')
+  t.is(kids[at + 1].props.accessibilityLabel, 'Fechar', 'before the close button')
+  const plain = render({ text: 'Sem internet' })
+  t.absent(nodes(plain).some((node) => node.type === 'HelpButton'))
+  t.is(plain.props.children.filter((child) => child && typeof child === 'object').length, 1)
+})

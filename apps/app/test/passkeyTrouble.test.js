@@ -264,7 +264,7 @@ test('the onboarding link step is restyled in setup only', async (t) => {
     '<Btn label={HANDLE_LABEL} onPress={doLink} pending={busy} disabled={linkDisabled} />',
     '<Label>conta</Label>',
     '<Card>\n      {setup ? null : <Label>conta</Label>}',
-    "<Btn label={LINK_LABEL} secondary onPress={() => { setError(''); setFormOpen(true) }} {...big} />",
+    "<Btn label={LINK_LABEL} secondary onPress={() => { setError(''); setNameError(''); setFormOpen(true) }} {...big} />",
     ': <Body>{CLOSED_TEXT}</Body>'
   ]) {
     t.ok(card.includes(kept), 'Ajustes keeps ' + kept)

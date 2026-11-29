@@ -83,6 +83,8 @@ const { pageState, signRoster, signAccept, signOffer, signOrigin, signClose, sig
 const { pageLifecycle, cutEntries, originOf, latestDelegate } = require('./page-lifecycle')
 const { signPage, canonicalOp, opHash: pageOpHash, ACTIONS: PAGE_STATEMENTS } = require('./page-proof')
 const { signTerms } = require('./terms')
+const { signReport } = require('./report')
+const { isDiaryOfSigner } = require('./diary-signer')
 const { signActorBox } = require('./page-secrets')
 const groupCrypto = require('./group-crypto')
 const devices = require('./devices')
@@ -98,6 +100,8 @@ const POLL_WEB_ONLY = 'enquete disponível só na versão web'
 const EVENT_WEB_ONLY = 'evento disponível só na versão web'
 const PROFILE_PHOTO_WEB_ONLY = 'perfil com foto: mude o nome e a bio na versão web ou tire a foto'
 const BAD_USERNAME_RECORD = 'registro de nome inválido'
+const SELF_REPORT = 'não é possível denunciar a própria chave'
+const BAD_REPORT = 'denúncia inválida'
 const OLD_USERNAME_RECORD = 'registro de nome antigo'
 const USERNAME_RECORD_KEYS = ['type', 'username', 'member', 'date', 'association', 'issuer', 'issuerDate', 'issuerSignature', 'signature']
 const NO_LOCAL_DATA = 'sem dados locais para este diário'
@@ -1622,6 +1626,29 @@ async function dmSigner (ctx) {
   return withIdentity(ctx, ({ diary, ownHex }) => {
     const { publicKey, secretKey } = diary.keyPair
     return { diary: ownHex, keyPair: { publicKey: b4a.from(publicKey), secretKey: b4a.from(secretKey) } }
+  })
+}
+
+// report.sign for a post or account report (docs/rpc.md 5.20), v1 only. The
+// diary key is the hash of the signer's manifest, not the signer, so the
+// result names the signer too and the service checks isDiaryOfSigner.
+// Nothing is appended; the secret key is used in place, never copied.
+// -> { signature: hex128, signer: hex64 }.
+async function reportSign (ctx, { nonce, target, seq, reason, text, quote }) {
+  return withIdentity(ctx, ({ diary, ownHex, association }) => {
+    if (target === ownHex) throw new UsageError(SELF_REPORT)
+    if (!(diary.keyPair && diary.keyPair.secretKey)) throw new Error('o diário não tem a chave de assinatura')
+    const signer = hex(diary.keyPair.publicKey)
+    if (!isDiaryOfSigner(ownHex, signer)) throw new Error('a chave do diário não corresponde ao assinante')
+    const fields = { nonce, member: ownHex, association, target, seq: seq === undefined ? null : seq, reason, text, quote }
+    try {
+      return { signature: signReport(fields, diary.keyPair), signer }
+    } catch (err) {
+      // A shape the RPC layer lets through but the statement refuses (a
+      // control character or a lone surrogate in text or quote).
+      if (err instanceof TypeError) throw new UsageError(BAD_REPORT)
+      throw err
+    }
   })
 }
 
@@ -5039,6 +5066,7 @@ module.exports = {
   dmKeyEnsure,
   dmLookup,
   dmSigner,
+  reportSign,
   dmActorBox,
   groupCreate,
   groupJoin,

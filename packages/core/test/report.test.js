@@ -28,6 +28,7 @@ const {
   reportPayload,
   signReport,
   verifyReport,
+  verifyReportBySigner,
   dmReportPayload,
   signDmReport,
   verifyDmReport,
@@ -38,6 +39,7 @@ const {
 const { MAX_TEXT, MAX_LOG_BLOCKS } = require('../lib/records')
 const { signAccountLink } = require('../lib/account-link')
 const cert = require('../lib/cert')
+const { diaryKeyOfSigner } = require('../lib/diary-signer')
 
 const coreRoot = path.join(__dirname, '..')
 
@@ -644,6 +646,71 @@ test('listing report shape: sign throws TypeError, verify answers malformed', (t
   t.is(checkListingFields({ ...POST, quote: '' }), null, 'an empty quote, as v1')
 })
 
+// A core node: the diary key is the manifest hash of the signer, not the
+// signer (docs/protocol.md section 1).
+const CORE_KP = crypto.keyPair(b4a.alloc(32, 0x22))
+const CORE_SIGNER = b4a.toString(CORE_KP.publicKey, 'hex')
+const CORE_MEMBER = b4a.toString(diaryKeyOfSigner(CORE_KP.publicKey), 'hex')
+const CORE_POST = { ...POST, member: CORE_MEMBER }
+const CORE_ACCOUNT = { ...ACCOUNT, member: CORE_MEMBER }
+
+test('verifyReportBySigner: a core diary report verifies under its signer', (t) => {
+  t.not(CORE_MEMBER, CORE_SIGNER, 'the diary key is not the signer')
+  for (const fields of [CORE_POST, CORE_ACCOUNT]) {
+    const signature = signReport(fields, CORE_KP)
+    t.alike(verifyReportBySigner(fields, signature, CORE_SIGNER), { ok: true })
+    t.alike(verifyReport(fields, signature), { ok: false, reason: 'bad-signature' }, 'member is not the signer')
+    t.is(b4a.toString(reportPayload(fields), 'utf8').split('\n')[0], PREFIX, 'the unchanged v1 statement')
+  }
+})
+
+test('verifyReportBySigner: wrong signer, signer as member, tampered field', (t) => {
+  const signature = signReport(CORE_POST, CORE_KP)
+  const other = b4a.toString(crypto.keyPair(b4a.alloc(32, 0x33)).publicKey, 'hex')
+  t.alike(verifyReportBySigner(CORE_POST, signature, other), { ok: false, reason: 'bad-signer' })
+  const selfSig = signReport({ ...CORE_POST, member: CORE_SIGNER }, CORE_KP)
+  t.alike(verifyReportBySigner({ ...CORE_POST, member: CORE_SIGNER }, selfSig, CORE_SIGNER), { ok: false, reason: 'bad-signer' }, 'signer === member')
+  for (const [key, value] of [['nonce', 'S'.repeat(43)], ['association', 'aa'.repeat(32)], ['target', 'bb'.repeat(32)], ['seq', 8], ['reason', 'spam'], ['text', 'outro texto'], ['quote', 'linha 1']]) {
+    t.alike(verifyReportBySigner({ ...CORE_POST, [key]: value }, signature, CORE_SIGNER), { ok: false, reason: 'bad-signature' }, 'tampered ' + key)
+  }
+  const flipped = (signature[0] === '0' ? '1' : '0') + signature.slice(1)
+  t.alike(verifyReportBySigner(CORE_POST, flipped, CORE_SIGNER), { ok: false, reason: 'bad-signature' }, 'tampered signature')
+})
+
+test('verifyReportBySigner: a browser signature (member is the signer) is bad-signer', (t) => {
+  const signature = signReport(POST, MEMBER_KP)
+  t.alike(verifyReport(POST, signature), { ok: true })
+  t.alike(verifyReportBySigner(POST, signature, MEMBER), { ok: false, reason: 'bad-signer' })
+})
+
+test('verifyReportBySigner: malformed input, v1 only, never throws', (t) => {
+  const signature = signReport(CORE_POST, CORE_KP)
+  const malformed = { ok: false, reason: 'malformed' }
+  for (const signer of [undefined, null, 1, '', 'zz', CORE_SIGNER.toUpperCase(), CORE_SIGNER.slice(2), CORE_SIGNER + '00', CORE_KP.publicKey]) {
+    t.alike(verifyReportBySigner(CORE_POST, signature, signer), malformed, 'signer ' + String(signer).slice(0, 8))
+  }
+  for (const sig of [undefined, null, 1, '', signature.toUpperCase(), signature.slice(2), signature + '00']) {
+    t.alike(verifyReportBySigner(CORE_POST, sig, CORE_SIGNER), malformed, 'signature ' + String(sig).slice(0, 8))
+  }
+  for (const fields of [undefined, null, 'x', [], { ...CORE_POST, member: 'zz' }, { ...CORE_POST, target: CORE_MEMBER }, { ...CORE_POST, seq: 0 }, { ...CORE_POST, reason: 'nope' }, { ...CORE_ACCOUNT, quote: 'x' }, { ...CORE_POST, text: 'a' + RLO }]) {
+    t.alike(verifyReportBySigner(fields, signature, CORE_SIGNER), malformed)
+  }
+  const groupFields = { ...CORE_POST, writer: WRITER, group: GROUP }
+  const groupSig = signReport(groupFields, CORE_KP)
+  t.alike(verifyReportBySigner(groupFields, groupSig, CORE_SIGNER), malformed, 'writer and group')
+  t.alike(verifyReportBySigner({ ...CORE_POST, writer: WRITER }, signature, CORE_SIGNER), malformed, 'writer alone')
+  t.alike(verifyReportBySigner({ ...CORE_POST, group: GROUP }, signature, CORE_SIGNER), malformed, 'group alone')
+  t.alike(verifyReportBySigner({ ...CORE_POST, writer: '' }, signature, CORE_SIGNER), malformed, 'an empty writer')
+  t.alike(verifyReportBySigner({ ...CORE_POST, anexo: 'ab'.repeat(32) }, signature, CORE_SIGNER), malformed, 'anexo')
+  const hostile = new Proxy({}, { getPrototypeOf () { throw new Error('boom') } })
+  t.alike(verifyReportBySigner(hostile, signature, CORE_SIGNER), malformed, 'a throwing proxy')
+  const getter = { ...CORE_POST }
+  let reads = 0
+  Object.defineProperty(getter, 'member', { get: () => (reads++ === 0 ? CORE_MEMBER : MEMBER), enumerable: true })
+  t.alike(verifyReportBySigner(getter, signature, CORE_SIGNER), { ok: true }, 'a getter is read once')
+  t.is(reads, 1)
+})
+
 test('the module is pure: no fs, no network, no cert.js', (t) => {
   const code = [
     "const Module = require('node:module')",
@@ -657,7 +724,7 @@ test('the module is pure: no fs, no network, no cert.js', (t) => {
   t.is(r.status, 0, r.stderr)
   const { asked, cached } = JSON.parse(r.stdout)
   const own = asked.filter(([, parent]) => parent === path.join(coreRoot, 'lib', 'report.js')).map(([id]) => id)
-  t.alike(own.sort(), ['./records', './safe', 'b4a', 'hypercore-crypto'], 'own requires')
+  t.alike(own.sort(), ['./diary-signer', './records', './safe', 'b4a', 'hypercore-crypto'], 'own requires')
   const all = asked.map(([id]) => id)
   for (const id of ['node:fs', 'net', 'node:net', 'http', 'node:http', 'https', 'node:https', 'tls', 'node:tls', 'dgram', 'node:dgram', '#fs', '#path']) {
     t.absent(all.includes(id), 'not required: ' + id)

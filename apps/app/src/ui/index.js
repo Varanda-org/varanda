@@ -3,13 +3,14 @@
 // rendered by the screens through displayText (docs/rpc.md section 10).
 // Design: apps/site/artwork/app-design.md.
 
-import { cloneElement, isValidElement, useCallback, useContext, useEffect, useRef, useState } from 'react'
-import { ActivityIndicator, AppState, Pressable, ScrollView, StyleSheet, Text, TextInput, View } from 'react-native'
+import { cloneElement, isValidElement, useCallback, useContext, useEffect, useId, useRef, useState } from 'react'
+import { AccessibilityInfo, ActivityIndicator, AppState, Pressable, ScrollView, StyleSheet, Text, TextInput, View } from 'react-native'
 import { useSafeAreaInsets } from 'react-native-safe-area-context'
 import { displayText } from '@varanda/rpc'
 import { INCOMPLETE_MESSAGE, INCOMPLETE_PLAIN, OFF_MESSAGE, OFF_REFUSED_PLAIN } from '../devices'
 import { PRESSED_OPACITY } from '../pressMotion'
 import { startDayWake } from '../dayClock'
+import { createSpeakOnce } from '../speakOnce'
 import { Icon } from './Icon'
 import { ScreenVisible } from './screenVisible'
 import { createVisibleNow } from '../visibleNow'
@@ -106,7 +107,7 @@ export function useAction () {
 
 // Runs the latest `wake` at local midnight and when the app comes back to the
 // foreground (startDayWake in src/dayClock.js).
-function useDayWake (wake) {
+export function useDayWake (wake) {
   const latest = useRef(wake)
   latest.current = wake
   useEffect(() => startDayWake({
@@ -224,10 +225,25 @@ export function Mono ({ children }) {
   return <Text style={styles.mono} selectable>{children}</Text>
 }
 
-export function ErrorText ({ children }) {
+// Role alert is not spoken by VoiceOver when the text appears, so an error
+// that answers what the person just did (`announce`: a form's) is announced
+// when it appears. Only those: an error in a hidden tab or in a list row that
+// mounts again while scrolling must not speak. react-native-web's
+// announceForAccessibility does nothing, and a browser reads role="alert" by
+// itself. `quiet` is an error that follows each keystroke (a character count):
+// no alert, read only with its field.
+const speakError = createSpeakOnce((text) => AccessibilityInfo.announceForAccessibility(text))
+
+export function ErrorText ({ children, nativeID, announce, quiet }) {
   const styles = useStyles(makeStyles)
+  const spoken = announce && !quiet && typeof children === 'string' ? children : ''
+  const holder = useId()
+  useEffect(() => {
+    speakError(holder, spoken)
+    return () => speakError(holder, '')
+  }, [holder, spoken])
   if (!children) return null
-  return <Text style={styles.error} accessibilityRole='alert'>{children}</Text>
+  return <Text style={styles.error} accessibilityRole={quiet ? undefined : 'alert'} nativeID={nativeID}>{children}</Text>
 }
 
 export function Notice ({ children }) {
@@ -318,9 +334,13 @@ export function ConfirmStack ({ confirm, cancel }) {
 // Key, JSON and host fields are `mono`: no capitalisation or correction, and
 // the typed value in the monospace font (an empty field keeps its placeholder
 // in the normal one). Free text (name, bio) keeps the platform defaults.
-export function Field ({ label, value, onChangeText, multiline, maxLength, editable = true, placeholder, mono, lines = 4, onSubmitEditing, returnKeyType, inputProps, keyboardType, plain }) {
+// `error` is drawn under the field and tied to it: VoiceOver and TalkBack read
+// it as the field's hint, a browser through aria-describedby.
+export function Field ({ label, value, onChangeText, multiline, maxLength, editable = true, placeholder, mono, lines = 4, onSubmitEditing, returnKeyType, error, quietError, inputProps, keyboardType, plain }) {
   const styles = useStyles(makeStyles)
   const { colors } = useTheme()
+  const errorId = useId()
+  const errorText = typeof error === 'string' ? error : ''
   const [focused, setFocused] = useState(false)
   // Android sends no blur when a focused field is disabled, so the flag is
   // dropped here; otherwise re-enabling would light the line with no focus.
@@ -359,10 +379,14 @@ export function Field ({ label, value, onChangeText, multiline, maxLength, edita
         placeholder={placeholder}
         placeholderTextColor={colors.placeholder}
         accessibilityLabel={label || placeholder}
+        accessibilityHint={errorText || undefined}
+        aria-describedby={errorText ? errorId : undefined}
+        aria-invalid={errorText ? true : undefined}
         {...raw}
         {...submit}
         {...inputProps}
       />
+      {errorText ? <ErrorText nativeID={errorId} announce quiet={!!quietError}>{errorText}</ErrorText> : null}
     </View>
   )
 }

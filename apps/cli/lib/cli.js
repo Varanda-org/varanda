@@ -77,6 +77,7 @@ Comandos:
   page dm-list <página>      conversas da página neste aparelho, depois de buscar as novas
   page dm-read <página> <conversa>     lê a conversa; com --save <dir> grava as mídias recebidas (0600)
   page dm-reply <página> <conversa> <texto>  responde como a página (só texto)
+  report <motivo>            denuncia uma publicação (--to <chave>:<seq>) ou uma conta (--member) à moderação; motivo: spam, assedio, ilegal ou outro (--text)
   secrets key                chave X25519 deste servidor para os segredos (--out; imprime só a pública)
   secrets signing-key        chave Ed25519 de quem sela (--out; imprime só a pública)
   secrets seal               sela e assina as credenciais compartilhadas (--file, --recipients, --signing-key, --seq, --out)
@@ -89,7 +90,7 @@ Opções globais:
   --bootstrap <host:porta>   repetível (ou VARANDA_BOOTSTRAP, separado por vírgula)
   --dht-host <ip>            endereço local da DHT (ou VARANDA_DHT_HOST)
   --json                     saída JSON na última linha
-  page: VARANDA_ACCOUNT_ORIGIN ou --account-origin, origem https do serviço de conta
+  page e report: VARANDA_ACCOUNT_ORIGIN ou --account-origin, origem https do serviço de conta
 Opções dos comandos:
   --member --seeder --age-band --method --out --cert-file --name --bio --text
   --to --author --limit --before --once --timeout-ms --health-port --health-host --ws-port --ws-host
@@ -330,7 +331,7 @@ function parseArgs (argv, env = process.env, cwd = process.cwd()) {
     group: key(get('group'), 'chave do grupo inválida'),
     username: get('username'),
     files,
-    // Raw: only the page commands read it (commands/page.js accountOrigin).
+    // Raw: only the page and report commands read it (commands/page.js accountOrigin).
     accountOrigin: get('account-origin') ?? (env.VARANDA_ACCOUNT_ORIGIN === undefined ? null : env.VARANDA_ACCOUNT_ORIGIN),
     dhtHost,
     healthPort: port(get('health-port') ?? env.VARANDA_HEALTH_PORT ?? null, 'health-port'),

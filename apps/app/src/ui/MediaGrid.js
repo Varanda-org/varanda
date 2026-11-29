@@ -44,7 +44,7 @@ import { useHosted } from '../node'
 import { soundMuted, setSoundMuted, onSoundMute, SOUND_MUTE_LABEL, SOUND_UNMUTE_LABEL } from '../soundMute'
 import { Icon } from './Icon'
 import { MediaCarousel } from './MediaCarousel'
-import { MediaView, mediaHashDeps } from './MediaView'
+import { MediaDemandContext, MediaView, mediaHashDeps } from './MediaView'
 import { OPEN_GRACE_MS, VISIBILITY_MS, holdEmbeds, mostlyHidden } from '../embedLive'
 import { TabBarShown } from './tabBarShown'
 import { screenReaderOn } from './screenReader'
@@ -129,24 +129,27 @@ function Viewer ({ author, media, alt = null, index, onIndex, onClose, persist }
           <View style={styles.viewerBtn} />
         </View>
         <View style={styles.viewerBody}>
-          <MediaCarousel
-            author={author}
-            media={media}
-            alt={alt}
-            persist={persist}
-            index={index}
-            onIndex={onIndex}
-            fit='contain'
-            dark
-            showDots
-            showCounter={false}
-            showArrows={false}
-            claimTouch
-            zoomable
-            onDismiss={onClose}
-            frameStyle={styles.viewerFrame}
-            style={styles.viewerImage}
-          />
+          {/* Opened on purpose: the network hold does not apply here. */}
+          <MediaDemandContext.Provider value>
+            <MediaCarousel
+              author={author}
+              media={media}
+              alt={alt}
+              persist={persist}
+              index={index}
+              onIndex={onIndex}
+              fit='contain'
+              dark
+              showDots
+              showCounter={false}
+              showArrows={false}
+              claimTouch
+              zoomable
+              onDismiss={onClose}
+              frameStyle={styles.viewerFrame}
+              style={styles.viewerImage}
+            />
+          </MediaDemandContext.Provider>
           {index > 0
             ? (
               <Pressable accessibilityRole='button' accessibilityLabel='foto anterior' onPress={() => go(-1)} style={[styles.arrow, styles.arrowLeft]}>

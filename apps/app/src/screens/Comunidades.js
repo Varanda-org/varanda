@@ -479,9 +479,8 @@ export function NovaComunidade ({ visible, onClose, onCreated, onUncertain }) {
           onChangeText={setName}
           maxLength={NAME_MAX * 2}
           placeholder='Nome da comunidade'
+          error={[tooLong ? 'O nome pode ter até ' + NAME_MAX + ' caracteres.' : '', refused].filter((m) => m !== '').join(' ')}
         />
-        {tooLong ? <ErrorText>{'O nome pode ter até ' + NAME_MAX + ' caracteres.'}</ErrorText> : null}
-        <ErrorText>{refused}</ErrorText>
         <Choice
           label='Entrada'
           value={join}
