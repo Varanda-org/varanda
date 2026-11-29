@@ -63,9 +63,9 @@ test('feiraCompose: failed advance keeps errors visible beside the actions and a
   if (!failure) return
   t.absent(failure[1].includes('scrollTo'), 'a refusal keeps the current scroll position')
   t.ok(failure[1].includes('setField(problem.field)') && failure[1].includes('setError(problem.error)'))
-  t.ok(src.includes('{barError(error, field) !== \'\' ? <ErrorText>{error}</ErrorText> : null}'), 'an error with no field shows beside the actions')
+  t.ok(src.includes('{barError(error, field) !== \'\' ? <ErrorText announce>{error}</ErrorText> : null}'), 'an error with no field shows beside the actions')
   t.ok(src.includes("const errorOf = (name) => (field === name ? error : '')") && src.includes("error={errorOf('title')}"), 'the field keeps its inline error, tied to the input')
-  t.ok(src.includes("const fieldError = (name) => (errorOf(name) !== '' ? <ErrorText>{error}</ErrorText> : null)") && src.includes("{fieldError('cat')}"), 'a choice row keeps its error under it')
+  t.ok(src.includes("const fieldError = (name) => (errorOf(name) !== '' ? <ErrorText announce>{error}</ErrorText> : null)") && src.includes("{fieldError('cat')}"), 'a choice row keeps its error under it')
   t.ok(advance.includes('move(index + 1)'), 'success moves to the next step')
   const move = src.slice(src.indexOf('const move = (next) => {'), src.indexOf('const back = () => {'))
   t.ok(move.includes('scrollRef.current?.scrollTo({ y: 0, animated: false })'), 'a new step starts at the top')
@@ -624,7 +624,7 @@ test('feiraCompose: Anunciar and AnuncioEditar use the photo grid, a thin progre
   t.ok(create.includes("accessibilityRole='progressbar'") && create.includes('(index + 1) / STEPS.length'), 'progress bar from the step count')
   t.ok(/accessibilityRole='progressbar'[^>]*>\s+<ProgressBar value=\{\(index \+ 1\) \/ STEPS\.length\}/.test(create), 'the progressbar role wraps the shared ProgressBar')
   t.ok(create.indexOf('<View style={[styles.bar, { paddingBottom: keyboardOpen ? space.md : insets.bottom + space.md }]}>') > create.indexOf('</ScrollView>'), 'Continuar sits in a bar below the scroll')
-  t.ok(/<View style=\{\[styles\.bar, \{ paddingBottom: keyboardOpen \? space\.md : insets\.bottom \+ space\.md \}\]\}>\s+\{error !== '' \? <ErrorText>\{error\}<\/ErrorText> : null\}\s+<Btn label='Salvar' block onPress=\{save\}/.test(edit), 'Salvar is in the sticky bar, under the repeated error')
+  t.ok(/<View style=\{\[styles\.bar, \{ paddingBottom: keyboardOpen \? space\.md : insets\.bottom \+ space\.md \}\]\}>\s+\{error !== '' \? <ErrorText announce>\{error\}<\/ErrorText> : null\}\s+<Btn label='Salvar' block onPress=\{save\}/.test(edit), 'Salvar is in the sticky bar, under the repeated error')
   t.ok(edit.indexOf("label='Salvar'") > edit.indexOf('</ScrollView>'), 'Salvar sits below the scroll')
   t.is(edit.split("label='Salvar'").length, 2, 'one Salvar button')
   t.is(create.split("label='Publicar anúncio'").length, 2, 'one Publicar button')
@@ -660,7 +660,7 @@ test('feiraCompose: the error is repeated in the bottom bar, above its button', 
   for (const file of ['src/screens/Anunciar.js', 'src/screens/AnuncioEditar.js']) {
     const src = source(file)
     const bar = src.slice(src.indexOf('<View style={[styles.bar'), src.indexOf('</KeyboardForm>'))
-    const shown = file.endsWith('Anunciar.js') ? "{barError(error, field) !== '' ? <ErrorText>{error}</ErrorText> : null}" : "{error !== '' ? <ErrorText>{error}</ErrorText> : null}"
+    const shown = file.endsWith('Anunciar.js') ? "{barError(error, field) !== '' ? <ErrorText announce>{error}</ErrorText> : null}" : "{error !== '' ? <ErrorText announce>{error}</ErrorText> : null}"
     const line = bar.indexOf(shown)
     t.ok(line >= 0 && line < bar.indexOf('<Btn'), file + ': the error shows beside the action even when its field is scrolled away')
   }

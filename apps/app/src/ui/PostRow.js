@@ -819,6 +819,8 @@ function PostRowView ({
           {quoteNode || (!videoAbove && previewNode) || Array.isArray(poll) || (event && typeof event === 'object')
             ? (
               <View style={styles.cards}>
+                {/* A lifted quote keeps its place, before the post's own card. */}
+                {quoteOut ? quoteNode : null}
                 {quoteNode && !quoteOut
                   ? (
                     <Pressable accessible={false} tabIndex={-1} onPress={openTap} disabled={!open}>
@@ -829,7 +831,6 @@ function PostRowView ({
                     )
                   : null}
                 {videoAbove ? null : previewNode}
-                {quoteOut ? quoteNode : null}
                 {Array.isArray(poll) ? <PollCard author={author} seq={seq} poll={poll} /> : null}
                 {!Array.isArray(poll) && event && typeof event === 'object' ? <EventCard author={author} seq={seq} event={event} /> : null}
               </View>

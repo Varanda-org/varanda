@@ -225,21 +225,25 @@ export function Mono ({ children }) {
   return <Text style={styles.mono} selectable>{children}</Text>
 }
 
-// Role alert is not spoken by VoiceOver when the text appears, so the text is
-// announced each time it changes. react-native-web's announceForAccessibility
-// does nothing, and a browser reads role="alert" by itself.
+// Role alert is not spoken by VoiceOver when the text appears, so an error
+// that answers what the person just did (`announce`: a form's) is announced
+// when it appears. Only those: an error in a hidden tab or in a list row that
+// mounts again while scrolling must not speak. react-native-web's
+// announceForAccessibility does nothing, and a browser reads role="alert" by
+// itself. `quiet` is an error that follows each keystroke (a character count):
+// no alert, read only with its field.
 const speakError = createSpeakOnce((text) => AccessibilityInfo.announceForAccessibility(text))
 
-export function ErrorText ({ children, nativeID }) {
+export function ErrorText ({ children, nativeID, announce, quiet }) {
   const styles = useStyles(makeStyles)
-  const spoken = typeof children === 'string' ? children : ''
+  const spoken = announce && !quiet && typeof children === 'string' ? children : ''
   const holder = useId()
   useEffect(() => {
     speakError(holder, spoken)
     return () => speakError(holder, '')
   }, [holder, spoken])
   if (!children) return null
-  return <Text style={styles.error} accessibilityRole='alert' nativeID={nativeID}>{children}</Text>
+  return <Text style={styles.error} accessibilityRole={quiet ? undefined : 'alert'} nativeID={nativeID}>{children}</Text>
 }
 
 export function Notice ({ children }) {
@@ -332,7 +336,7 @@ export function ConfirmStack ({ confirm, cancel }) {
 // in the normal one). Free text (name, bio) keeps the platform defaults.
 // `error` is drawn under the field and tied to it: VoiceOver and TalkBack read
 // it as the field's hint, a browser through aria-describedby.
-export function Field ({ label, value, onChangeText, multiline, maxLength, editable = true, placeholder, mono, lines = 4, onSubmitEditing, returnKeyType, error, inputProps, keyboardType, plain }) {
+export function Field ({ label, value, onChangeText, multiline, maxLength, editable = true, placeholder, mono, lines = 4, onSubmitEditing, returnKeyType, error, quietError, inputProps, keyboardType, plain }) {
   const styles = useStyles(makeStyles)
   const { colors } = useTheme()
   const errorId = useId()
@@ -382,7 +386,7 @@ export function Field ({ label, value, onChangeText, multiline, maxLength, edita
         {...submit}
         {...inputProps}
       />
-      {errorText ? <ErrorText nativeID={errorId}>{errorText}</ErrorText> : null}
+      {errorText ? <ErrorText nativeID={errorId} announce quiet={!!quietError}>{errorText}</ErrorText> : null}
     </View>
   )
 }

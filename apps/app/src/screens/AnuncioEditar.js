@@ -396,7 +396,7 @@ export default function AnuncioEditar ({ author, seq, me = null, actingPage = nu
   const units = unitChoices(form)
   const errorOf = (name) => (field === name ? error : '')
   // A choice row has no input to tie its error to, so it is drawn under it.
-  const fieldError = (name) => (errorOf(name) !== '' ? <ErrorText>{error}</ErrorText> : null)
+  const fieldError = (name) => (errorOf(name) !== '' ? <ErrorText announce>{error}</ErrorText> : null)
 
   return (
     <View style={styles.flex}>
@@ -473,7 +473,7 @@ export default function AnuncioEditar ({ author, seq, me = null, actingPage = nu
         {pending === null && !conflict
           ? (
             <View style={[styles.bar, { paddingBottom: keyboardOpen ? space.md : insets.bottom + space.md }]}>
-              {error !== '' ? <ErrorText>{error}</ErrorText> : null}
+              {error !== '' ? <ErrorText announce>{error}</ErrorText> : null}
               <Btn label='Salvar' block onPress={save} pending={sending} disabled={!online || encoding} />
             </View>
             )

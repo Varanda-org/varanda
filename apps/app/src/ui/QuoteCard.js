@@ -23,7 +23,7 @@
 // that card's own link.
 
 import { Pressable, StyleSheet, Text, useWindowDimensions, View } from 'react-native'
-import { displayText } from '@varanda/rpc'
+import { cardUrlHost, displayText } from '@varanda/rpc'
 import { compactTime, relativeTime } from '../format'
 import { embedOf, sameMusicPage } from '../musicEmbed'
 import { textWithoutHrefs } from '../links'
@@ -54,7 +54,8 @@ function Meta ({ handle, time, styles }) {
 export function quoteHasCard (quote) {
   const q = quote && typeof quote === 'object' ? quote : {}
   const hasMedia = Array.isArray(q.media) && q.media.length > 0
-  return q.missing !== true && !hasMedia && !!q.preview && typeof q.preview === 'object' && typeof q.author === 'string'
+  // A card whose address LinkCard refuses draws nothing, so it is no card.
+  return q.missing !== true && !hasMedia && !!q.preview && typeof q.preview === 'object' && typeof q.author === 'string' && cardUrlHost(q.preview.url) !== null
 }
 
 export function quotePlayerOf (quote) {

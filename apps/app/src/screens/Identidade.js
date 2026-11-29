@@ -693,7 +693,7 @@ function LinkCard ({ publicKey, memberCert, active, quiet, recovering = false, s
     return (
       <View style={styles.stepBody}>
         {body}
-        <ErrorText>{acctError || error}</ErrorText>
+        <ErrorText announce>{acctError || error}</ErrorText>
         {note ? <StepNotice><Notice>{note}</Notice></StepNotice> : null}
         <Announcer text={note} />
         {acctError ? <Btn label='Tentar de novo' onPress={load} {...big} /> : null}
@@ -704,7 +704,7 @@ function LinkCard ({ publicKey, memberCert, active, quiet, recovering = false, s
     <Card>
       {setup ? null : <Label>conta</Label>}
       {body}
-      <ErrorText>{acctError || error}</ErrorText>
+      <ErrorText announce>{acctError || error}</ErrorText>
       <Notice>{note}</Notice>
       <Announcer text={note} />
       {acctError ? <Btn label='Tentar de novo' secondary onPress={load} /> : null}
@@ -1328,7 +1328,7 @@ export default function Identidade ({ active, embedded = false, setup = false, v
       entrar = passkey.error
         ? (
           <Box style={boxStyle}>
-            <ErrorText>{passkey.error}</ErrorText>
+            <ErrorText announce>{passkey.error}</ErrorText>
             <Btn label='Tentar de novo' onPress={() => passkey.refresh()} {...bigSetup} />
           </Box>
           )
@@ -1380,7 +1380,7 @@ export default function Identidade ({ active, embedded = false, setup = false, v
               )
             : <Btn label='Criar passkey nova' onPress={onFinishRecovery} pending={pkPending} {...bigSetup} />}
           <Btn label='Cancelar' secondary onPress={onCancelRecovery} disabled={pkPending} {...bigSetup} />
-          <ErrorText>{pkError}</ErrorText>
+          <ErrorText announce>{pkError}</ErrorText>
         </Box>
       )
     } else {
@@ -1478,7 +1478,7 @@ export default function Identidade ({ active, embedded = false, setup = false, v
           {offer.create && createAccepted && !showComplete ? <Soft>Termos aceitos. Toque em Criar minha conta.</Soft> : null}
           {offer.create ? criarBtn : null}
           {entrarBtn}
-          <ErrorText>{pkError}</ErrorText>
+          <ErrorText announce>{pkError}</ErrorText>
           <Notice>{pkNote}</Notice>
           {hasOther ? <OptionsToggle label={MORE_LABEL} open={moreOpen} onPress={() => setAdvanced(!moreOpen)} disabled={pkPending || (codeOpen && !showComplete)} /> : null}
           {hasOther && moreOpen
@@ -1564,7 +1564,7 @@ export default function Identidade ({ active, embedded = false, setup = false, v
         <Body>{EMPTY_TEXT}</Body>
         <Btn label={EMPTY_OTHER_LABEL} onPress={onEmptyOther} pending={pkPending} disabled={pkPending} {...bigSetup} />
         <Btn label={EMPTY_CREATE_LABEL} secondary onPress={onEmptyCreate} disabled={pkPending} {...bigSetup} />
-        <ErrorText>{pkError}</ErrorText>
+        <ErrorText announce>{pkError}</ErrorText>
       </>
     )
     return setup
@@ -1594,7 +1594,7 @@ export default function Identidade ({ active, embedded = false, setup = false, v
   return frame('Identidade', (
     <>
       <ErrorText>{loadError}</ErrorText>
-      <ErrorText>{withPasskey ? pkError : ''}</ErrorText>
+      <ErrorText announce>{withPasskey ? pkError : ''}</ErrorText>
       {withPasskey && regNote ? <Notice>{regNote}</Notice> : null}
       {/* In the setup the frame's title and spinner already say it. */}
       {recovering && !setup ? <Notice>Buscando sua conta…</Notice> : null}
@@ -1603,7 +1603,7 @@ export default function Identidade ({ active, embedded = false, setup = false, v
         ? (
           <>
             <Body>Você ainda não tem uma conta neste aparelho. Crie uma para começar.</Body>
-            <ErrorText>{create.error}</ErrorText>
+            <ErrorText announce>{create.error}</ErrorText>
             <Btn label='Criar conta' onPress={doCreate} pending={create.pending} block large />
           </>
           )
@@ -1612,7 +1612,7 @@ export default function Identidade ({ active, embedded = false, setup = false, v
         ? (
           <Card>
             <Body>Você ainda não tem uma conta neste aparelho. Crie uma para começar.</Body>
-            <ErrorText>{create.error}</ErrorText>
+            <ErrorText announce>{create.error}</ErrorText>
             <Btn label='Criar conta' onPress={doCreate} pending={create.pending} />
           </Card>
           )

@@ -100,11 +100,12 @@ test('PostRow draws a music player only from the stored card', (t) => {
 
 test('quotePlayerOf matches the stored player eligibility rule', async (t) => {
   const { embedOf } = await import('../src/musicEmbed.js')
+  const { cardUrlHost } = require('@varanda/rpc')
   const src = withoutComments(read('ui', 'QuoteCard.js'))
   const helper = src.match(/export function quotePlayerOf \(quote\) \{([\s\S]*?)\n\}/)
   const card = src.match(/export function quoteHasCard \(quote\) \{([\s\S]*?)\n\}/)
   t.ok(helper && card, 'the pure helpers are exported')
-  const quoteHasCard = new Function('quote', card[1]) // eslint-disable-line no-new-func
+  const quoteHasCard = new Function('cardUrlHost', 'quote', card[1]).bind(null, cardUrlHost) // eslint-disable-line no-new-func
   const quotePlayerOf = new Function('embedOf', 'quoteHasCard', 'quote', helper[1]).bind(null, embedOf, quoteHasCard) // eslint-disable-line no-new-func
   const quote = { author: 'a'.repeat(64), preview: { url: 'https://youtu.be/dQw4w9WgXcQ' } }
   t.alike(quotePlayerOf(quote), embedOf(quote.preview.url), 'a stored YouTube card gets its player')
@@ -125,7 +126,10 @@ test('quotePlayerOf matches the stored player eligibility rule', async (t) => {
     { ...quote, media: [{}] },
     { ...quote, missing: true },
     { ...quote, author: 1 },
-    { ...quote, preview: null }
+    { ...quote, preview: null },
+    { ...quote, preview: {} },
+    { ...quote, preview: { url: 'javascript:alert(1)' } },
+    { ...quote, preview: { url: 'not a url' } }
   ]) t.is(quoteHasCard(other), false, 'no card for ' + JSON.stringify(other))
 })
 
@@ -144,7 +148,7 @@ test('quoted players stay outside the quote and row press areas', (t) => {
   t.ok(row.includes("import { QuoteCard, quoteHasCard } from './QuoteCard'"), 'the row shares the card rule')
   t.ok(row.includes("const quoteOut = quoteOn && ((typeof quote.text === 'string' && !!quoteMention && hasMention(quote.text)) || quoteHasCard(quote))"), 'link cards, players and handled mentions leave the hidden wrapper')
   t.ok(/\{quoteNode && !quoteOut\s*\? \(\s*<Pressable[^>]*>\s*<View accessibilityElementsHidden importantForAccessibility='no-hide-descendants'>\s*\{quoteNode\}/.test(row), 'only other quotes enter the hidden press area')
-  t.ok(/<\/Pressable>\s*\)\s*: null\}\s*\{videoAbove \? null : previewNode\}\s*\{quoteOut \? quoteNode : null\}/.test(row), 'the lifted quote is outside that Pressable')
+  t.ok(/\{quoteOut \? quoteNode : null\}\s*\{quoteNode && !quoteOut\s*\? \(\s*<Pressable/.test(row) && row.indexOf('{quoteOut ? quoteNode : null}') < row.indexOf('{videoAbove ? null : previewNode}'), 'the lifted quote is outside that Pressable, in the same place before the post card')
   const quote = withoutComments(read('ui', 'QuoteCard.js'))
   const start = quote.indexOf('if (preview !== null || mentioned) {')
   t.ok(start >= 0, 'every player takes the split layout before the default Pressable')

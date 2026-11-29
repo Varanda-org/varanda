@@ -386,7 +386,7 @@ export default function Anunciar ({ initialPlace = null, onBack, registerBackGua
   const units = unitChoices(form)
   const errorOf = (name) => (field === name ? error : '')
   // A choice row has no input to tie its error to, so it is drawn under it.
-  const fieldError = (name) => (errorOf(name) !== '' ? <ErrorText>{error}</ErrorText> : null)
+  const fieldError = (name) => (errorOf(name) !== '' ? <ErrorText announce>{error}</ErrorText> : null)
 
   return (
     <View style={styles.flex}>
@@ -475,7 +475,7 @@ export default function Anunciar ({ initialPlace = null, onBack, registerBackGua
           </Stepper>
         </ScrollView>
         <View style={[styles.bar, { paddingBottom: keyboardOpen ? space.md : insets.bottom + space.md }]}>
-          {barError(error, field) !== '' ? <ErrorText>{error}</ErrorText> : null}
+          {barError(error, field) !== '' ? <ErrorText announce>{error}</ErrorText> : null}
           {pending !== null
             ? (
               <>

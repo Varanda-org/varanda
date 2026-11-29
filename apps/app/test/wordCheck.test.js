@@ -236,7 +236,7 @@ test('names and bios cannot be saved with a listed term', (t) => {
   const cases = [
     ['Perfil.js', 'const refused = refusalOf(name, bio)', /const valid = .*refused === ''/, '{refused}'],
     ['NovoGrupo.js', 'const refused = publicGroupRefusal(visibility, trimmed)', /const ready = .*refused === ''/, '{refused}'],
-    ['Comunidades.js', 'const refused = refusalOf(trimmed)', /const ready = .*refused === ''/, "error={tooLong ? 'O nome pode ter até ' + NAME_MAX + ' caracteres.' : refused}"],
+    ['Comunidades.js', 'const refused = refusalOf(trimmed)', /const ready = .*refused === ''/, "error={[tooLong ? 'O nome pode ter até ' + NAME_MAX + ' caracteres.' : '', refused].filter((m) => m !== '').join(' ')}"],
     ['ComunidadeInfo.js', 'const nameRefused = refusalOf(newName)', /const nameOk = .*nameRefused === ''/, 'error={nameRefused}'],
     ['GrupoAjustes.js', 'const nameRefused = publicGroupRefusal(info?.visibility, newName)', /const nameOk = .*nameRefused === ''/, 'error={nameRefused}'],
     ['NovaPagina.js', 'const refused = refusalOf(username, name, bio)', /const valid = .*refused === ''/, '{refused}'],

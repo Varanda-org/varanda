@@ -54,7 +54,7 @@ export function NewTopicSheet ({ open, onClose, onCreate, pending = false, error
     <Sheet open={open} onClose={pending ? undefined : onClose} title='Novo tópico' dismissable={!pending}>
       <KeyboardLift remeasureOnKeyboard>
         <ScrollView keyboardShouldPersistTaps='handled' keyboardDismissMode='on-drag' contentContainerStyle={styles.body}>
-          <Field label='Tópico' value={text} onChangeText={(t) => { setText(t); setNote('') }} multiline lines={4} editable={!pending} placeholder='Primeira linha é o título' error={left < 0 ? 'Passou ' + (-left) + ' caracteres do limite.' : ''} />
+          <Field label='Tópico' value={text} onChangeText={(t) => { setText(t); setNote('') }} multiline lines={4} editable={!pending} placeholder='Primeira linha é o título' error={left < 0 ? 'Passou ' + (-left) + ' caracteres do limite.' : ''} quietError />
           {withPoll
             ? (
               <View style={styles.poll}>
