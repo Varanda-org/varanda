@@ -14,6 +14,7 @@ Ao abrir um grupo com mensagens não lidas, a lista aparecia antes de saber onde
 - Um único temporizador por abertura tira a capa em 2,5 s, mesmo que a chegada não termine. Ele conta o prazo como vencido ao disparar (o relógio lido na renderização pode estar um pouco atrás) e não renderiza de novo uma abertura que já chegou.
 - O invólucro que esconde a lista dos leitores de tela tem `collapsable={false}`: achatado, ele poderia mover a vista nativa da lista no momento em que a capa sai.
 - Leitura de Página e a aba Tópicos nunca têm capa.
+- O botão "ir para o fim" não aparece por cima da capa: a caminhada da chegada rola a lista por baixo dela, e cada rolagem conta como longe do fim. Ele volta, se ainda couber, quando a capa sai.
 - A regra de produto não muda: a abertura continua na primeira não lida, até 3 páginas para trás.
 - A propriedade `unreadHint` ainda não é passada por ninguém; o PR `fix/group-open-unread-hint` liga Conversas e Comunidade a ela.
 
@@ -26,7 +27,8 @@ Ao abrir um grupo com mensagens não lidas, a lista aparecia antes de saber onde
   - sem linhas guardadas e sem aviso: coberto só quando há plano de linha;
   - prazo vencido: descoberto, e não volta; o temporizador força uma renderização e marca o prazo como vencido, e nada faz numa abertura que já chegou;
   - Página e Tópicos nunca cobertos;
-  - abrir outro grupo zera a trava.
+  - abrir outro grupo zera a trava;
+  - o botão "ir para o fim" fica fora enquanto há capa.
 - `apps/app/test/chatGestures.test.js`: pinos da camada irmã da lista e de `keepVisiblePosition={placed}`.
 
 Com o `Grupo.js` e o `readPosition.js` da base, os casos novos falham (o caso "nunca coberto" passa, como deve).
