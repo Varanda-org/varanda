@@ -73,7 +73,8 @@ test('the cold-start preview never shows a peek copy', (t) => {
 test('only loadKept chooses the store kind; noteBlocksKnown has one caller', (t) => {
   const kept = read('media/keptLoad.js')
   t.ok(kept.includes("(persist === 'peek' ? peekKeepAllowed(author) : allowedAuthor(author))"), 'the keep rule')
-  t.ok(kept.includes("const readable = keepable && (persist !== 'peek' || peekKeepAllowed(author))"), 'the read rule')
+  t.ok(kept.includes("const readable = keepable && (persist !== 'peek' || peekReadAllowed(author))"), 'the read rule')
+  t.ok(kept.includes('if (readable && !deniedAuthor(author)) {'), 'a denied author is never read')
   t.ok(kept.includes('keep(storeKind, author, d, bytes)'))
   t.ok(kept.includes('keptUrl(storeKind, author, d)'))
   t.ok(read('blocksProvider.js').includes('noteBlocksKnown(wiped)'))

@@ -41,7 +41,7 @@ npm run demo
 
 ## Não coberto
 
-- Uma abertura com aviso sem internet ou com a identidade bloqueada não chega a uma linha: a capa fica por cima das linhas guardadas e dos avisos da lista, inclusive um erro, até o prazo de 2,5 s.
+- Uma abertura com aviso fica coberta enquanto a leitura do grupo não responde, no máximo 2,5 s: sem internet, uma leitura sem resposta deixa a capa por cima das linhas guardadas até o prazo. Uma falha ou a resposta de um grupo bloqueado tira a capa assim que chega, porque o plano passa a `end`; o erro só aparece sem linhas guardadas, como na `origin/main`.
 - Um segundo toque rápido na mesma linha, com a contagem ainda antiga, mostra as linhas de carregamento por um instante.
 
 ## No aparelho
