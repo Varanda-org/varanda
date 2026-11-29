@@ -13,7 +13,8 @@
 // `quote.onOpenMention(username)`, when a function and the text has an @nome,
 // makes the mentions tappable (./MentionText); the card is then not one
 // accessible group, so the links stay reachable, and a mention tap never
-// calls `quote.onOpen`. Web links in a quote stay plain: the 6 line clamp can
+// calls `quote.onOpen`. A quote with a stored link card is split the same
+// way, so a screen reader reaches the card's link (#388). Web links in a quote stay plain: the 6 line clamp can
 // cut a URL, so the card opens the quoted post, where its links work.
 // `quote.preview`, a stored link card of the quoted post (never with photos),
 // is drawn by ./LinkCard from that stored data only, or, for a YouTube,
@@ -22,7 +23,7 @@
 // that card's own link.
 
 import { Pressable, StyleSheet, Text, useWindowDimensions, View } from 'react-native'
-import { displayText } from '@varanda/rpc'
+import { cardUrlHost, displayText } from '@varanda/rpc'
 import { compactTime, relativeTime } from '../format'
 import { embedOf, sameMusicPage } from '../musicEmbed'
 import { textWithoutHrefs } from '../links'
@@ -49,11 +50,16 @@ function Meta ({ handle, time, styles }) {
   )
 }
 
-export function quotePlayerOf (quote) {
+// The quote draws its stored link card: a plain link or a player.
+export function quoteHasCard (quote) {
   const q = quote && typeof quote === 'object' ? quote : {}
-  const missing = q.missing === true
   const hasMedia = Array.isArray(q.media) && q.media.length > 0
-  return !missing && !hasMedia && q.preview && typeof q.preview === 'object' && typeof q.author === 'string' ? embedOf(q.preview.url) : null
+  // A card whose address LinkCard refuses draws nothing, so it is no card.
+  return q.missing !== true && !hasMedia && !!q.preview && typeof q.preview === 'object' && typeof q.author === 'string' && cardUrlHost(q.preview.url) !== null
+}
+
+export function quotePlayerOf (quote) {
+  return quoteHasCard(quote) ? embedOf(quote.preview.url) : null
 }
 
 export function QuoteCard ({ quote, now }) {
@@ -67,7 +73,7 @@ export function QuoteCard ({ quote, now }) {
   // A quoted video is what the quote shows, so it leads and the caption reads under it; other players stay below.
   const videoAbove = embed !== null && embed.provider === 'youtube'
   const shownText = embed !== null && hasText ? textWithoutHrefs(q.text, (href) => sameMusicPage(href, q.preview.url)) : q.text
-  const preview = !missing && !hasMedia && q.preview && typeof q.preview === 'object' && typeof q.author === 'string'
+  const preview = quoteHasCard(q)
     ? embed !== null
       ? <MusicEmbedCard embed={embed} card={q.preview} thumb={{ kind: 'post', author: q.author, persist: persistMode(q.persist) }} part='q' />
       : <LinkCard card={q.preview} thumb={{ kind: 'post', author: q.author, persist: persistMode(q.persist) }} />
@@ -83,7 +89,7 @@ export function QuoteCard ({ quote, now }) {
   const openMention = typeof q.onOpenMention === 'function' ? q.onOpenMention : undefined
   const label = missing ? 'Publicação indisponível' : 'publicação citada de ' + title
   const mentioned = !missing && openMention && hasText && shownText !== '' && hasMention(shownText)
-  if (embed !== null || mentioned) {
+  if (preview !== null || mentioned) {
     return (
       <View style={styles.card}>
         <Pressable

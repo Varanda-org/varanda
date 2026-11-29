@@ -15,6 +15,7 @@ import { trimKept } from './src/media/keep'
 import { bootSpan, monotonicNow, perfOn } from './src/perfMarks'
 import App from './App'
 import { withCrashBoundary } from './src/ui/CrashBoundary'
+import { installLinkEnter } from './src/linkEnter'
 
 // Photos cached by the last run (some of authors not followed) go before the
 // first render; a no-op on the web.
@@ -30,6 +31,9 @@ setTimeout(trimKept, 5000)
 if (__DEV__ && process.env.EXPO_PUBLIC_VARANDA_HASH_BENCH === '1') {
   setTimeout(() => require('./src/media/hashBench').runHashBench(), 4000)
 }
+
+// Enter opens a focused link on the web; a no-op elsewhere.
+installLinkEnter()
 
 // registerRootComponent registers App as 'main' and sets up the environment
 // for both Expo Go and native builds. The boundary shows the crash screen when

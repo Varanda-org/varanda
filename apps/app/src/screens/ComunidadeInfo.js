@@ -597,14 +597,12 @@ export function ComunidadeInfo ({ community, onBack, onOpenMember, onMessage }) 
                 ? (
                   <View>
                     <View style={styles.block}>
-                      <Field label='Novo nome' value={nameDraft} onChangeText={setNameDraft} maxLength={NAME_MAX * 2} placeholder={typeof info.name === 'string' ? displayText(info.name) : ''} />
-                      <ErrorText>{nameRefused}</ErrorText>
+                      <Field label='Novo nome' value={nameDraft} onChangeText={setNameDraft} maxLength={NAME_MAX * 2} placeholder={typeof info.name === 'string' ? displayText(info.name) : ''} error={nameRefused} />
                       <Btn label='Renomear' onPress={rename} disabled={!nameOk || offline} pending={act.pending} />
                       {info.about !== undefined && (
                         <>
-                          <Field label='Descrição' value={aboutText} onChangeText={setAboutDraft} editable={!act.pending} placeholder='Do que esta comunidade trata' />
+                          <Field label='Descrição' value={aboutText} onChangeText={setAboutDraft} editable={!act.pending} placeholder='Do que esta comunidade trata' error={aboutRefused} />
                           {countChars(about.value ?? '') > ABOUT_MAX ? <Soft>{'No máximo ' + ABOUT_MAX + ' caracteres.'}</Soft> : null}
-                          <ErrorText>{aboutRefused}</ErrorText>
                           <Btn label='Salvar descrição' onPress={() => saveAbout(about.value)} disabled={aboutDraft === null || !about.ok || aboutRefused !== '' || offline} pending={act.pending} />
                         </>
                       )}
