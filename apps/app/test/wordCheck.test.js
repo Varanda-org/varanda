@@ -236,9 +236,9 @@ test('names and bios cannot be saved with a listed term', (t) => {
   const cases = [
     ['Perfil.js', 'const refused = refusalOf(name, bio)', /const valid = .*refused === ''/, '{refused}'],
     ['NovoGrupo.js', 'const refused = publicGroupRefusal(visibility, trimmed)', /const ready = .*refused === ''/, '{refused}'],
-    ['Comunidades.js', 'const refused = refusalOf(trimmed)', /const ready = .*refused === ''/, '{refused}'],
-    ['ComunidadeInfo.js', 'const nameRefused = refusalOf(newName)', /const nameOk = .*nameRefused === ''/, '{nameRefused}'],
-    ['GrupoAjustes.js', 'const nameRefused = publicGroupRefusal(info?.visibility, newName)', /const nameOk = .*nameRefused === ''/, '{nameRefused}'],
+    ['Comunidades.js', 'const refused = refusalOf(trimmed)', /const ready = .*refused === ''/, "error={tooLong ? 'O nome pode ter até ' + NAME_MAX + ' caracteres.' : refused}"],
+    ['ComunidadeInfo.js', 'const nameRefused = refusalOf(newName)', /const nameOk = .*nameRefused === ''/, 'error={nameRefused}'],
+    ['GrupoAjustes.js', 'const nameRefused = publicGroupRefusal(info?.visibility, newName)', /const nameOk = .*nameRefused === ''/, 'error={nameRefused}'],
     ['NovaPagina.js', 'const refused = refusalOf(username, name, bio)', /const valid = .*refused === ''/, '{refused}'],
     ['PaginaAjustes.js', 'const profileRefused = form ? refusalOf(form.name, form.bio)', /const formValid = .*profileRefused === ''/, '{profileRefused}'],
     ['PaginaAjustes.js', 'const renameRefused = refusalOf(isUsername(renameHandle))', /disabled=\{renameHandle\.trim\(\) === '' \|\| renameRefused !== ''/, '{renameRefused}']
@@ -247,13 +247,14 @@ test('names and bios cannot be saved with a listed term', (t) => {
     const src = screen(file)
     t.ok(src.includes(check), file + ': checks the text')
     t.ok(gate.test(src), file + ': a refusal blocks the button')
-    t.ok(src.includes('<ErrorText>' + shown + '</ErrorText>'), file + ': the refusal is shown')
+    // A Field's own error is drawn under it and tied to it (#154).
+    t.ok(shown.startsWith('error=') ? src.includes(shown) : src.includes('<ErrorText>' + shown + '</ErrorText>'), file + ': the refusal is shown')
   }
 })
 
 test('a member @nome and a Feira rating are checked before they are sent', (t) => {
   const identidade = screen('Identidade.js')
-  const stops = /const refused = refusalOf\(username\)\s*if \(refused !== ''\) return setError\(refused\)\s*run\(/
+  const stops = /const refused = refusalOf\(username\)\s*if \(refused !== ''\) return setNameError\(refused\)\s*run\(/
   for (const start of ['const doLink = () => {', 'const doRename = () => {']) {
     const press = identidade.slice(identidade.indexOf(start))
     t.ok(stops.test(press.slice(0, press.indexOf('run(async') + 4)), 'Identidade: ' + start)

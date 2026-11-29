@@ -3,13 +3,14 @@
 // rendered by the screens through displayText (docs/rpc.md section 10).
 // Design: apps/site/artwork/app-design.md.
 
-import { cloneElement, isValidElement, useCallback, useContext, useEffect, useRef, useState } from 'react'
-import { ActivityIndicator, AppState, Pressable, ScrollView, StyleSheet, Text, TextInput, View } from 'react-native'
+import { cloneElement, isValidElement, useCallback, useContext, useEffect, useId, useRef, useState } from 'react'
+import { AccessibilityInfo, ActivityIndicator, AppState, Pressable, ScrollView, StyleSheet, Text, TextInput, View } from 'react-native'
 import { useSafeAreaInsets } from 'react-native-safe-area-context'
 import { displayText } from '@varanda/rpc'
 import { INCOMPLETE_MESSAGE, INCOMPLETE_PLAIN, OFF_MESSAGE, OFF_REFUSED_PLAIN } from '../devices'
 import { PRESSED_OPACITY } from '../pressMotion'
 import { startDayWake } from '../dayClock'
+import { createSpeakOnce } from '../speakOnce'
 import { Icon } from './Icon'
 import { ScreenVisible } from './screenVisible'
 import { createVisibleNow } from '../visibleNow'
@@ -224,10 +225,17 @@ export function Mono ({ children }) {
   return <Text style={styles.mono} selectable>{children}</Text>
 }
 
-export function ErrorText ({ children }) {
+// Role alert is not spoken by VoiceOver when the text appears, so the text is
+// announced each time it changes. react-native-web's announceForAccessibility
+// does nothing, and a browser reads role="alert" by itself.
+const speakError = createSpeakOnce((text) => AccessibilityInfo.announceForAccessibility(text))
+
+export function ErrorText ({ children, nativeID }) {
   const styles = useStyles(makeStyles)
+  const spoken = typeof children === 'string' ? children : ''
+  useEffect(() => { speakError(spoken) }, [spoken])
   if (!children) return null
-  return <Text style={styles.error} accessibilityRole='alert'>{children}</Text>
+  return <Text style={styles.error} accessibilityRole='alert' nativeID={nativeID}>{children}</Text>
 }
 
 export function Notice ({ children }) {
@@ -318,9 +326,13 @@ export function ConfirmStack ({ confirm, cancel }) {
 // Key, JSON and host fields are `mono`: no capitalisation or correction, and
 // the typed value in the monospace font (an empty field keeps its placeholder
 // in the normal one). Free text (name, bio) keeps the platform defaults.
-export function Field ({ label, value, onChangeText, multiline, maxLength, editable = true, placeholder, mono, lines = 4, onSubmitEditing, returnKeyType, inputProps, keyboardType, plain }) {
+// `error` is drawn under the field and tied to it: VoiceOver and TalkBack read
+// it as the field's hint, a browser through aria-describedby.
+export function Field ({ label, value, onChangeText, multiline, maxLength, editable = true, placeholder, mono, lines = 4, onSubmitEditing, returnKeyType, error, inputProps, keyboardType, plain }) {
   const styles = useStyles(makeStyles)
   const { colors } = useTheme()
+  const errorId = useId()
+  const errorText = typeof error === 'string' ? error : ''
   const [focused, setFocused] = useState(false)
   // Android sends no blur when a focused field is disabled, so the flag is
   // dropped here; otherwise re-enabling would light the line with no focus.
@@ -359,10 +371,14 @@ export function Field ({ label, value, onChangeText, multiline, maxLength, edita
         placeholder={placeholder}
         placeholderTextColor={colors.placeholder}
         accessibilityLabel={label || placeholder}
+        accessibilityHint={errorText || undefined}
+        aria-describedby={errorText ? errorId : undefined}
+        aria-invalid={errorText ? true : undefined}
         {...raw}
         {...submit}
         {...inputProps}
       />
+      {errorText ? <ErrorText nativeID={errorId}>{errorText}</ErrorText> : null}
     </View>
   )
 }

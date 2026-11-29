@@ -1,0 +1,34 @@
+# Erros de formulário, Enter em links e áreas de toque na web
+
+Branch `fix/a11y-form-errors`. Refs #154, #55. Parte de código do que restava das duas issues; as conferências em aparelho continuam devidas.
+
+## O que muda
+
+- `ErrorText` (`apps/app/src/ui/index.js`) fala o texto com `AccessibilityInfo.announceForAccessibility` sempre que ele muda; `createSpeakOnce` (`apps/app/src/speakOnce.js`) descarta a segunda cópia do mesmo erro em menos de 1 s. No react-native-web a chamada não faz nada e o navegador lê `role="alert"` sozinho.
+- `Field` recebe `error`: desenha o texto embaixo do campo e o liga ao campo (`accessibilityHint` no iOS e no Android; `aria-describedby` com `useId`, `nativeID` e `aria-invalid` na web). Telas: Identidade (certificado nos três lugares e @nome nas três formas), Anunciar e AnuncioEditar (campos de texto; as linhas de escolha mantêm o erro embaixo delas), ComunidadeInfo e GrupoAjustes (nome e descrição), NovaPagina (@nome), Comunidades (nome) e NewTopicSheet.
+- Enter em `role="link"` na web (#427): o react-native-web deixa o Enter de um link para o navegador, mas o elemento é um `div` ou `span`. `apps/app/src/linkEnter.web.js` põe um só ouvinte de `keydown` no documento e chama `click()`, que passa pelo `onPress` de sempre; regra pura em `linkEnterRule.js` (sem modificadores, sem repetição, não em `<a>` nem em link desativado, não quando outro tratador já usou a tecla). No celular é um módulo vazio.
+- Áreas de toque na web (#55): `hitPad` (`apps/app/src/hit.js`) transforma o `hitSlop` em padding com margem negativa igual, somado ao estilo da caixa; `PostRow` usa nos alvos do cabeçalho só onde `HIT_SLOP_WORKS` (par `hitSlopWorks.web.js` / `.native.js`) é falso. O `Pill` já tinha 44 pt (nada a fazer).
+- Citação com cartão de link (#388): `quoteHasCard` decide quando a citação tem cartão; `QuoteCard` separa o cartão do bloco agrupado e `PostRow` tira essa citação da camada escondida, como já fazia com o player.
+
+## Conferido
+
+- `npx standard` nos arquivos alterados.
+- Testes de arquivo (`node apps/app/test/<arquivo>`): `a11yIdentidade`, `speakOnce` (novo), `linkEnter` (novo), `hit`, `linkPreview`, `feiraCompose`, `buttonVariants`, `platformGate` e os demais que leem os arquivos alterados.
+- Regressão: com `ui/index.js`, `PostRow.js`, `QuoteCard.js` e `Identidade.js` da `main`, os testes novos de `a11yIdentidade`, `hit` e `linkPreview` falham; com a mudança, passam.
+- `npm run demo` termina com `DEMO OK`.
+- A suíte completa roda na CI do GitHub.
+
+## Devido (aparelho, ninguém conferiu ainda)
+
+Android primeiro, depois iOS, depois web e PWA:
+
+1. TalkBack (build de debug): em Identidade, enviar um @nome inválido e um certificado inválido. O erro é falado uma vez quando aparece, e ao voltar ao campo ele é lido com o rótulo. Conferir que não é falado duas vezes.
+2. VoiceOver (simulador iOS): o mesmo; e na Feira, enviar um anúncio sem título e sem cidade.
+3. Fonte grande (200%) nos dois: o erro embaixo do campo não corta nem sobrepõe o botão.
+4. Web com teclado: Tab até o nome de uma publicação, o @ de uma menção e um cartão de link; Enter abre cada um uma vez. Ctrl/Cmd+Enter não abre.
+5. Web com mouse: clicar logo acima e abaixo do nome, da data e do "republicou" de uma publicação abre o alvo, e nada no cabeçalho mudou de lugar.
+6. Leitor de tela (TalkBack, VoiceOver e NVDA ou VoiceOver no Safari): numa publicação que cita outra com cartão de link, o cartão é alcançável e abre o link.
+
+## Fora do escopo
+
+- Uma citação sem cartão e sem menção continua dentro da camada escondida do `PostRow` e não é lida pelo leitor de tela; fica para outra tarefa.

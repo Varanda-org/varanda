@@ -90,7 +90,9 @@ test('PostRow draws a music player only from the stored card', (t) => {
   const quote = withoutComments(read('ui', 'QuoteCard.js'))
   t.ok(quote.includes("import { MusicEmbedCard } from './MusicEmbedCard'"))
   t.is([...quote.matchAll(/embedOf\(/g)].length, 1, 'only the stored quote URL is inspected')
-  t.ok(quote.includes("return !missing && !hasMedia && q.preview && typeof q.preview === 'object' && typeof q.author === 'string' ? embedOf(q.preview.url) : null"))
+  t.ok(quote.includes("return q.missing !== true && !hasMedia && !!q.preview && typeof q.preview === 'object' && typeof q.author === 'string'"), 'one rule says when the quote draws its card')
+  t.ok(quote.includes('return quoteHasCard(quote) ? embedOf(quote.preview.url) : null'), 'a player only where that card is drawn')
+  t.ok(quote.includes('const preview = quoteHasCard(q)'), 'the card itself follows the same rule')
   t.ok(quote.includes('const embed = quotePlayerOf(q)'), 'QuoteCard uses the shared player rule')
   t.ok(/embed !== null\s*\? <MusicEmbedCard embed=\{embed\} card=\{q\.preview\} thumb=\{\{ kind: 'post', author: q\.author, persist: persistMode\(q\.persist\) \}\}/.test(quote))
   t.ok(quote.includes('<LinkCard card={q.preview}'), 'other quoted links keep the static card')
@@ -100,8 +102,10 @@ test('quotePlayerOf matches the stored player eligibility rule', async (t) => {
   const { embedOf } = await import('../src/musicEmbed.js')
   const src = withoutComments(read('ui', 'QuoteCard.js'))
   const helper = src.match(/export function quotePlayerOf \(quote\) \{([\s\S]*?)\n\}/)
-  t.ok(helper, 'the pure helper is exported')
-  const quotePlayerOf = new Function('embedOf', 'quote', helper[1]).bind(null, embedOf) // eslint-disable-line no-new-func
+  const card = src.match(/export function quoteHasCard \(quote\) \{([\s\S]*?)\n\}/)
+  t.ok(helper && card, 'the pure helpers are exported')
+  const quoteHasCard = new Function('quote', card[1]) // eslint-disable-line no-new-func
+  const quotePlayerOf = new Function('embedOf', 'quoteHasCard', 'quote', helper[1]).bind(null, embedOf, quoteHasCard) // eslint-disable-line no-new-func
   const quote = { author: 'a'.repeat(64), preview: { url: 'https://youtu.be/dQw4w9WgXcQ' } }
   t.alike(quotePlayerOf(quote), embedOf(quote.preview.url), 'a stored YouTube card gets its player')
   t.ok(quotePlayerOf(quote) !== null)
@@ -115,16 +119,34 @@ test('quotePlayerOf matches the stored player eligibility rule', async (t) => {
     { ...quote, preview: null },
     { ...quote, preview: { url: 'https://example.com' } }
   ]) t.is(quotePlayerOf(other), null, 'no player for ' + JSON.stringify(other))
+  t.is(quoteHasCard({ ...quote, preview: { url: 'https://example.com' } }), true, 'a plain link card is drawn too')
+  for (const other of [
+    null, undefined, {},
+    { ...quote, media: [{}] },
+    { ...quote, missing: true },
+    { ...quote, author: 1 },
+    { ...quote, preview: null }
+  ]) t.is(quoteHasCard(other), false, 'no card for ' + JSON.stringify(other))
+})
+
+test('a quoted link card stays reachable by a screen reader (#388)', (t) => {
+  const quote = withoutComments(read('ui', 'QuoteCard.js'))
+  t.ok(quote.includes('if (preview !== null || mentioned) {'), 'any drawn card takes the split layout, not the one grouped Pressable')
+  const rest = quote.slice(quote.indexOf('\n  return (\n    <Pressable', quote.indexOf('if (preview !== null || mentioned) {')))
+  t.ok(rest.includes('{preview}'), 'the grouped layout still lists the slot')
+  const row = withoutComments(read('ui', 'PostRow.js'))
+  t.ok(row.includes('|| quoteHasCard(quote))'), 'the row lifts that quote out of its hidden press area')
+  t.absent(row.includes('quotePlayerOf(quote) !== null'), 'not only players')
 })
 
 test('quoted players stay outside the quote and row press areas', (t) => {
   const row = withoutComments(read('ui', 'PostRow.js'))
-  t.ok(row.includes("import { QuoteCard, quotePlayerOf } from './QuoteCard'"), 'the row shares the card rule')
-  t.ok(row.includes("const quoteOut = quoteOn && ((typeof quote.text === 'string' && !!quoteMention && hasMention(quote.text)) || quotePlayerOf(quote) !== null)"), 'players and handled mentions leave the hidden wrapper')
+  t.ok(row.includes("import { QuoteCard, quoteHasCard } from './QuoteCard'"), 'the row shares the card rule')
+  t.ok(row.includes("const quoteOut = quoteOn && ((typeof quote.text === 'string' && !!quoteMention && hasMention(quote.text)) || quoteHasCard(quote))"), 'link cards, players and handled mentions leave the hidden wrapper')
   t.ok(/\{quoteNode && !quoteOut\s*\? \(\s*<Pressable[^>]*>\s*<View accessibilityElementsHidden importantForAccessibility='no-hide-descendants'>\s*\{quoteNode\}/.test(row), 'only other quotes enter the hidden press area')
   t.ok(/<\/Pressable>\s*\)\s*: null\}\s*\{videoAbove \? null : previewNode\}\s*\{quoteOut \? quoteNode : null\}/.test(row), 'the lifted quote is outside that Pressable')
   const quote = withoutComments(read('ui', 'QuoteCard.js'))
-  const start = quote.indexOf('if (embed !== null || mentioned) {')
+  const start = quote.indexOf('if (preview !== null || mentioned) {')
   t.ok(start >= 0, 'every player takes the split layout before the default Pressable')
   const end = quote.indexOf('\n  return (\n    <Pressable', start)
   t.ok(end > start, 'the default grouped layout follows the split branch')
@@ -178,7 +200,7 @@ test('a quote hides only its own music link', (t) => {
   t.ok(quote.includes("const hasText = typeof q.text === 'string' && q.text !== ''"))
   t.ok(quote.includes('const loading = !missing && !hasText && !hasMedia'), 'hiding a URL-only caption does not turn the quote into a loading card')
   t.ok(quote.includes("const mentioned = !missing && openMention && hasText && shownText !== '' && hasMention(shownText)"))
-  t.ok(quote.includes('if (embed !== null || mentioned) {'))
+  t.ok(quote.includes('if (preview !== null || mentioned) {'))
   t.ok(quote.includes('<MentionText text={shownText}'))
   t.ok(quote.includes("{hasText && shownText !== ''"), 'an empty shown caption draws no plain text node')
   t.ok(quote.includes('displayText(shownText, { multiline: true })'))
@@ -210,7 +232,7 @@ test('a quoted video sits above the quote text, other players below', async (t) 
     t.ok(embed !== null, url + ' has a player')
     t.is(videoAbove(embed), false, url)
   }
-  const start = quote.indexOf('if (embed !== null || mentioned) {')
+  const start = quote.indexOf('if (preview !== null || mentioned) {')
   const end = quote.indexOf('\n  return (\n    <Pressable', start)
   t.ok(start >= 0 && end > start)
   const split = quote.slice(start, end)
@@ -294,7 +316,7 @@ test('QuoteCard draws the quoted post preview from stored data', (t) => {
   const src = withoutComments(read('ui', 'QuoteCard.js'))
   t.ok(src.includes("import { LinkCard } from './LinkCard'"))
   t.ok(/<LinkCard card=\{q\.preview\} thumb=\{\{ kind: 'post', author: q\.author/.test(src), 'the quoted preview is a LinkCard with the post thumbnail')
-  t.ok(/!missing && !hasMedia && q\.preview/.test(src), 'never with photos or on a missing quote')
+  t.ok(/q\.missing !== true && !hasMedia && !!q\.preview/.test(src), 'never with photos or on a missing quote')
 })
 
 test('Ajustes and the composers share previewPrefStore', (t) => {

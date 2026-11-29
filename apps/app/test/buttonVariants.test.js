@@ -42,6 +42,7 @@ function load () {
     '../devices': {},
     '../pressMotion': { PRESSED_OPACITY: 0.7 },
     '../dayClock': {},
+    '../speakOnce': { createSpeakOnce: () => () => {} },
     '../visibleNow': {},
     '../tabs': {},
     './Icon': { Icon: 'Icon' },

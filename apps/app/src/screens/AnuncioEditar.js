@@ -394,7 +394,9 @@ export default function AnuncioEditar ({ author, seq, me = null, actingPage = nu
 
   const procura = form.kind === 'procura'
   const units = unitChoices(form)
-  const fieldError = (name) => (field === name && error !== '' ? <ErrorText>{error}</ErrorText> : null)
+  const errorOf = (name) => (field === name ? error : '')
+  // A choice row has no input to tie its error to, so it is drawn under it.
+  const fieldError = (name) => (errorOf(name) !== '' ? <ErrorText>{error}</ErrorText> : null)
 
   return (
     <View style={styles.flex}>
@@ -406,17 +408,15 @@ export default function AnuncioEditar ({ author, seq, me = null, actingPage = nu
           <Label>Tipo</Label>
           <Soft>{(KIND_LABELS[model.kind] || '') + '. O tipo não muda depois de publicado.'}</Soft>
 
-          <Field label={procura ? 'O que você procura' : 'Título'} value={form.title} onChangeText={(title) => set({ title })} maxLength={feira.MAX_LISTING_TITLE} editable={!locked} />
-          {fieldError('title')}
-          <Field label='Descrição' value={form.text} onChangeText={(text) => set({ text })} multiline maxLength={MAX_TEXT} editable={!locked} />
-          {fieldError('text')}
+          <Field label={procura ? 'O que você procura' : 'Título'} value={form.title} onChangeText={(title) => set({ title })} maxLength={feira.MAX_LISTING_TITLE} editable={!locked} error={errorOf('title')} />
+          <Field label='Descrição' value={form.text} onChangeText={(text) => set({ text })} multiline maxLength={MAX_TEXT} editable={!locked} error={errorOf('text')} />
 
           <Label>{priceFieldLabel(form.kind)}</Label>
           <Chips options={priceModeChoices(form.kind).map((m) => ({ value: m.mode, label: m.label }))} value={form.priceMode} onPick={(priceMode) => set({ priceMode })} disabled={locked} />
           {form.priceMode === 'valor'
-            ? <Field label={procura ? 'Até (R$)' : 'Valor (R$)'} value={form.priceText} onChangeText={(priceText) => set({ priceText: maskPriceText(priceText) })} placeholder='25,00' keyboardType='numeric' editable={!locked} />
+            ? <Field label={procura ? 'Até (R$)' : 'Valor (R$)'} value={form.priceText} onChangeText={(priceText) => set({ priceText: maskPriceText(priceText) })} placeholder='25,00' keyboardType='numeric' editable={!locked} error={errorOf('price')} />
             : null}
-          {fieldError('price')}
+          {form.priceMode === 'valor' ? null : fieldError('price')}
           {units.length > 1
             ? (
               <>
@@ -431,12 +431,9 @@ export default function AnuncioEditar ({ author, seq, me = null, actingPage = nu
           <Chips options={feira.CATS.map((c) => ({ value: c, label: CAT_LABELS[c] || c }))} value={form.cat} onPick={(cat) => set({ cat })} disabled={locked} />
           {fieldError('cat')}
 
-          <Field label='Estado (UF)' value={form.uf} onChangeText={(uf) => set({ uf: uf.toUpperCase().slice(0, 2) })} placeholder='SP' editable={!locked} />
-          {fieldError('uf')}
-          <Field label='Cidade' value={form.city} onChangeText={(city) => set({ city })} maxLength={feira.MAX_PLACE} editable={!locked} />
-          {fieldError('city')}
-          <Field label='Bairro (opcional)' value={form.bairro} onChangeText={(bairro) => set({ bairro })} maxLength={feira.MAX_PLACE} editable={!locked} />
-          {fieldError('bairro')}
+          <Field label='Estado (UF)' value={form.uf} onChangeText={(uf) => set({ uf: uf.toUpperCase().slice(0, 2) })} placeholder='SP' editable={!locked} error={errorOf('uf')} />
+          <Field label='Cidade' value={form.city} onChangeText={(city) => set({ city })} maxLength={feira.MAX_PLACE} editable={!locked} error={errorOf('city')} />
+          <Field label='Bairro (opcional)' value={form.bairro} onChangeText={(bairro) => set({ bairro })} maxLength={feira.MAX_PLACE} editable={!locked} error={errorOf('bairro')} />
 
           <Label>Fotos</Label>
           <ListingPhotoGrid photos={photos} max={MAX_PHOTOS} locked={locked} canAdd={canAttach && !encoding} onAdd={attach} onRemove={removePhoto} onMove={movePhoto} />

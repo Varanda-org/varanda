@@ -35,3 +35,46 @@ test('Identidade: the link note, the saved certificate and the registration note
   t.is(src.split('<Announcer text={note} />').length - 1, 2, 'both the setup step and the card')
   t.ok(src.includes('<Announcer text={done || regNote} />'), 'certificate saved and registration note')
 })
+
+test('ErrorText: a form error is spoken when it appears, once per copy', (t) => {
+  const ui = read('ui/index.js')
+  t.ok(ui.includes("import { createSpeakOnce } from '../speakOnce'"))
+  t.ok(ui.includes('const speakError = createSpeakOnce((text) => AccessibilityInfo.announceForAccessibility(text))'), 'role alert alone is silent on VoiceOver')
+  t.ok(ui.includes('useEffect(() => { speakError(spoken) }, [spoken])'), 'spoken each time the text changes')
+  t.ok(ui.includes("<Text style={styles.error} accessibilityRole='alert' nativeID={nativeID}>"), 'still an alert, which a browser reads by itself')
+  t.absent(/announceForAccessibility[^\n]*Platform\.OS/.test(ui), 'decided by what the platform does, not by its name')
+})
+
+test('Field: its error is tied to the input, as hint on iOS and Android and aria-describedby on the web', (t) => {
+  const ui = read('ui/index.js')
+  t.ok(ui.includes('const errorId = useId()'), 'one id per field')
+  t.ok(ui.includes('accessibilityHint={errorText || undefined}'), 'VoiceOver and TalkBack read it with the field')
+  t.ok(ui.includes('aria-describedby={errorText ? errorId : undefined}') && ui.includes('aria-invalid={errorText ? true : undefined}'), 'a browser reads it with the field')
+  t.ok(ui.includes('{errorText ? <ErrorText nativeID={errorId}>{errorText}</ErrorText> : null}'), 'drawn under the field with the id it is described by')
+  const field = ui.slice(ui.indexOf('export function Field ('), ui.indexOf('{errorText ? <ErrorText'))
+  t.ok(field.indexOf('aria-describedby=') < field.indexOf('{...inputProps}'), 'a screen can still override it')
+})
+
+test('Identidade: certificate and @nome errors belong to their fields', (t) => {
+  const src = read('screens/Identidade.js')
+  t.is(src.split('error={certError || add.error}').length - 1, 3, 'the three certificate fields of the card')
+  t.ok(src.includes("mono placeholder='{\"...\": \"...\"}' error={error} />"), 'setup step')
+  t.is(src.split('mono error={nameError} />').length - 1, 3, 'rename and both link forms')
+  t.absent(src.includes('<ErrorText>{certError || add.error}</ErrorText>'), 'not drawn a second time apart from the field')
+  t.ok(src.includes("const [nameError, setNameError] = useState('')"))
+})
+
+test('other screens hand field errors to Field instead of a loose ErrorText', (t) => {
+  for (const [name, pins] of [
+    ['screens/Anunciar.js', ["error={errorOf('title')}", "error={errorOf('price')}", "error={errorOf('city')}"]],
+    ['screens/AnuncioEditar.js', ["error={errorOf('title')}", "error={errorOf('price')}", "error={errorOf('city')}"]],
+    ['screens/ComunidadeInfo.js', ['error={nameRefused}', 'error={aboutRefused}']],
+    ['screens/GrupoAjustes.js', ['error={nameRefused}', 'error={aboutRefused}']],
+    ['screens/NovaPagina.js', ["error={handle.trim() !== '' && username === null ? NAME_RULE : ''}"]],
+    ['screens/Comunidades.js', ["error={tooLong ? 'O nome pode ter até ' + NAME_MAX + ' caracteres.' : refused}"]],
+    ['ui/NewTopicSheet.js', ["error={left < 0 ? 'Passou ' + (-left) + ' caracteres do limite.' : ''}"]]
+  ]) {
+    const src = read(name)
+    for (const pin of pins) t.ok(src.includes(pin), name + ': ' + pin)
+  }
+})
