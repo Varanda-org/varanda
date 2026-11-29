@@ -1,6 +1,6 @@
 // A calm one-line note under the top bar while the device has no internet
 // (node.online === false: the browser's network hint; native is always
-// online). Nothing shows while online: no "connected" or "syncing" state.
+// online). Nothing shows here while online: the sync state has its own note (SyncNote.js).
 // It sits in the layout above the content, never over it. `inset` adds the
 // top safe-area padding for a screen without a top bar (Diário).
 

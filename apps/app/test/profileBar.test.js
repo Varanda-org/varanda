@@ -227,3 +227,23 @@ test('profile bar rest plan snaps only with no finger on the list', async (t) =>
   t.is(profileBarRestPlan(false, 500, 96, 42), 'clear')
   t.is(profileBarRestPlan(false, NaN, 96, 42), 'clear')
 })
+
+test('new items pill sits below the status bar while the profile bar is hidden', async (t) => {
+  const { newItemsPillTop } = await load()
+  for (const inset of [0, 24, 47, 59]) {
+    t.is(newItemsPillTop(inset, 44, false), inset + 8)
+    t.is(newItemsPillTop(inset, 44, false, 48), inset + 8)
+    t.ok(newItemsPillTop(inset, 44, false) >= inset + 8, 'never inside the status bar')
+  }
+})
+
+test('new items pill sits below the shown bar and its pinned tabs', async (t) => {
+  const { newItemsPillTop } = await load()
+  for (const inset of [0, 24, 47, 59]) {
+    t.is(newItemsPillTop(inset, 44, true), inset + 52)
+    t.is(newItemsPillTop(inset, 44, true, 48), inset + 100)
+  }
+  t.is(newItemsPillTop(NaN, 44, false), 8)
+  t.is(newItemsPillTop(undefined, 44, true, null), 52)
+  t.is(newItemsPillTop(-5, -1, true, -3), 8)
+})

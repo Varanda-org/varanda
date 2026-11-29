@@ -44,7 +44,7 @@ import { groupsUnread, showNaoLidasEmpty } from '../conversasDot'
 import { groupReadState } from '../noticeReads'
 import { planRowPeeks, runRowPeeks } from '../rowPeek'
 import { FILTERS, FILTER_LABELS, RECENT_MAX, applyFilter, conversasReadsAllowed, listSkeleton, communitiesRow, mergeRows, oldKeyRow, requestsRow, rowsForStorage } from '../conversas'
-import { Btn, ErrorText, Soft, errorText, useBottomPad, useNow } from '../ui'
+import { Btn, ErrorText, Soft, errorText, useBottomPad, useVisibleNow } from '../ui'
 import { Badge } from '../ui/Badge'
 import { ConversationRow, personTitle } from '../ui/ConversationRow'
 import { FilterChips } from '../ui/FilterChips'
@@ -615,7 +615,7 @@ export function Conversas ({
   const styles = useStyles(makeStyles)
   const node = useNode()
   const bottomPad = useBottomPad()
-  const now = useNow(60000)
+  const now = useVisibleNow(60000)
   const hosted = node.hosted === true
   const unlocked = !!(node.passkey && node.passkey.status && node.passkey.status.unlocked === true)
   const { dm, pageKey } = useDmRequest()
@@ -1180,7 +1180,7 @@ export function Conversas ({
         <ConversationRow
           item={{ kind: 'dm', key: item.peer, preview: item.subtitle, mine: item.mine, at: item.at, unread: item.unread }}
           now={now}
-          onPress={() => onOpenThread(item.peer)}
+          onPress={() => onOpenThread(item.peer, item.unread === true ? { unread: true } : undefined)}
         />
       )
     }
@@ -1188,7 +1188,7 @@ export function Conversas ({
       <ConversationRow
         item={{ kind: 'group', key: item.group, name: item.title, visibility: item.visibility, image: item.image, imageAuthor: item.imageAuthor, preview: item.subtitle, mine: item.mine, at: item.at, unread: item.unread, ...seededThumbs.get(item.group) }}
         now={now}
-        onPress={() => onOpenGroup(item.group)}
+        onPress={() => onOpenGroup(item.group, item.unread > 0 ? { unread: true } : undefined)}
       />
     )
   }

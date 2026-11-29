@@ -502,7 +502,13 @@ function mountKeyboardScroll (file) {
     setOpenFailed () {},
     setCursor () {},
     releaseEnd () {},
-    settleOpen () {}
+    settleOpen () {},
+    shownBeforePlanRef: { current: false },
+    curtainLatchRef: { current: false },
+    openStartRef: { current: 0 },
+    setCurtainTick () {},
+    OPEN_CURTAIN_MS: 2500,
+    Date: { now: () => 0 }
   }
   const helperStart = src.indexOf('function clearKeyboardTimers (')
   const helper = helperStart === -1 ? '' : src.slice(helperStart, src.indexOf('\n}', helperStart) + 2)
@@ -674,6 +680,12 @@ test('quote jumps settle once, preserve the pin on failure and cancel on navigat
       setPlaced: (value) => { context.placed = value },
       setOpenFailed: (value) => { context.failed = value },
       setCursor: (value) => { context.cursor = value },
+      shownBeforePlanRef: { current: false },
+      curtainLatchRef: { current: false },
+      openStartRef: { current: 0 },
+      setCurtainTick () {},
+      OPEN_CURTAIN_MS: 2500,
+      Date: { now: () => 0 },
       setShowJump: (value) => { context.shown = value },
       useEffect: (effect, next) => {
         if (deps && next.every((value, i) => value === deps[i])) return
@@ -998,7 +1010,7 @@ test('both chats show the jump button whenever away from the end, with the unrea
     t.ok(src.includes('<JumpToEnd text={jump.text} hint={jump.hint} onPress={scrollToEnd} />'))
     // inTopics: Grupo hides the cue on its Tópicos tab; Mensagem has no such tab.
     const render = (env) => {
-      const ctx = { jumpState, unreadBelow, rows, gestureRows: rows, inTopics: false, ...env }
+      const ctx = { jumpState, unreadBelow, rows, gestureRows: rows, inTopics: false, covered: false, ...env }
       ctx.jump = runInNewContext(line[1], ctx)
       return { shown: runInNewContext(condition, ctx), jump: ctx.jump }
     }
@@ -1013,6 +1025,7 @@ test('both chats show the jump button whenever away from the end, with the unrea
     t.is(near.jump.text, '')
     t.absent(render({ showJump: false, cursor: 'u1', openKey: 'u1' }).shown, file + ' at the end the button goes away')
     if (file === 'Grupo') t.absent(render({ showJump: true, cursor: null, openKey: 'u1', inTopics: true }).shown, 'never on Tópicos')
+    t.absent(render({ showJump: true, cursor: null, openKey: 'u1', covered: true }).shown, file + ' never over the open cover')
   }
 })
 
@@ -1437,4 +1450,18 @@ test('the DM open walk asks the next older page when a page lands in the same ti
   render('c2')
   t.is(loads, 2, 'the page landed with loadingMore false on both renders, and the walk goes on')
   t.is(run.older, 2)
+})
+
+test('the group list stays under a sibling cover until the unread row is placed', (t) => {
+  const src = source('screens/Grupo.js')
+  const area = src.indexOf('<View style={styles.chatArea}>')
+  const list = src.indexOf('<GroupChatList', area)
+  const cover = src.indexOf('{covered ? <View style={styles.curtain}><Skeleton /></View> : null}', list)
+  const close = src.indexOf('</View>', cover)
+  t.ok(area > 0 && list > area && cover > list && close > cover, 'the cover is a sibling after the list, inside the wrapper')
+  t.ok(src.includes('keepVisiblePosition={placed}'), 'the list still keeps its position only once placed')
+  const empty = src.slice(src.indexOf('ListEmptyComponent={GroupListEmpty}'), src.indexOf('\n', src.indexOf('ListEmptyComponent={GroupListEmpty}')))
+  t.is(empty.trim(), 'ListEmptyComponent={GroupListEmpty}', 'the cover is not the empty slot')
+  t.absent(empty.includes('curtain'))
+  t.absent(empty.includes('covered'))
 })

@@ -1,6 +1,6 @@
 'use strict'
 
-// The seeder index reads (testimonial.pending, scrap.write) on a runtime
+// The seeder index reads (testimonial.pending, scrap.write, garden.help) on a runtime
 // without AbortController, as Bare has: the read must still go out and keep
 // its deadline over headers and body. Same harness as scraps.test.js; the
 // stubs ignore the signal like apps/app/worklet/bare-fetch.js does.
@@ -155,6 +155,25 @@ test('without AbortController: scrap.write against a 404 index is unavailable an
   t.alike(c.asked.map((u) => new URL(u).pathname).sort(), ['/index/follow/' + OTHER + '/' + c.key, '/index/scraps/' + OTHER].sort())
   const { entries } = await c.web.request('log.read', {})
   t.alike(entries.map((e) => e.record.type), ['member-cert'], 'only the member cert is in the log')
+  t.alike(c.internal, [])
+})
+
+// The Varandinha help reads /index/garden/ through the same seederIndexJson:
+// on Bare, before the guard, Regar on a followed balcony answered INTERNAL.
+test('without AbortController: garden.help against a 404 index is unavailable and writes nothing', async (t) => {
+  t.timeout(8000)
+  const c = await certified(t)
+  t.alike(await c.web.request('garden.set', { on: true }), { on: true })
+  await c.web.request('follow.add', { key: OTHER })
+  const before = (await c.web.request('log.read', {})).entries.map((e) => e.record.type)
+  t.ok(before.includes('garden') && before.includes('follow'), 'own flag and follow in the diary')
+  hideAbortController(t)
+  const start = Date.now()
+  t.alike(await errorPair(c.web.request('garden.help', { to: OTHER, pot: 0 })), UNAVAILABLE)
+  t.ok(Date.now() - start < LIMIT, 'under 5 s')
+  t.alike(c.asked.map((u) => new URL(u).pathname), ['/index/garden/' + OTHER])
+  const { entries } = await c.web.request('log.read', {})
+  t.alike(entries.map((e) => e.record.type), before, 'no garden-help written')
   t.alike(c.internal, [])
 })
 

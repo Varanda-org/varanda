@@ -3,7 +3,7 @@
 const fs = require('node:fs')
 const path = require('node:path')
 const nodeCrypto = require('node:crypto')
-const { verifyReport, verifyDmReport, verifyListingReport } = require('@varanda/core/lib/report')
+const { verifyReport, verifyReportBySigner, verifyDmReport, verifyListingReport } = require('@varanda/core/lib/report')
 const { verifyAppeal } = require('@varanda/core/lib/appeal')
 const { verifyModeratorCert } = require('@varanda/core/lib/cert')
 const { canonicalBody, verifyModRequest } = require('@varanda/core/lib/mod-request')
@@ -516,7 +516,7 @@ function createModRoutes ({
   async function reportStart (req, res, body) {
     needModeration()
     const member = hex64(body.member)
-    // Only a member linked to a Google account may report.
+    // Only a linked member may report (phone verification and link proof).
     if (accounts.contact(member) === null) throw refuse('nao-vinculado')
     // No per-member quota and no stored row (see `limits`): issuing a nonce
     // for someone else's key costs them nothing.
@@ -530,6 +530,13 @@ function createModRoutes ({
     // Only the field's presence and type before the nonce: the attachment
     // is decoded, sniffed and hashed for a request with a valid nonce only.
     if (withAnexo ? typeof body.anexo !== 'string' : body.anexo !== undefined) throw refuse('pedido-invalido')
+    // A core node's diary key is its signer's manifest hash, so it names the
+    // signer. Only on a plain v1 report (verifyReportBySigner), decided before
+    // the nonce is checked or spent.
+    const signer = body.signer === undefined ? null : hex64(body.signer)
+    if (signer !== null && (withAnexo || body.kind !== undefined ||
+      (body.writer !== undefined && body.writer !== null) ||
+      (body.group !== undefined && body.group !== null))) throw refuse('pedido-invalido')
     const member = hex64(body.member)
     const nonce = body.nonce
     const expiresAt = checkNonce(nonce, REPORT_NONCE_DOMAIN, [member])
@@ -569,14 +576,19 @@ function createModRoutes ({
       : { nonce, member, association, target, seq, writer, group, reason, text, quote }
     // The digest is of the bytes received, so another image fails here.
     if (anexo !== null) fields.anexo = anexo.sha256
-    if (!verifyReport(fields, signature).ok) throw refuse('assinatura-invalida')
+    const verdict = signer === null ? verifyReport(fields, signature) : verifyReportBySigner(fields, signature, signer)
+    if (!verdict.ok) throw refuse('assinatura-invalida')
     // Spent only now that the member's signature over it verified (no await
     // between the check above and this line, so two concurrent copies of one
     // signed report cannot both pass). A failed store write leaves it spent:
     // the app asks for a fresh nonce, and the store answers a retry of a
     // landed report as a duplicate.
     spend(spentReportNonces, nonce, expiresAt)
-    const { report: added, duplicate } = await storeAsync(() => moderation.add({ reporter: member, target, seq, writer, group, reason, text, quote, signature, nonce, anexo }))
+    // The signer rides on the row (never in a log) so a core report's
+    // signature stays checkable: a manifest key cannot yield it.
+    const row = { reporter: member, target, seq, writer, group, reason, text, quote, signature, nonce, anexo }
+    if (signer !== null) row.signer = signer
+    const { report: added, duplicate } = await storeAsync(() => moderation.add(row))
     log({ event: 'report', reason: duplicate ? 'duplicada' : 'nova' })
     send(res, 200, { id: added.id, duplicate })
     // A duplicate is a report the triage already has. A group message never

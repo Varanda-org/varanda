@@ -39,7 +39,7 @@ test('PostRow head targets take their hit area from hitSlopFor, never a fixed 4 
   const head = post.slice(post.indexOf('return (\n    <View style={styles.row}'), post.indexOf('<View style={[styles.headActions'))
   const slops = [...head.matchAll(/hitSlop=\{([^}]*)\}/g)].map((m) => m[1])
   t.alike(slops, ['repostedSlop', 'repostedFollowSlop', 'repostedSlop', 'avatarSlop', 'nameSlop', 'metaSlop', 'metaSlop'], 'reposted line, seguir, comentou line, avatar, name, @handle, date')
-  t.ok(post.includes("import { hitSlopFor } from '../hit'"))
+  t.ok(post.includes("import { hitSlopFor, hitPad } from '../hit'"))
   t.is(post.split('hitSlopFor(').length - 1, 5, 'one computed slop per target kind')
   t.ok(post.includes('paddingTop: ROW_PAD_TOP') && post.includes('marginBottom: REPOSTED_GAP'), 'the room the slop may use is the same value the layout uses')
   t.ok(post.includes('const headRoom = { left: 0, right: 0, top: headAbove, bottom: HEAD_ROOM_BELOW }'), 'name, handle and date grow up and down only')
@@ -59,6 +59,33 @@ test('PostRow "republicou" link pads to 28 pt and hitSlop lifts it to 44 pt', as
   t.ok(src.includes('marginTop: -REPOSTED_PAD_TOP') && src.includes('marginBottom: -REPOSTED_PAD_BOTTOM'), 'padding is cancelled by margins, nothing moves')
   const slop = hitSlopFor({ height: 18 + 8 + 2 }, { top: 16, bottom: 0 })
   t.is(28 + total(slop, 'y'), HIT, 'the box reaches 44 pt')
+})
+
+test('hitPad turns a slop into padding cancelled by margin, on top of the box style', async (t) => {
+  const { hitPad } = await load()
+  t.alike(hitPad({ top: 2, bottom: 2, left: 2, right: 2 }), { paddingTop: 2, marginTop: -2, paddingBottom: 2, marginBottom: -2, paddingLeft: 2, marginLeft: -2, paddingRight: 2, marginRight: -2 })
+  t.alike(hitPad({ top: 12, bottom: 4, left: 0, right: 0 }), { paddingTop: 12, marginTop: -12, paddingBottom: 4, marginBottom: -4 }, 'a side with no slop keeps the box style')
+  t.alike(hitPad({ top: 8, bottom: 0 }, { paddingTop: 8, marginTop: -8 }), { paddingTop: 16, marginTop: -16 }, 'adds to the padding the box already has')
+  t.alike(hitPad({ top: 4, bottom: 4, left: 2, right: 2 }, { paddingLeft: 2, minHeight: 28 }), { paddingTop: 4, marginTop: -4, paddingBottom: 4, marginBottom: -4, paddingLeft: 4, marginLeft: -2, paddingRight: 2, marginRight: -2, minHeight: 36 }, 'a minimum height grows too, or the padding would eat the content')
+  t.alike(hitPad({ top: -3, bottom: NaN }), {}, 'no slop, no style')
+  t.alike(hitPad(null), {})
+})
+
+test('PostRow head targets get the same area on the web, where hitSlop does nothing', (t) => {
+  const post = fs.readFileSync(path.join(__dirname, '../src/ui/PostRow.js'), 'utf8')
+  t.ok(post.includes("import { HIT_SLOP_WORKS } from '../hitSlopWorks'"), 'decided by a module pair, not Platform.OS')
+  t.ok(fs.readFileSync(path.join(__dirname, '../src/hitSlopWorks.web.js'), 'utf8').includes('export const HIT_SLOP_WORKS = false'))
+  t.ok(fs.readFileSync(path.join(__dirname, '../src/hitSlopWorks.native.js'), 'utf8').includes('export const HIT_SLOP_WORKS = true'))
+  t.ok(post.includes('const slopPad = (slop, base) => (HIT_SLOP_WORKS ? null : hitPad(slop, base))'), 'native keeps hitSlop alone')
+  for (const [pad, slop] of [['namePad', 'nameSlop'], ['metaPad', 'metaSlop'], ['avatarPad', 'avatarSlop'], ['repostedPad', 'repostedSlop'], ['repostedFollowPad', 'repostedFollowSlop']]) {
+    t.ok(post.includes('const ' + pad + ' = slopPad(' + slop), pad + ' comes from ' + slop)
+  }
+  t.ok(post.includes('[styles.avatar, avatarPad,'), 'avatar')
+  t.ok(post.includes('namePad, pressed && openAuthor'), 'name, after the stacked head box it adds to')
+  t.ok(post.includes('[styles.metaBox, metaPad,') && post.includes('[styles.timeBox, metaPad,'), '@handle and date')
+  t.is(post.split('[styles.repostedLink, repostedPad,').length - 1, 2, 'republicou and comentou lines')
+  t.ok(post.includes('[styles.repostedFollow, repostedFollowPad,'), 'seguir')
+  t.ok(post.includes('slopPad(repostedSlop, { paddingTop: REPOSTED_PAD_TOP, paddingBottom: REPOSTED_PAD_BOTTOM, marginTop: -REPOSTED_PAD_TOP, marginBottom: -REPOSTED_PAD_BOTTOM })'), 'the reposted pad starts from its own style')
 })
 
 test('EmojiPicker group tabs are 44 pt tall', (t) => {

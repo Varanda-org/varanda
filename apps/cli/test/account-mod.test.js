@@ -18,8 +18,9 @@ const b4a = require('b4a')
 const crypto = require('hypercore-crypto')
 const { createIssuerCert, createModeratorCert } = require('@varanda/core/lib/cert')
 const { createSnapshot, createHiddenList, hiddenRef, MAX_BLOCKED, MAX_SNAPSHOT_BYTES } = require('@varanda/core/lib/blocklist')
-const { signReport, signListingReport, signDmReport } = require('@varanda/core/lib/report')
+const { signReport, signListingReport, signDmReport, verifyReportBySigner } = require('@varanda/core/lib/report')
 const { signAppeal } = require('@varanda/core/lib/appeal')
+const { diaryKeyOfSigner } = require('@varanda/core/lib/diary-signer')
 const { signModRequest, canonicalBody, MAX_CHANGE_IDS } = require('@varanda/core/lib/mod-request')
 const { createGoogle } = require('../lib/account/google')
 const { openAccountStore } = require('../lib/account/store')
@@ -96,6 +97,12 @@ async function fakeGoogle (t) {
 function keys () {
   const kp = crypto.keyPair()
   return { kp, hex: b4a.toString(kp.publicKey, 'hex') }
+}
+
+// A core node: the diary key is the manifest hash of the signer.
+function coreKeys () {
+  const kp = crypto.keyPair()
+  return { kp, signer: b4a.toString(kp.publicKey, 'hex'), hex: b4a.toString(diaryKeyOfSigner(kp.publicKey), 'hex') }
 }
 
 function issuer () {
@@ -334,6 +341,7 @@ test('reports: linked start and signed report; unlinked, replay, wrong target, o
   const rows = s.moderation.list({ status: 'aberta' }).reports
   t.is(rows.length, 1, 'one row')
   t.is(rows[0].reporter, s.ana.hex)
+  t.absent(Object.hasOwn(rows[0], 'signer'), 'a browser report row has no signer key')
   t.is(rows[0].target, s.bia.hex)
   t.is(rows[0].seq, 3)
   t.is(rows[0].quote, 'post\ncitado')
@@ -377,6 +385,94 @@ test('reports: linked start and signed report; unlinked, replay, wrong target, o
 
   const getReport = await s.api('GET', '/account/report')
   t.is(getReport.status, 404, 'no GET of a report')
+  noLeak(t, s)
+})
+
+test('reports: a core diary names its signer; v1 only, nonce spent only by a verified report', async (t) => {
+  const s = await setup(t)
+  const SUB_D = '5555555555555555555555'
+  const EMAIL_D = 'dora@example.test'
+  const dora = coreKeys()
+  await linkDirect(s.accounts, s.iss, dora, 'dora', SUB_D, EMAIL_D)
+  const spent = () => s.server.modStats().spentReportNonces
+
+  const unlinked = await s.api('POST', '/account/report/start', { body: { member: coreKeys().hex } })
+  t.is(unlinked.status, 403)
+  t.alike(unlinked.body, { error: 'nao-vinculado' }, 'an unlinked core diary')
+
+  const started = await s.api('POST', '/account/report/start', { body: { member: dora.hex } })
+  t.is(started.status, 200, started.text)
+  const nonce = started.body.nonce
+  const fields = { nonce, member: dora.hex, association: s.iss.association, target: s.bia.hex, seq: 4, reason: 'assedio', text: 'ofensivo', quote: 'post citado' }
+  const signature = signReport(fields, dora.kp)
+  const body = { member: dora.hex, nonce, target: s.bia.hex, seq: 4, reason: 'assedio', text: 'ofensivo', quote: 'post citado', signature, signer: dora.signer }
+  const post = (b) => s.api('POST', '/account/report', { body: b })
+
+  // None of these spends the nonce.
+  const wrong = await post({ ...body, signer: keys().hex })
+  t.is(wrong.status, 400)
+  t.alike(wrong.body, { error: 'assinatura-invalida' }, 'another signer')
+  t.alike((await post({ ...body, signer: dora.hex })).body, { error: 'assinatura-invalida' }, 'the diary key as its own signer')
+  const { signer, ...noSigner } = body
+  t.alike((await post(noSigner)).body, { error: 'assinatura-invalida' }, 'without signer the diary key is taken as the signer')
+  for (const bad of [null, 7, '', dora.signer.toUpperCase(), dora.signer.slice(2), dora.signer + '00', [dora.signer]]) {
+    t.alike((await post({ ...body, signer: bad })).body, { error: 'pedido-invalido' }, 'malformed signer ' + JSON.stringify(bad).slice(0, 12))
+  }
+  t.alike((await post({ ...body, writer: 'a1'.repeat(32), group: 'b2'.repeat(32) })).body, { error: 'pedido-invalido' }, 'with writer and group')
+  t.alike((await post({ ...body, writer: 'a1'.repeat(32) })).body, { error: 'pedido-invalido' }, 'with writer alone')
+  t.alike((await post({ ...body, group: 'b2'.repeat(32) })).body, { error: 'pedido-invalido' }, 'with group alone')
+  for (const kind of ['dm', 'listing']) {
+    t.alike((await post({ ...body, kind })).body, { error: 'pedido-invalido' }, 'kind ' + kind)
+  }
+  const anexo = await s.api('POST', '/account/report/anexo', { body: { ...body, anexo: 'AAAA' } })
+  t.alike(anexo.body, { error: 'pedido-invalido' }, 'the anexo route')
+  const eve = coreKeys()
+  const eveSig = signReport(fields, eve.kp)
+  const forged = await post({ ...body, signature: eveSig, signer: eve.signer })
+  t.is(forged.status, 400)
+  t.alike(forged.body, { error: 'assinatura-invalida' }, 'a statement for dora signed by another core key')
+  t.is(spent(), 0, 'no refused request spent the nonce')
+
+  const ok = await post(body)
+  t.is(ok.status, 200, 'the same nonce with the right signer: ' + ok.text)
+  t.is(ok.body.duplicate, false)
+  t.is(spent(), 1)
+  const row = s.moderation.get(ok.body.id)
+  t.is(row.reporter, dora.hex, 'the reporter is the diary key')
+  t.is(row.signature, signature)
+  t.is(row.signer, dora.signer, 'the signer is stored')
+  const rowFields = { nonce: row.nonce, member: row.reporter, association: s.iss.association, target: row.target, seq: row.seq, reason: row.reason, text: row.text, quote: row.quote }
+  t.is(verifyReportBySigner(rowFields, row.signature, row.signer).ok, true, 'the stored row re-verifies')
+  t.alike((await post(body)).body, { error: 'expirado' }, 'a replay')
+
+  const again = await s.api('POST', '/account/report/start', { body: { member: dora.hex } })
+  const fields2 = { ...fields, nonce: again.body.nonce }
+  const dup = await post({ ...body, nonce: again.body.nonce, signature: signReport(fields2, dora.kp) })
+  t.is(dup.status, 200, dup.text)
+  t.alike(dup.body, { id: ok.body.id, duplicate: true }, 'the same report again')
+
+  const third = await s.api('POST', '/account/report/start', { body: { member: dora.hex } })
+  const accountFields = { nonce: third.body.nonce, member: dora.hex, association: s.iss.association, target: s.ana.hex, seq: null, reason: 'spam', text: '', quote: '' }
+  const account = await post({ member: dora.hex, nonce: third.body.nonce, target: s.ana.hex, seq: null, reason: 'spam', text: '', quote: '', signature: signReport(accountFields, dora.kp), signer: dora.signer })
+  t.is(account.status, 200, 'an account report (seq null): ' + account.text)
+
+  const { session } = await signIn(s)
+  const list = await s.api('GET', '/account/mod/api/reports?estado=aberta', { cookie: sessionCookie(session) })
+  t.is(list.status, 200)
+  const shown = list.body.reports.find((r) => r.id === ok.body.id)
+  t.alike(shown.reporter, { member: dora.hex, username: 'dora' })
+  t.absent(list.text.includes(EMAIL_D), 'no e-mail in the panel')
+  t.absent(list.text.includes(SUB_D), 'no sub in the panel')
+  t.absent(list.text.includes(dora.signer), 'no signer in the panel')
+  t.absent(list.text.includes(signature), 'no signature in the panel either')
+  const decided = await s.api('POST', '/account/mod/api/reports/' + account.body.id + '/decide', { cookie: sessionCookie(session), body: { decision: 'descartar' } })
+  t.is(decided.status, 200, decided.text)
+  t.absent(decided.text.includes(dora.signer), 'no signer in a decision answer')
+  const file = JSON.parse(fs.readFileSync(path.join(s.dir, 'moderation.json'), 'utf8'))
+  t.ok(file.events.some((e) => e.reportId === account.body.id), 'the decision left an event')
+  t.absent(JSON.stringify(file.events).includes(dora.signer), 'no signer in the events')
+  t.is(file.reports[ok.body.id].signer, dora.signer, 'the file keeps the signer')
+  t.absent(s.logs.join('\n').includes(dora.signer.slice(0, 16)), 'logs: no signer')
   noLeak(t, s)
 })
 

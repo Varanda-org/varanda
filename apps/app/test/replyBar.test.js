@@ -15,7 +15,7 @@ function between (source, start, end) {
 // Execute the actual handlers and useAction lock without loading native UI.
 function handlers (onSend, onExpand = async () => false, off = false, onAttach = async () => false) {
   let text = 'resposta'
-  const actionSource = between(read('ui/index.js'), 'export function useAction () {', '// Date.now()').replace('export ', '')
+  const actionSource = between(read('ui/index.js'), 'export function useAction () {', '// Date.now()').replace(/^export /gm, '')
   const useAction = new Function('useState', 'useRef', 'useCallback', 'errorText', actionSource + '\nreturn useAction') // eslint-disable-line no-new-func
   const action = useAction(() => [false, () => {}], (value) => ({ current: value }), (fn) => fn, (err) => err.message)()
   const code = between(src, '  const send = async () => {', '  const grow = (event) => {')

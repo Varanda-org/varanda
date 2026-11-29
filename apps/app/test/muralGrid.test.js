@@ -50,7 +50,7 @@ test('a tile opens its post even when the cover failed', (t) => {
   // itself must not exist inside a tile.
   t.ok(media.includes('tapRetry={false}'), 'no nested retry button')
   const view = require('fs').readFileSync(require('path').join(__dirname, '..', 'src', 'ui', 'MediaView.js'), 'utf8')
-  t.ok(view.includes('const press = failed ? (tapRetry ? retry : undefined) : onPress'), 'MediaView honours tapRetry')
+  t.ok(view.includes('const press = failed || heldTile ? (tapRetry ? tap : undefined) : onPress'), 'MediaView honours tapRetry')
 })
 
 test('the listing card is gone, ListingTile carries the retry rule', (t) => {

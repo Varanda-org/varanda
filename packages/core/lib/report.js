@@ -1,9 +1,12 @@
 'use strict'
 
-// A member's report (docs/rpc.md 5.20): the reporter's diary key signs a
-// domain-separated statement that binds one account-service step (single-use
-// nonce) to the reporter, the association, the reported diary, the reported
-// post (seq, or '' for the whole account), a reason, the reporter's own text
+// A member's report (docs/rpc.md 5.20): the browser node's diary key signs a
+// domain-separated statement (a core node's diary key is a manifest hash, so
+// its diary signer signs the same statement and the request names that
+// signer, `verifyReportBySigner`, docs/protocol.md section 1) that binds one
+// account-service step (single-use nonce) to the reporter, the association,
+// the reported diary, the reported post (seq, or '' for the whole account), a
+// reason, the reporter's own text
 // and the quoted post text. Text and quote enter the payload as digests, so a
 // LF inside a post can never shift the framing. The bytes start with
 // 'varanda-report-v1', so a signature over them can never be a certificate,
@@ -45,12 +48,14 @@
 // distinct prefix keeps a diary post report from ever verifying as a listing
 // report and back, so the account service can route the two apart.
 //
-// Pure: b4a, hypercore-crypto, ./safe and ./records only (loaded by the
-// browser bundle and the account service alike; no '#fs', no network).
+// Pure: b4a, hypercore-crypto, ./safe, ./records and ./diary-signer only
+// (loaded by the browser bundle and the account service alike; no '#fs', no
+// network).
 const b4a = require('b4a')
 const crypto = require('hypercore-crypto')
 const { isUnsafe } = require('./safe')
 const { MAX_TEXT, MAX_LOG_BLOCKS } = require('./records')
+const { isDiaryOfSigner } = require('./diary-signer')
 
 const PREFIX = 'varanda-report-v1'
 const PREFIX_V2 = 'varanda-report-v2'
@@ -200,6 +205,32 @@ function verifyReport (fields, signatureHex) {
     if (checkFields(fields) !== null) return { ok: false, reason: 'malformed' }
     if (typeof signatureHex !== 'string' || !HEX128.test(signatureHex)) return { ok: false, reason: 'malformed' }
     const ok = crypto.verify(reportPayload(fields), b4a.from(signatureHex, 'hex'), b4a.from(fields.member, 'hex'))
+    return ok ? { ok: true } : { ok: false, reason: 'bad-signature' }
+  } catch {
+    return { ok: false, reason: 'malformed' }
+  }
+}
+
+// A core node's diary key is the hash of its signer's one-signer manifest
+// (docs/protocol.md section 1), not the signer, so verifyReport cannot check
+// its v1 report. The caller names the signer; it must own `member`, and the
+// unchanged v1 statement must verify under it. Only v1 (no writer, group or
+// anexo). The v1 keys are copied once, so the values checked are the values
+// signed. -> { ok: true } | { ok: false, reason: 'malformed' | 'bad-signer' |
+// 'bad-signature' }. Never throws.
+function verifyReportBySigner (fields, signatureHex, signerHex) {
+  try {
+    if (!isPlainObject(fields)) return { ok: false, reason: 'malformed' }
+    const { nonce, member, association, target, seq, reason, text, quote, writer, group, anexo } = fields
+    for (const v of [writer, group, anexo]) {
+      if (v !== undefined && v !== null) return { ok: false, reason: 'malformed' }
+    }
+    const snap = { nonce, member, association, target, seq, reason, text, quote }
+    if (checkFields(snap) !== null) return { ok: false, reason: 'malformed' }
+    if (typeof signatureHex !== 'string' || !HEX128.test(signatureHex)) return { ok: false, reason: 'malformed' }
+    if (typeof signerHex !== 'string' || !HEX64.test(signerHex)) return { ok: false, reason: 'malformed' }
+    if (!isDiaryOfSigner(snap.member, signerHex)) return { ok: false, reason: 'bad-signer' }
+    const ok = crypto.verify(reportPayload(snap), b4a.from(signatureHex, 'hex'), b4a.from(signerHex, 'hex'))
     return ok ? { ok: true } : { ok: false, reason: 'bad-signature' }
   } catch {
     return { ok: false, reason: 'malformed' }
@@ -380,6 +411,7 @@ module.exports = {
   reportPayload,
   signReport,
   verifyReport,
+  verifyReportBySigner,
   dmReportPayload,
   signDmReport,
   verifyDmReport,

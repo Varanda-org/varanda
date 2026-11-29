@@ -82,7 +82,8 @@ import { Animated, Platform, Pressable, StyleSheet, Text, View, useWindowDimensi
 import { displayText } from '@varanda/rpc'
 import { doubleTapPlan, pendingOpen, tapKind } from '../doubleTap'
 import { compactTime, formatCount, relativeTime } from '../format'
-import { hitSlopFor } from '../hit'
+import { hitSlopFor, hitPad } from '../hit'
+import { HIT_SLOP_WORKS } from '../hitSlopWorks'
 import { hasLink, textWithoutHrefs } from '../links'
 import { embedOf, sameMusicPage } from '../musicEmbed'
 import { musicRefOf } from '../music'
@@ -120,7 +121,7 @@ import { captionWidthNext, headActionsKey, headReserveOf, headStacks, openedNext
 import { useReduceMotion } from './StackLayer'
 import { closeRow, countRowRender, openRow, perfOn } from '../perfMarks'
 import { PerfListId } from './screenVisible'
-import { QuoteCard, quotePlayerOf } from './QuoteCard'
+import { QuoteCard, quoteHasCard } from './QuoteCard'
 import { screenReaderOn } from './screenReader'
 import { LARGE_TEXT, layout, radius, space, type } from './theme'
 import { useStyles, useTheme } from './ThemeProvider'
@@ -549,6 +550,14 @@ function PostRowView ({
   const repostedSlop = hitSlopFor({ height: REPOSTED_ROW + REPOSTED_PAD_TOP + REPOSTED_PAD_BOTTOM }, { ...repostedRoom(REPOSTED_ROW), bottom: Math.max(0, repostedRoom(REPOSTED_ROW).bottom - REPOSTED_PAD_BOTTOM) })
   // "seguir" is about 40 pt wide, with 8 pt of gap to its left.
   const repostedFollowSlop = { ...hitSlopFor({ height: REPOSTED_FOLLOW_ROW }, repostedRoom(REPOSTED_FOLLOW_ROW)), left: 2, right: 2 }
+  // Where hitSlop does nothing (the web), the same area is padding with an
+  // equal negative margin, added to each box's own padding, margin and height.
+  const slopPad = (slop, base) => (HIT_SLOP_WORKS ? null : hitPad(slop, base))
+  const namePad = slopPad(nameSlop, stackHead ? { minHeight: headReserve.height, paddingRight: headPad } : undefined)
+  const metaPad = slopPad(metaSlop)
+  const avatarPad = slopPad(avatarSlop)
+  const repostedPad = slopPad(repostedSlop, { paddingTop: REPOSTED_PAD_TOP, paddingBottom: REPOSTED_PAD_BOTTOM, marginTop: -REPOSTED_PAD_TOP, marginBottom: -REPOSTED_PAD_BOTTOM })
+  const repostedFollowPad = slopPad(repostedFollowSlop, { paddingLeft: 2, paddingRight: 2, minHeight: REPOSTED_FOLLOW_ROW })
   const bar = fn(onReply) || fn(onRepost) || fn(onQuote) || fn(onLike) || href !== null
   // Composed label for the post body element: author, reply-to, text, date.
   // The avatar link already provides profile access, so name here is context.
@@ -590,7 +599,9 @@ function PostRowView ({
   const textOut = hasText && numberOfLines === 0 && (hasLink(body) || (!!openMention && hasMention(body)) || (tagsOn && hasHashtag(body)))
   // The screen gives a quote its own handler carrying the quoted author.
   const quoteMention = (quoteOn && otherPress(quote.onOpenMention)) || openMention
-  const quoteOut = quoteOn && ((typeof quote.text === 'string' && !!quoteMention && hasMention(quote.text)) || quotePlayerOf(quote) !== null)
+  // A quote with a link card (a player or a plain link) or a handled mention
+  // stays reachable: inside the hidden press area its links would be lost.
+  const quoteOut = quoteOn && ((typeof quote.text === 'string' && !!quoteMention && hasMention(quote.text)) || quoteHasCard(quote))
   const quoteProp = quoteOn ? { ...quote, onOpen: otherPress(quote.onOpen), onOpenMention: quoteMention } : quote
   const label = textOut ? bodyParts.filter((part) => part !== shownText).join('. ') : bodyLabel
   const textNode = hasText
@@ -652,7 +663,7 @@ function PostRowView ({
               disabled={!openReposter}
               onPress={openReposter}
               hitSlop={repostedSlop}
-              style={({ pressed }) => [styles.repostedLink, pressed && openReposter && styles.pressed]}
+              style={({ pressed }) => [styles.repostedLink, repostedPad, pressed && openReposter && styles.pressed]}
             >
               <Icon name='republicar' size={14} color={colors.soft} />
               <Text style={styles.repostedText} numberOfLines={1}>{reposterName + ' republicou'}</Text>
@@ -666,7 +677,7 @@ function PostRowView ({
                   disabled={!!followPending}
                   onPress={followReposter}
                   hitSlop={repostedFollowSlop}
-                  style={({ pressed }) => [styles.repostedFollow, followPending && styles.disabled, pressed && styles.pressed]}
+                  style={({ pressed }) => [styles.repostedFollow, repostedFollowPad, followPending && styles.disabled, pressed && styles.pressed]}
                 >
                   <Text style={styles.repostedFollowText}>seguir</Text>
                 </Pressable>
@@ -683,7 +694,7 @@ function PostRowView ({
                 disabled={!openCommenter}
                 onPress={openCommenter}
                 hitSlop={repostedSlop}
-                style={({ pressed }) => [styles.repostedLink, pressed && openCommenter && styles.pressed]}
+                style={({ pressed }) => [styles.repostedLink, repostedPad, pressed && openCommenter && styles.pressed]}
               >
                 <Icon name='resposta' size={14} color={colors.soft} />
                 <Text style={styles.repostedText} numberOfLines={1}>{commenterLabel}</Text>
@@ -698,7 +709,7 @@ function PostRowView ({
           disabled={!openAuthor}
           onPress={openAuthor}
           hitSlop={avatarSlop}
-          style={({ pressed }) => [styles.avatar, pressed && openAuthor && styles.pressed]}
+          style={({ pressed }) => [styles.avatar, avatarPad, pressed && openAuthor && styles.pressed]}
         >
           <Avatar name={who.avatarName} publicKey={author} size={40} picture={avatar} persist={persistMode(persistMedia)} />
         </Pressable>
@@ -730,7 +741,7 @@ function PostRowView ({
                     onLongPress={bodyLongPress}
                     delayLongPress={350}
                     hitSlop={nameSlop}
-                    style={({ pressed }) => [styles.nameBox, handle && styles.nameBeside, stackHead && { width: '100%', paddingRight: headPad, minHeight: headReserve.height, justifyContent: 'center' }, pressed && openAuthor && styles.pressed]}
+                    style={({ pressed }) => [styles.nameBox, handle && styles.nameBeside, stackHead && { width: '100%', paddingRight: headPad, minHeight: headReserve.height, justifyContent: 'center' }, namePad, pressed && openAuthor && styles.pressed]}
                   >
                     <Text style={styles.name} numberOfLines={1}>{title}</Text>
                   </Pressable>
@@ -744,7 +755,7 @@ function PostRowView ({
                         onLongPress={bodyLongPress}
                         delayLongPress={350}
                         hitSlop={metaSlop}
-                        style={({ pressed }) => [styles.metaBox, pressed && open && styles.pressed]}
+                        style={({ pressed }) => [styles.metaBox, metaPad, pressed && open && styles.pressed]}
                       >
                         <Text style={styles.handle} numberOfLines={1}>{handle}</Text>
                       </Pressable>
@@ -759,7 +770,7 @@ function PostRowView ({
                     delayLongPress={350}
                     {...a11yOpen}
                     hitSlop={metaSlop}
-                    style={({ pressed }) => [styles.timeBox, pressed && open && styles.pressed]}
+                    style={({ pressed }) => [styles.timeBox, metaPad, pressed && open && styles.pressed]}
                   >
                     <Text style={styles.time} numberOfLines={1}>{(handle ? '\u00a0· ' : stackHead ? '' : '· ') + (sending ? SENDING_LABEL : time)}</Text>
                   </Pressable>
@@ -808,6 +819,8 @@ function PostRowView ({
           {quoteNode || (!videoAbove && previewNode) || Array.isArray(poll) || (event && typeof event === 'object')
             ? (
               <View style={styles.cards}>
+                {/* A lifted quote keeps its place, before the post's own card. */}
+                {quoteOut ? quoteNode : null}
                 {quoteNode && !quoteOut
                   ? (
                     <Pressable accessible={false} tabIndex={-1} onPress={openTap} disabled={!open}>
@@ -818,7 +831,6 @@ function PostRowView ({
                     )
                   : null}
                 {videoAbove ? null : previewNode}
-                {quoteOut ? quoteNode : null}
                 {Array.isArray(poll) ? <PollCard author={author} seq={seq} poll={poll} /> : null}
                 {!Array.isArray(poll) && event && typeof event === 'object' ? <EventCard author={author} seq={seq} event={event} /> : null}
               </View>
