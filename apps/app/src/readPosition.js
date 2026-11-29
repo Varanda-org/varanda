@@ -132,6 +132,21 @@ export function settleStep (count, max = SETTLE_TRIES) {
   return { again: count < max, next: count + 1, wait: Math.min(1000, 50 * 2 ** count) }
 }
 
+// How long the opening cover may hide the list. Past this it comes off even
+// if the landing never finished: a stuck cover is worse than the jump.
+export const OPEN_CURTAIN_MS = 2500
+
+// A cover over a list the reader already saw, or one that never comes off,
+// is worse than the jump onto the first unread row.
+export function openCurtain ({ placed, planKind, hint, elapsedMs, shownBeforePlan }) {
+  if (placed) return false
+  if (elapsedMs >= OPEN_CURTAIN_MS) return false
+  if (shownBeforePlan) return false
+  if (planKind === 'row' || planKind === 'older') return true
+  if (planKind === null && hint === true) return true
+  return false
+}
+
 // A moving cursor re-arms the short seen wait. Past this the mark is sent
 // anyway, so a scroll that never rests still marks and the next open moves
 // forward. A covered screen flushes a mark already armed and never arms a

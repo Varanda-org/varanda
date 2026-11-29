@@ -53,7 +53,7 @@ test('Conversas is one list with three chips, a pinned Pedidos dot and nav pushe
   t.ok(src.includes('accessibilityLabel={title + (dot ? part.news : \'\')}'), 'each part speaks its full title and its own news')
   t.absent(src.includes('<Mensagens') || src.includes('setView('), 'the request folder is a stacked screen, not an inline view')
   t.ok(src.includes('onOpenCommunities()'), 'the Comunidades row pushes the browse screen')
-  t.ok(src.includes('onOpenThread(item.peer)') && src.includes('onOpenGroup(item.group)'))
+  t.ok(src.includes('onOpenThread(item.peer, item.unread === true ? { unread: true } : undefined)') && src.includes('onOpenGroup(item.group, item.unread > 0 ? { unread: true } : undefined)'), 'rows open their chat, with the unread hint only when there is unread')
   t.ok(src.includes('<NovaConversa') && src.includes('open={composing === true}'), 'the "+" opens the NovaConversa sheet')
   t.ok(src.includes('<NovaComunidade'), 'Nova comunidade still creates from the sheet')
   t.ok(src.includes('eachLimited(wanted, INFO_AT_ONCE,') && src.includes('export const INFO_AT_ONCE = 4'), 'bounded community.info reads')

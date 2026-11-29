@@ -204,3 +204,36 @@ test('seenStep drops, flushes, holds or waits, and flushes at 1500 ms', async (t
     t.is(seenStep({ ...ready, ...patch }), wanted, label)
   }
 })
+
+test('openCurtain covers an unread landing and then gives up', async (t) => {
+  const { openCurtain, OPEN_CURTAIN_MS } = await import('../src/readPosition.js')
+  t.is(OPEN_CURTAIN_MS, 2500)
+  const base = { placed: false, planKind: 'row', hint: false, elapsedMs: 0, shownBeforePlan: false }
+  const rows = [
+    [{ placed: true, planKind: 'row', hint: true, elapsedMs: 0, shownBeforePlan: false }, false, 'placed beats a row'],
+    [{ placed: true, planKind: 'older', hint: true, elapsedMs: OPEN_CURTAIN_MS - 1, shownBeforePlan: true }, false, 'placed beats an older plan, a hint and a list already seen'],
+    [{ placed: true, planKind: null, hint: true, elapsedMs: OPEN_CURTAIN_MS }, false, 'placed beats the deadline and a hint'],
+    [{ elapsedMs: OPEN_CURTAIN_MS, planKind: 'row', hint: true, shownBeforePlan: false }, false, 'at the deadline the cover is off'],
+    [{ elapsedMs: OPEN_CURTAIN_MS, planKind: 'older', hint: true }, false, 'at the deadline an older walk is off'],
+    [{ elapsedMs: OPEN_CURTAIN_MS, planKind: null, hint: true }, false, 'at the deadline a hint is off'],
+    [{ elapsedMs: OPEN_CURTAIN_MS + 5, planKind: 'older', hint: true }, false, 'past the deadline the cover is off'],
+    [{ elapsedMs: OPEN_CURTAIN_MS - 1, planKind: 'row' }, true, 'a row just before the deadline stays covered'],
+    [{ elapsedMs: OPEN_CURTAIN_MS - 1, planKind: 'older' }, true, 'an older walk just before the deadline stays covered'],
+    [{ elapsedMs: OPEN_CURTAIN_MS - 1, planKind: null, hint: true }, true, 'a hint just before the deadline stays covered'],
+    [{ elapsedMs: OPEN_CURTAIN_MS - 1, planKind: 'end', hint: true }, false, 'an end plan just before the deadline stays open'],
+    [{ elapsedMs: OPEN_CURTAIN_MS - 1, planKind: null, hint: false }, false, 'no plan and no hint stays open'],
+    [{ elapsedMs: OPEN_CURTAIN_MS - 1, shownBeforePlan: true, planKind: 'row' }, false, 'a list already seen beats a row plan'],
+    [{ elapsedMs: OPEN_CURTAIN_MS - 1, shownBeforePlan: true, planKind: 'older', hint: true }, false, 'a list already seen beats an older plan'],
+    [{ planKind: null, hint: true }, true, 'a hint with no plan yet is covered'],
+    [{ planKind: null, hint: false }, false, 'no hint and no plan is not covered'],
+    [{ planKind: null, hint: undefined }, false, 'an unknown hint is not a hint'],
+    [{ planKind: 'end', hint: true }, false, 'an end plan with a hint is not covered'],
+    [{ planKind: 'end', hint: false }, false, 'an end plan stays open'],
+    [{ planKind: 'row' }, true, 'a row plan is covered'],
+    [{ planKind: 'older' }, true, 'an older plan is covered'],
+    [{ shownBeforePlan: true, planKind: null, hint: true }, false, 'a list already seen beats a hint with no plan']
+  ]
+  for (const [patch, wanted, label] of rows) {
+    t.is(openCurtain({ ...base, ...patch }), wanted, label)
+  }
+})
