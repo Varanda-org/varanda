@@ -4,7 +4,7 @@ Branch `perf/chat-hidden-clocks`, empilhada em `fix/group-open-unread-hint` (mex
 
 ## Causa
 
-`perf/hidden-screen-clocks` parou o relógio de minuto de 15 telas escondidas ou cobertas, mas deixou de fora a conversa de grupo (`apps/app/src/screens/Grupo.js:892`), a tela da comunidade (`apps/app/src/screens/Comunidade.js:214`) e a aba Conversas (`apps/app/src/screens/Conversas.js:618`), porque outros PRs desta série mexem nesses arquivos. Com um grupo aberto por cima da comunidade ou de Conversas, as telas de baixo continuavam renderizando a cada minuto sem que ninguém visse.
+`perf/hidden-screen-clocks` parou o relógio de minuto em 15 pontos de 13 telas escondidas ou cobertas, mas deixou de fora a conversa de grupo (`apps/app/src/screens/Grupo.js:892`), a tela da comunidade (`apps/app/src/screens/Comunidade.js:214`) e a aba Conversas (`apps/app/src/screens/Conversas.js:618`), porque outros PRs desta série mexem nesses arquivos. Com um grupo aberto por cima da comunidade ou de Conversas, as telas de baixo continuavam renderizando a cada minuto sem que ninguém visse.
 
 ## Mudança
 
