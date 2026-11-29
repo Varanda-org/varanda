@@ -39,7 +39,7 @@ import { useOutbox } from '../outboxProvider'
 import { UNCERTAIN_MESSAGE } from '../outbox'
 import { canDiscard } from '../outboxSeal'
 import { deletePostRows } from '../deletion'
-import { pinnedContentStyle } from '../profileBar'
+import { newItemsPillTop, pinnedContentStyle } from '../profileBar'
 import { revokeDeletedMedia } from '../media/cache'
 import { formatCount, relativeTime } from '../format'
 import { isLastLogPage, logRows, mergeOlderRows, oldestSeq, settleSeeded, settleSpan, shouldReloadDiario } from '../paging'
@@ -1343,7 +1343,7 @@ function DiarioList ({ active, refresh, onSettings, onReply, onPublish, onOpenTh
         onScrollFrame={bar.handleScrollFrame}
         onDragState={bar.handleDragState}
         listRef={listRef}
-        newItemsTop={info !== null && bar.interactive ? insets.top + BAR + (bar.pinned && segmentedHeight !== null ? segmentedHeight : 0) + 8 : undefined}
+        newItemsTop={newItemsPillTop(insets.top, BAR, info !== null && bar.interactive, bar.pinned && segmentedHeight !== null ? segmentedHeight : 0)}
         newItems={{
           label: 'ver novidades',
           visible: ownGrew || heldNew,

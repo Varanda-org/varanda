@@ -2370,8 +2370,8 @@ function Member () {
   const openQuotes = useCallback(({ ref } = {}) => {
     pushScreen({ screen: 'citacoes', key: ref, params: {} })
   }, [pushScreen])
-  const openGroup = useCallback((group) => {
-    pushScreen({ screen: 'grupo', key: typeof group === 'string' ? group.toLowerCase() : group, params: {} })
+  const openGroup = useCallback((group, options) => {
+    pushScreen({ screen: 'grupo', key: typeof group === 'string' ? group.toLowerCase() : group, params: options && options.unread === true ? { unread: true } : {} })
   }, [pushScreen])
   const openTopic = useCallback((group, ref, root) => {
     if (typeof group !== 'string' || !ref) return
@@ -3124,7 +3124,7 @@ function Member () {
       const initial = options && (typeof options.draft === 'string' || options.card) ? { draft: options.draft, card: options.card || null } : null
       // A thread of a key the Página moved from is its own entry, never the new key's thread with the same peer.
       const oldPage = options && typeof options.oldPage === 'string' ? options.oldPage : null
-      pushScreen({ screen: 'mensagem', key, params: { ...(initial ? { initial } : {}), ...(oldPage ? { oldPage } : {}) } })
+      pushScreen({ screen: 'mensagem', key, params: { ...(initial ? { initial } : {}), ...(oldPage ? { oldPage } : {}), ...(options && options.unread === true ? { unread: true } : {}) } })
     }
     if (!(options && options.context && typeof key === 'string')) {
       pageDmGen.current++
@@ -4264,7 +4264,7 @@ function Member () {
         return (
           <StackLayer key={i + ':' + entry.screen + ':' + entry.key + ':' + nodeEpoch} motion={stackMotion} index={i} entry={entry} onPop={goBack}>
             {entry.screen === 'grupo'
-              ? <Grupo group={entry.key} isTop={i === stack.length - 1} onBack={goBack} onOpenCommunity={openCommunity} onOpenMember={openMember} onOpenMention={mentionHandler} onReport={setReport} onSeen={bumpSeen} onMessage={openMessage} onOpenTopic={openTopic} />
+              ? <Grupo group={entry.key} isTop={i === stack.length - 1} onBack={goBack} onOpenCommunity={openCommunity} onOpenMember={openMember} onOpenMention={mentionHandler} onReport={setReport} onSeen={bumpSeen} onMessage={openMessage} onOpenTopic={openTopic} unreadHint={entry.params.unread === true ? true : undefined} />
               : entry.screen === 'comunidade-info'
                 ? <ComunidadeInfo community={entry.key} onBack={goBack} onOpenMember={openMember} onMessage={openMessage} />
                 : <Comunidade community={entry.key} afterGroup={entry.params.group || null} isTop={i === stack.length - 1} seenTick={seenTick} onBack={goBack} onOpenGroup={openGroup} onOpenInfo={openCommunityInfo} onOpenAgenda={h.handleOpenAgenda} />}
@@ -4375,7 +4375,7 @@ function Member () {
       if (entry.screen === 'mensagem') {
         return (
           <StackLayer key={i + ':mensagem:' + entry.key + ':' + (entry.params.oldPage || '') + ':' + nodeEpoch} motion={stackMotion} index={i} entry={entry} onPop={goBack}>
-            <Mensagem peer={entry.key} intent={i === stack.length - 1 ? intentsRef.current.get(entry.key) : undefined} onIntentUsed={intentUsed} initial={entry.params.initial || undefined} oldPage={entry.params.oldPage || undefined} isTop={i === stack.length - 1} onBack={goBack} onOpenMember={openMember} onOpenMention={mentionHandler} onReport={setReport} onOpenInvite={h.handleOpenInvite} onOpenListing={openListing} onAvaliar={openAvaliar} />
+            <Mensagem peer={entry.key} intent={i === stack.length - 1 ? intentsRef.current.get(entry.key) : undefined} onIntentUsed={intentUsed} initial={entry.params.initial || undefined} oldPage={entry.params.oldPage || undefined} unreadHint={entry.params.unread === true ? true : undefined} isTop={i === stack.length - 1} onBack={goBack} onOpenMember={openMember} onOpenMention={mentionHandler} onReport={setReport} onOpenInvite={h.handleOpenInvite} onOpenListing={openListing} onAvaliar={openAvaliar} />
           </StackLayer>
         )
       }
