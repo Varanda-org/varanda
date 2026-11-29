@@ -7,7 +7,8 @@
 //
 // A purge (wipe, author drop, range revoke) bumps the cache generation
 // (../localCaches.js); a fetch that started before it does not keep its
-// bytes, so work in flight cannot recreate what the purge removed.
+// bytes, so work in flight cannot recreate what the purge removed. A peek
+// fetch tells a purge from keepOnlyAuthors' bump (loadKept).
 //
 // Defence in depth: once the registry knows the complete allowed set
 // (../localCaches.js allowedAuthor), an author outside it is shown but never
@@ -16,7 +17,10 @@
 // persist 'peek': a stranger shown by the Espiadinha. Its photos go to their
 // own kinds (storeKindOf), with their own caps, and only once
 // ../localCaches.js peekKeepAllowed says so: never before block.list
-// answered in this run, never for a blocked author.
+// answered in this run, never for a blocked author. A peek file is read
+// back once a block list is known or was adopted from storage
+// (peekReadAllowed), so a reopened Espiadinha draws its saved rows before
+// block.list answers.
 //
 // persist 'copy': a photo a reopened screen may draw from its saved copy. A
 // followed author's photo goes to the main kinds; a stranger's to the copy
@@ -28,7 +32,7 @@
 //
 // Pure: no React, react-native or Node imports; the store is injected.
 
-import { allowedAuthor, copyReadAllowed, deniedAuthor, followedAuthor, peekKeepAllowed } from '../localCaches.js'
+import { allowedAuthor, copyReadAllowed, deniedAuthor, followedAuthor, onPeekKeepOpen, peekKeepAllowed, peekKeepPending, peekReadAllowed, wipeEpoch } from '../localCaches.js'
 
 const HEX64 = /^[0-9a-f]{64}$/
 const COPY_KINDS = Object.freeze(['copyAvatars', 'copyPosts'])
@@ -76,9 +80,9 @@ export async function loadKept (args) {
   const { kind, author, d, persist, keptUrl, keptBytes, keep, fetchBytes, urlFromBytes, generation, requestedGeneration, validate } = args
   const keepable = persist !== false && typeof author === 'string' && HEX64.test(author)
   const storeKind = storeKindOf(kind, persist)
-  // A peek copy is read under the same rule as it is written: a blocked
+  // A peek copy is read once a block list is known or seeded: a blocked
   // author's file never answers, even before its drop reached the store.
-  const readable = keepable && (persist !== 'peek' || peekKeepAllowed(author))
+  const readable = keepable && (persist !== 'peek' || peekReadAllowed(author))
   if (readable && !deniedAuthor(author)) {
     const hit = keptUrl(storeKind, author, d)
     if (typeof hit === 'string' && hit !== '') return notePeekUri(persist, storeKind, author, d, hit)
@@ -87,16 +91,169 @@ export async function loadKept (args) {
   }
   const g = !keepable ? null : Number.isSafeInteger(requestedGeneration) ? requestedGeneration : generation()
   const pg = peekRetains
+  // Read before the fetch. A peek photo may also be kept when only a
+  // generation bump without a purge (keepOnlyAuthors, which never deletes
+  // peek files and often opens the gate) passed during the fetch: every
+  // purge bumps revokes or the wipe epoch. Not after a purge while the load
+  // was queued, which these values, read later, would miss.
+  const rv = revokes
+  const ep = wipeEpoch()
+  const unqueued = g !== null && generation() === g
   const bytes = await fetchBytes(d)
   if (typeof validate === 'function' && !validate(bytes, d)) throw new Error('foto inválida')
+  const quiet = generation() === g || (persist === 'peek' && bound !== null && unqueued && revokes === rv && wipeEpoch() === ep)
   const current = (persist !== 'peek' || peekRetains === pg || retainedLast(storeKind, author, d)) && (persist === 'peek' ? peekKeepAllowed(author) : allowedAuthor(author))
-  if (keepable && generation() === g && current) {
+  if (keepable && quiet && current) {
     const uri = keep(storeKind, author, d, bytes)
     if (typeof uri === 'string' && uri !== '') return notePeekUri(persist, storeKind, author, d, uri)
+  } else if (keepable && quiet && persist === 'peek' && (peekRetains === pg || retainedLast(storeKind, author, d)) && peekKeepPending(author)) {
+    holdPeek(storeKind, author, d, bytes, keep, pg, rv, ep)
   }
   if (typeof urlFromBytes !== 'function') throw new Error('sem exibição')
   return urlFromBytes(bytes, d.mime)
 }
+
+// A peek photo fetched while the gate was not known yet (saved Espiadinha
+// rows drawn before block.list or the follow list answered) waits here for
+// it to open, so a reopen finds it on disk instead of fetching it again.
+// Known limit: a gate that opens more than PEEK_HELD_MS after the fetch drops
+// it, and the photo is fetched again next time.
+const PEEK_HELD_MAX = 64
+const PEEK_HELD_BYTES = 4 * 1024 * 1024
+const PEEK_HELD_MS = 60 * 1000
+const PEEK_HELD_SLICE = 4
+// Entry id -> { kind, author, d, bytes, keep, pg, wipe, revoke, at }, oldest
+// first. wipe and revoke are read before the fetch.
+const peekHeld = new Map()
+let peekHeldBytes = 0
+let peekHeldTimer = null
+// Drops the expired entries when nothing else touches the map, so a gate
+// that never opens does not keep a stranger's bytes in memory past
+// PEEK_HELD_MS.
+let peekExpiryTimer = null
+// Bumped by every purge that clears the memory caches and by a range revoke:
+// an entry held before it is not written.
+let revokes = 0
+let clock = Date.now
+let timers = null
+
+// Tests only: now replaces Date.now for the held peek photos, and t
+// ({ setTimeout, clearTimeout }) the expiry timer's functions; null restores.
+export function setPeekHeldClockForTests (now, t = null) {
+  clock = typeof now === 'function' ? now : Date.now
+  timers = t !== null && typeof t === 'object' ? t : null
+}
+
+// Tests only: -> { size, bytes } of the held peek photos.
+export function peekHeldForTests () {
+  return { size: peekHeld.size, bytes: peekHeldBytes }
+}
+
+function stopExpiry () {
+  if (peekExpiryTimer === null) return
+  try { (timers ? timers.clearTimeout : clearTimeout)(peekExpiryTimer) } catch {}
+  peekExpiryTimer = null
+}
+
+function armExpiry () {
+  if (peekExpiryTimer !== null || peekHeld.size === 0) return
+  const oldest = peekHeld.values().next().value
+  const wait = Math.max(0, oldest.at + PEEK_HELD_MS - clock()) + 1
+  peekExpiryTimer = (timers ? timers.setTimeout : setTimeout)(onExpiry, wait)
+  // Node (the tests) would otherwise wait for it before exiting.
+  if (peekExpiryTimer && typeof peekExpiryTimer.unref === 'function') peekExpiryTimer.unref()
+}
+
+function onExpiry () {
+  peekExpiryTimer = null
+  dropExpiredHeld(clock())
+  armExpiry()
+}
+
+function dropHeld (id) {
+  const e = peekHeld.get(id)
+  if (e === undefined) return
+  peekHeld.delete(id)
+  peekHeldBytes -= e.bytes.byteLength
+  if (peekHeld.size === 0) {
+    peekHeldBytes = 0
+    stopExpiry()
+  }
+}
+
+function clearHeld () {
+  peekHeld.clear()
+  peekHeldBytes = 0
+  if (peekHeldTimer !== null) clearTimeout(peekHeldTimer)
+  peekHeldTimer = null
+  stopExpiry()
+}
+
+function dropExpiredHeld (now) {
+  for (const [id, e] of peekHeld) {
+    if (now - e.at <= PEEK_HELD_MS) break
+    dropHeld(id)
+  }
+}
+
+function holdPeek (kind, author, d, bytes, keep, pg, rv, ep) {
+  const id = entryId(kind, author, d)
+  if (id === null || typeof keep !== 'function' || !(bytes instanceof Uint8Array) || bytes.byteLength > PEEK_HELD_BYTES) return
+  const now = clock()
+  dropHeld(id)
+  dropExpiredHeld(now)
+  peekHeld.set(id, { kind, author, d, bytes, keep, pg, wipe: ep, revoke: rv, at: now })
+  peekHeldBytes += bytes.byteLength
+  while (peekHeld.size > 0 && (peekHeld.size > PEEK_HELD_MAX || peekHeldBytes > PEEK_HELD_BYTES)) dropHeld(peekHeld.keys().next().value)
+  armExpiry()
+}
+
+// The cache generation is not compared: keepOnlyAuthors, one of the calls
+// that opens the gate, bumps it.
+// An entry a load already handed out a kept URI for is skipped: a screen may
+// hold that file, and releasing it would let trim delete it. If trim already
+// did, the cost is one fetch on the next open. The store marks the
+// written file in use, and no screen holds its URI (the load showed the
+// bytes), so it is released at once, or trim would never delete it.
+function writeHeld (e) {
+  if (clock() - e.at > PEEK_HELD_MS || e.wipe !== wipeEpoch() || e.revoke !== revokes) return
+  if (!peekKeepAllowed(e.author)) return
+  if (peekRetains !== e.pg && !retainedLast(e.kind, e.author, e.d)) return
+  const id = entryId(e.kind, e.author, e.d)
+  if (peekUris.has(id)) return
+  try {
+    const out = e.keep(e.kind, e.author, e.d, e.bytes)
+    if (out && typeof out.then === 'function') out.then((uri) => releaseHeld(id, uri), () => {})
+    else releaseHeld(id, out)
+  } catch {}
+}
+
+function releaseHeld (id, uri) {
+  if (typeof uri !== 'string' || uri === '' || peekUris.has(id)) return
+  const store = bound !== null ? bound.store : null
+  if (!store || typeof store.releaseKept !== 'function') return
+  try { store.releaseKept(uri) } catch {}
+}
+
+// A few entries per timer slice, so a full map never holds up a frame. An
+// entry still pending (the gate closed again) stays for the next opening.
+function flushHeldSlice () {
+  peekHeldTimer = null
+  let n = 0
+  for (const [id, e] of [...peekHeld]) {
+    if (n >= PEEK_HELD_SLICE) break
+    if (!peekHeld.has(id)) continue
+    if (clock() - e.at <= PEEK_HELD_MS && e.wipe === wipeEpoch() && e.revoke === revokes && peekKeepPending(e.author)) continue
+    dropHeld(id)
+    writeHeld(e)
+    n++
+  }
+  if (n >= PEEK_HELD_SLICE && peekHeld.size > 0) peekHeldTimer = setTimeout(flushHeldSlice, 0)
+}
+
+onPeekKeepOpen(() => {
+  if (peekHeld.size > 0 && peekHeldTimer === null) peekHeldTimer = setTimeout(flushHeldSlice, 0)
+})
 
 // -> a display URL of the bytes keptBytes holds for the entry, or null.
 async function readHeld (kind, author, d, keptBytes, urlFromBytes, generation, validate) {
@@ -180,6 +337,8 @@ function notePeekUri (persist, kind, author, d, uri) {
 }
 
 function clearMemory () {
+  revokes++
+  clearHeld()
   peekUris.clear()
   for (const cache of memoryCaches) {
     try { cache.clear() } catch {}
@@ -227,6 +386,8 @@ export function registerKeptStore ({ onRevokedRanges, bumpCacheGeneration, regis
   registered = true
   bound = { store, bumpCacheGeneration }
   onRevokedRanges((ranges) => {
+    revokes++
+    clearHeld()
     bumpCacheGeneration()
     store.dropKeptRanges(ranges)
   })
