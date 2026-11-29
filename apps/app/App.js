@@ -141,6 +141,7 @@ import { PushNote } from './src/ui/PushNote'
 import { DeletionNote } from './src/ui/DeletionNote'
 import { DeviceOffNote } from './src/ui/DeviceOffNote'
 import { StorageFullNote } from './src/ui/StorageFullNote'
+import { SyncNote } from './src/ui/SyncNote'
 import { storageFullShown } from './src/syncSignals'
 import { deviceMemberOf, deviceStep, deviceStore, notePasskeyUnlock, readDevices, reconnectDevice, sendHello, shouldForceLock, visibleDevices } from './src/devices'
 import { currentDeviceName, useDeviceState } from './src/useDevices'
@@ -4193,6 +4194,9 @@ function Member () {
     // Diário and the note under it does not.
     const inviteNoteShown = !!(inviteDrop.note && atTabs && ajustes !== 'convites' && !stacked)
     const storageNoteShown = storageFullShown({ online: node.online, signals: node.signals })
+    // The update, install and push notes sit above the sync note, so it gives
+    // up the Diário top inset while one of them shows.
+    const lowerNoteShown = (updateReady && !updateDismissed) || (installCardOpen && install.card !== 'none') || install.note !== 'none' || (push.note === 'offer' && pushMember !== null && push.member === pushMember)
     const h = screenHandlers.current.update({
       handleStartReply: startReply,
       handleStartQuote: startQuote,
@@ -4557,6 +4561,7 @@ function Member () {
               : install.note !== 'none'
                 ? <InstallNote kind={install.note} onInstall={() => { install.promptInstall() }} onClose={() => { install.dismissInstall() }} inset={tab === 'diario' && node.online !== false && !deviceOffShown && !storageNoteShown && scheduledDeletion === null && !inviteNoteShown} />
                 : push.note === 'offer' && pushMember !== null && push.member === pushMember ? <PushNote text={push.error || undefined} pending={push.pending} onEnable={() => { push.activatePush({ node, member: pushMember }) }} onClose={() => { push.dismissPush() }} inset={tab === 'diario' && node.online !== false && !deviceOffShown && !storageNoteShown && scheduledDeletion === null && !inviteNoteShown} /> : null}
+          <SyncNote inset={tab === 'diario' && node.online !== false && !deviceOffShown && !storageNoteShown && scheduledDeletion === null && !inviteNoteShown && !lowerNoteShown} />
         </Animated.View>
         <TabBarShown.Provider value={!barsHidden}>
           <ScreenCovered.Provider value={covered}>
