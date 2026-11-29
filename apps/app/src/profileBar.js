@@ -53,6 +53,14 @@ export function pinnedContentStyle (style, viewport, tabsTop, barHeight) {
   return Number.isFinite(base) && base >= floor ? style : { ...style, minHeight: floor }
 }
 
+// The 'ver novidades' pill's top on a profile list, which draws under the
+// status bar: below the bar (and its pinned tabs) while the bar is shown,
+// else just below the status bar, where the system would take the tap.
+export function newItemsPillTop (topInset, barHeight, interactive, pinnedHeight = 0) {
+  const n = (v) => (Number.isFinite(v) && v > 0 ? v : 0)
+  return interactive ? n(topInset) + n(barHeight) + n(pinnedHeight) + 8 : n(topInset) + 8
+}
+
 // What the rest timer does on a scroll frame or a drag end: arm it only with
 // no finger on the list and the offset inside the band, else clear it.
 export function profileBarRestPlan (dragging, y, bandHeight, controlsBottom = bandHeight) {
