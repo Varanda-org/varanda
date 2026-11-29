@@ -1,7 +1,7 @@
 // Mensagem: one private conversation, pushed above the tabs (nav.js screen
-// 'mensagem', keyed by the peer's diary key). Props: { peer, isTop, onBack,
+// 'mensagem', keyed by the peer's diary key). Props: { peer, isTop, unreadHint, onBack,
 // onOpenMember(peer), onOpenMention(username), onReport({ dm, id, text,
-// author }), onOpenInvite(link) }.
+// author }), onOpenInvite(link) }. Only unreadHint === true counts.
 // Oldest message on top, the composer at the bottom, scrolled to the end on
 // open and on new messages. The header (avatar, name, @nome) names the peer
 // from the profile cache, filled by profile.read or, for a peer the node does
@@ -77,7 +77,7 @@ import { parsePriceText, quickReplies } from '../feira'
 import { CONSENT_NOTE, acceptCard, acceptText, buttonState, centsLabel, consentParams, declineCard, declineText, offerCard, offerOfMessage, offerState, offerTarget, proposalText, validCents } from '../feiraOffer'
 import { heldBubble, mergeMessages, newestOf, pageDmClient, pinToEnd, refreshThread, sendPlan, threadRows, bubbleShape, withDayMarks, messageKey, quoteTargets, dmReactions, reactDebounce, dmReactionGate, dmReactable, withFreshReactions, reactionTap, PAGE_REACTION_HELD, peerReadDelay, olderPagesToReread, mediaUncertainHold, runPageMediaRetry } from '../dm-screen'
 import { pageReadKind } from '../pageNotice'
-import { GROWTH_PLACES, atEnd, awayAfterFrame, dmTarget as openTargetOf, jumpState, landingAway, latchOpen, openPlan, readCursor, settleStep, unreadBelow } from '../readPosition'
+import { GROWTH_PLACES, OPEN_CURTAIN_MS, atEnd, awayAfterFrame, dmTarget as openTargetOf, jumpState, landingAway, latchOpen, openCurtain, openPlan, readCursor, settleStep, unreadBelow } from '../readPosition'
 import { applyOptimistic, reactionChips, toggleOf } from '../reactions'
 import { hasRich, parseRich, plainOf } from '../richText'
 import { cardBesideSpoilers } from '../ui/RichText'
@@ -287,7 +287,7 @@ export function Mensagem ({ initial, ...props }) {
   return <ChatSheetProvider key={scope}><MensagemThread {...props} initial={entry.current.initial} /></ChatSheetProvider>
 }
 
-function MensagemThread ({ peer, initial, oldPage, isTop = true, onBack, onOpenMember, onOpenMention, onReport, onOpenInvite, onOpenListing, onAvaliar, intent, onIntentUsed }) {
+function MensagemThread ({ peer, initial, oldPage, isTop = true, onBack, onOpenMember, onOpenMention, onReport, onOpenInvite, onOpenListing, onAvaliar, intent, onIntentUsed, unreadHint }) {
   const styles = useStyles(makeStyles)
   const avoidKeyboard = useKeyboardAvoidEnabled()
   const [keyboardOpen, setKeyboardOpen] = useState(false)
@@ -1009,6 +1009,12 @@ function MensagemThread ({ peer, initial, oldPage, isTop = true, onBack, onOpenM
   // Read by the effects of this same render.
   const planRef = useRef(plan)
   planRef.current = plan
+  const shownBeforePlanRef = useRef(false)
+  const openStartRef = useRef(0)
+  const curtainScopeRef = useRef('')
+  const curtainLatchRef = useRef(false)
+  const [, setCurtainTick] = useState(0)
+  const curtainScope = peer + '|' + pageKey + '|' + ownKey
   useEffect(() => {
     clearKeyboardTimers(keyboardTimers)
     away.current = false
@@ -1023,10 +1029,22 @@ function MensagemThread ({ peer, initial, oldPage, isTop = true, onBack, onOpenM
     setPlaced(false)
     setOpenFailed(false)
     setCursor(null)
+    // This runs after paint, so a latch this render took has to be put back.
+    shownBeforePlanRef.current = false
+    if (curtainLatchRef.current) shownBeforePlanRef.current = true
+    openStartRef.current = Date.now()
+    // The render reads the wall clock, which can still be a hair short of the
+    // deadline when the timer fires: the cover would then wait for the next render.
+    const curtainTimer = setTimeout(() => {
+      if (openRun.current.placed) return
+      openStartRef.current = Date.now() - OPEN_CURTAIN_MS
+      setCurtainTick((n) => n + 1)
+    }, OPEN_CURTAIN_MS)
     return () => {
       clearTimeout(openTimer.current)
       clearTimeout(quoteTimer.current)
       clearTimeout(jumpTimer.current)
+      clearTimeout(curtainTimer)
     }
   }, [peer, pageKey, ownKey])
 
@@ -1736,6 +1754,17 @@ function MensagemThread ({ peer, initial, oldPage, isTop = true, onBack, onOpenM
   const rows = useMemo(() => withDayMarks(gestureRows, now), [gestureRows, now])
   const rowsRef = useRef(rows)
   rowsRef.current = rows
+  // The ref would still say the previous chat was seen, and its clock would
+  // already be past the deadline, so the new open would never cover.
+  if (curtainScopeRef.current !== curtainScope) {
+    curtainScopeRef.current = curtainScope
+    shownBeforePlanRef.current = false
+    openStartRef.current = Date.now()
+  }
+  // Stored rows can paint before the read that plans the landing. Once that
+  // list was on screen with no unread hint, a later plan must not cover it.
+  if (rows.length > 0 && plan === null && unreadHint !== true) shownBeforePlanRef.current = true
+  curtainLatchRef.current = rows.length > 0 && plan === null && unreadHint !== true
   for (const row of rows) {
     // Only an invite link outside every spoiler turns the row into the
     // Abrir convite form, read in the same text that form shows.
@@ -2106,6 +2135,8 @@ function MensagemThread ({ peer, initial, oldPage, isTop = true, onBack, onOpenM
   else if (loadError) empty = <View style={styles.pad}><ErrorText>{loadError}</ErrorText></View>
   else empty = <EmptyState icon='conversas' title='Nenhuma mensagem' body={old !== null ? undefined : 'Escreva a primeira.'} />
 
+  const covered = openCurtain({ placed, planKind: plan === null ? null : plan.kind, hint: unreadHint === true, elapsedMs: Date.now() - openStartRef.current, shownBeforePlan: shownBeforePlanRef.current })
+
   // The keyboard opens over the bottom composer unless the screen shrinks for
   // it: iOS never resizes, and Android runs edge to edge (targetSdk 36), where
   // adjustResize no longer resizes the window either. On the web it is a View.
@@ -2123,71 +2154,78 @@ function MensagemThread ({ peer, initial, oldPage, isTop = true, onBack, onOpenM
       />
       <OfflineNote />
       <EmbedBandBottom.Provider value={composer ? band : null}>
-        <RefreshableList
-          perfId='mensagem'
-          allRowsOnWeb
-          data={rows}
-          listRef={listRef}
-          keyExtractor={(row) => row.key}
-          renderItem={renderItem}
-          extraData={extra}
-          ListFooterComponent={hold || reactionError || reactionContext.unsure.size > 0
-            ? (
-              <View>
-                {hold
-                  ? (
-                    <>
-                      {heldBubble(hold) !== null ? <Bubble item={heldBubble(hold)} mine status='uncertain' shape='single' /> : null}
-                      {/* The row stands on the hold alone: a hold always offers a way out. */}
-                      <View style={[styles.inline, styles.heldRow]}>
-                        <Soft>{LABELS.uncertain}</Soft>
-                        {/* A page re-puts only its signed bytes (hold.retry) and never signs
-                            a second message; a personal account sends the same text again. */}
-                        {typeof hold.retry === 'function' || pageKey === null
-                          ? <Pill label='Tentar de novo' onPress={typeof hold.retry === 'function' ? retryHeld : () => send(hold.text, hold.quoteId, hold.card || null)} pending={post.pending} />
-                          : null}
-                        <Pill label='descartar' onPress={() => { setHold(null); setAskNew(false) }} />
-                      </View>
-                    </>
-                    )
-                  : null}
-                {reactionError || reactionContext.unsure.size > 0 ? <View style={styles.pad}><ErrorText>{reactionError}</ErrorText>{reactionContext.unsure.size > 0 ? <Soft>Não deu para confirmar a reação.</Soft> : null}</View> : null}
-              </View>
-              )
-            : null}
-          ListHeaderComponent={next ? <View style={styles.pad}><Pill label='mensagens anteriores' onPress={loadOlder} pending={loadingMore} /></View> : null}
-          ListEmptyComponent={
-            <View>
-              {empty}
-              {loaded && !loadError && old === null && folder === 'inbox' && blockNote === null && !blocks.has(peer) && node.online !== false && !post.pending && !hold && mediaHold === null && !sendingMedia
-                ? <View style={[styles.pad, styles.inline]}>{['Oi', 'Tudo bem?'].map((text) => <Pill key={text} label={text} onPress={() => setDraft((d) => d.trim() ? d + '\n' + text : text)} />)}</View>
+        <View style={styles.chatArea}>
+          {/* Never flattened: a flattened wrapper that gains or loses these props
+              would move the list's native view at the moment it is uncovered. */}
+          <View style={styles.chatArea} collapsable={false} accessibilityElementsHidden={covered ? true : undefined} importantForAccessibility={covered ? 'no-hide-descendants' : undefined} aria-hidden={covered ? true : undefined}>
+            <RefreshableList
+              perfId='mensagem'
+              allRowsOnWeb
+              data={rows}
+              listRef={listRef}
+              keyExtractor={(row) => row.key}
+              renderItem={renderItem}
+              extraData={extra}
+              ListFooterComponent={hold || reactionError || reactionContext.unsure.size > 0
+                ? (
+                  <View>
+                    {hold
+                      ? (
+                        <>
+                          {heldBubble(hold) !== null ? <Bubble item={heldBubble(hold)} mine status='uncertain' shape='single' /> : null}
+                          {/* The row stands on the hold alone: a hold always offers a way out. */}
+                          <View style={[styles.inline, styles.heldRow]}>
+                            <Soft>{LABELS.uncertain}</Soft>
+                            {/* A page re-puts only its signed bytes (hold.retry) and never signs
+                                a second message; a personal account sends the same text again. */}
+                            {typeof hold.retry === 'function' || pageKey === null
+                              ? <Pill label='Tentar de novo' onPress={typeof hold.retry === 'function' ? retryHeld : () => send(hold.text, hold.quoteId, hold.card || null)} pending={post.pending} />
+                              : null}
+                            <Pill label='descartar' onPress={() => { setHold(null); setAskNew(false) }} />
+                          </View>
+                        </>
+                        )
+                      : null}
+                    {reactionError || reactionContext.unsure.size > 0 ? <View style={styles.pad}><ErrorText>{reactionError}</ErrorText>{reactionContext.unsure.size > 0 ? <Soft>Não deu para confirmar a reação.</Soft> : null}</View> : null}
+                  </View>
+                  )
                 : null}
-            </View>
-          }
-          onRefresh={refreshAll}
-          refreshing={refreshing}
-          // Only after the landing. On native, rows prepended under this
-          // prop hold the list's window until a scroll event comes, and the
-          // open walk prepends its older page to a list still shorter than
-          // its view, which never scrolls: it stayed at the first 8 rows.
-          keepVisiblePosition={placed}
-          onScrollFrame={trackBottom}
-          onLayout={(e) => {
-            scrollFrame.current.layoutHeight = e.nativeEvent.layout.height
-            watchLanding()
-          }}
-          onContentSizeChange={(width, height) => {
-            scrollFrame.current.contentHeight = height
-            watchLanding()
-            // While the open heads for an unread row, growth places that row
-            // and never follows the end.
-            if (openHeading()) placeOpenRow(true)
-            else followEnd()
-          }}
-          onUserScroll={userScroll}
-          onScrollToIndexFailed={indexFailed}
-          onViewableItemsChanged={viewable}
-        />
+              ListHeaderComponent={next ? <View style={styles.pad}><Pill label='mensagens anteriores' onPress={loadOlder} pending={loadingMore} /></View> : null}
+              ListEmptyComponent={
+                <View>
+                  {empty}
+                  {loaded && !loadError && old === null && folder === 'inbox' && blockNote === null && !blocks.has(peer) && node.online !== false && !post.pending && !hold && mediaHold === null && !sendingMedia
+                    ? <View style={[styles.pad, styles.inline]}>{['Oi', 'Tudo bem?'].map((text) => <Pill key={text} label={text} onPress={() => setDraft((d) => d.trim() ? d + '\n' + text : text)} />)}</View>
+                    : null}
+                </View>
+              }
+              onRefresh={refreshAll}
+              refreshing={refreshing}
+              // Only after the landing. On native, rows prepended under this
+              // prop hold the list's window until a scroll event comes, and the
+              // open walk prepends its older page to a list still shorter than
+              // its view, which never scrolls: it stayed at the first 8 rows.
+              keepVisiblePosition={placed}
+              onScrollFrame={trackBottom}
+              onLayout={(e) => {
+                scrollFrame.current.layoutHeight = e.nativeEvent.layout.height
+                watchLanding()
+              }}
+              onContentSizeChange={(width, height) => {
+                scrollFrame.current.contentHeight = height
+                watchLanding()
+                // While the open heads for an unread row, growth places that row
+                // and never follows the end.
+                if (openHeading()) placeOpenRow(true)
+                else followEnd()
+              }}
+              onUserScroll={userScroll}
+              onScrollToIndexFailed={indexFailed}
+              onViewableItemsChanged={viewable}
+            />
+          </View>
+          {covered ? <View style={styles.curtain}><Skeleton /></View> : null}
+        </View>
       </EmbedBandBottom.Provider>
       {quoteToast ? <View pointerEvents='none' style={styles.quoteToast}><Text accessibilityLiveRegion='polite' style={styles.quoteToastText}>Mensagem fora do trecho carregado</Text></View> : null}
       {jump.show ? <JumpToEnd text={jump.text} hint={jump.hint} onPress={scrollToEnd} /> : null}
@@ -2368,6 +2406,8 @@ const MessageRow = memo(function MessageRow ({ item, index, calls, styles, shape
 
 const makeStyles = (colors) => StyleSheet.create({
   root: { flex: 1, backgroundColor: colors.bg },
+  chatArea: { flex: 1 },
+  curtain: { ...StyleSheet.absoluteFillObject, backgroundColor: colors.bg },
   quoteFlash: { backgroundColor: colors.line },
   newMark: { paddingHorizontal: space.lg, paddingVertical: space.sm },
   quoteToast: { padding: 12, borderRadius: 12, marginHorizontal: 16, backgroundColor: colors.ink },
