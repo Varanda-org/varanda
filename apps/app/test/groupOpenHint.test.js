@@ -141,18 +141,22 @@ test('Conversas rows pass the hint only for an unread row', (t) => {
   t.is(conversas.includes('onOpenGroup(createdGroupNotice.group,'), false)
 })
 
-test('Comunidade member rows pass the hint only when the count is unread', (t) => {
-  const member = '() => openGroup(g.group, g.unread > 0 ? { unread: true } : undefined)'
+test('Comunidade member rows pass the hint only when the row shows unread', async (t) => {
+  const { unreadLabel } = await import('../src/groups.js')
+  const member = "() => openGroup(g.group, unread !== '' ? { unread: true } : undefined)"
+  t.ok(comunidade.includes('const unread = unreadLabel(g.unread)'), 'the hint follows the row badge')
   t.is(count(comunidade, member), 2, 'the plain row and the repair row')
   t.is(count(comunidade, '{ unread: true }'), 2)
-  const memberOn = callPress(member, { g: { group: 'G', unread: 4 } })
+  const press = (g) => callPress(member, { g, unread: unreadLabel(g.unread) })
+  const memberOn = press({ group: 'G', unread: 4 })
   t.is(memberOn[0], 'G')
   t.alike(plain(memberOn[1]), { unread: true })
-  const memberOff = callPress(member, { g: { group: 'G', unread: 0 } })
+  const memberOff = press({ group: 'G', unread: 0 })
   t.is(memberOff.length, 2)
   t.is(memberOff[1], undefined)
-  const memberMissing = callPress(member, { g: { group: 'G' } })
+  const memberMissing = press({ group: 'G' })
   t.is(memberMissing[1], undefined, 'a missing count is not unread')
+  for (const odd of [1.5, '3', true]) t.is(press({ group: 'G', unread: odd })[1], undefined, 'no badge, no hint: ' + String(odd))
   const page = comunidade.split('\n').find((line) => line.includes('if (asPage.page) return'))
   t.ok(page && page.includes('onPress={() => openGroup(g.group)}'), 'the page row passes no hint')
   t.ok(page && !page.includes('{ unread'))
