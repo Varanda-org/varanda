@@ -40,7 +40,7 @@ test('ErrorText: a form error is spoken when it appears, once per copy', (t) => 
   const ui = read('ui/index.js')
   t.ok(ui.includes("import { createSpeakOnce } from '../speakOnce'"))
   t.ok(ui.includes('const speakError = createSpeakOnce((text) => AccessibilityInfo.announceForAccessibility(text))'), 'role alert alone is silent on VoiceOver')
-  t.ok(ui.includes('useEffect(() => { speakError(spoken) }, [spoken])'), 'spoken each time the text changes')
+  t.ok(ui.includes('speakError(holder, spoken)') && ui.includes("return () => speakError(holder, '')"), 'spoken when the text changes, released when it goes')
   t.ok(ui.includes("<Text style={styles.error} accessibilityRole='alert' nativeID={nativeID}>"), 'still an alert, which a browser reads by itself')
   t.absent(/announceForAccessibility[^\n]*Platform\.OS/.test(ui), 'decided by what the platform does, not by its name')
 })

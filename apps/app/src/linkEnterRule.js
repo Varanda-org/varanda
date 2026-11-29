@@ -15,3 +15,18 @@ export function enterOpensLink (event) {
   if (target.getAttribute('aria-disabled') === 'true') return false
   return true
 }
+
+// The keydown listener runs in the capture phase: a Pressable stops Enter at
+// React's root, so a listener that waits for the bubble never hears it. The
+// click waits until the event is done (`later`), so a link that opens itself
+// on Enter (a mention) marks the key handled and is not opened twice.
+export function linkEnterListener (later) {
+  return (event) => {
+    if (!enterOpensLink(event)) return
+    const target = event.target
+    later(() => {
+      if (event.defaultPrevented === true || target.isConnected === false) return
+      if (typeof target.click === 'function') target.click()
+    })
+  }
+}

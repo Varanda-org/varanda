@@ -233,7 +233,11 @@ const speakError = createSpeakOnce((text) => AccessibilityInfo.announceForAccess
 export function ErrorText ({ children, nativeID }) {
   const styles = useStyles(makeStyles)
   const spoken = typeof children === 'string' ? children : ''
-  useEffect(() => { speakError(spoken) }, [spoken])
+  const holder = useId()
+  useEffect(() => {
+    speakError(holder, spoken)
+    return () => speakError(holder, '')
+  }, [holder, spoken])
   if (!children) return null
   return <Text style={styles.error} accessibilityRole='alert' nativeID={nativeID}>{children}</Text>
 }

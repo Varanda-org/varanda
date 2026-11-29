@@ -32,10 +32,36 @@ test('enterOpensLink: anything else is left alone', async (t) => {
   t.absent(enterOpensLink(null))
 })
 
-test('linkEnter: one listener on the web, nothing on iOS and Android, installed at startup', (t) => {
+test('linkEnterListener clicks the link once the key event is done', async (t) => {
+  const { linkEnterListener } = await load()
+  const queued = []
+  const listen = linkEnterListener((fn) => queued.push(fn))
+  let clicks = 0
+  const link = { ...el({ role: 'link' }), isConnected: true, click: () => { clicks++ } }
+  const event = key(link)
+  listen(event)
+  t.is(clicks, 0, 'nothing happens before the Pressable and the link handlers ran')
+  queued.shift()()
+  t.is(clicks, 1, 'then the click runs onPress once')
+
+  const mention = key(link)
+  listen(mention)
+  mention.defaultPrevented = true
+  queued.shift()()
+  t.is(clicks, 1, 'a link that opened itself on Enter (a mention) is not opened twice')
+
+  const gone = { ...link, isConnected: false }
+  listen(key(gone))
+  queued.shift()()
+  t.is(clicks, 1, 'a link removed by the key press is not clicked')
+
+  listen(key(el({ role: 'button' })))
+  t.is(queued.length, 0, 'anything but a link schedules nothing')
+})
+
+test('linkEnter: one capture listener on the web, nothing on iOS and Android, installed at startup', (t) => {
   const web = read('src/linkEnter.web.js')
-  t.ok(web.includes("document.addEventListener('keydown'"), 'one document listener, not one per link')
-  t.ok(web.includes('if (!enterOpensLink(event)) return') && web.includes('event.target.click()'), 'goes through the press handling')
+  t.ok(web.includes("document.addEventListener('keydown', linkEnterListener((open) => setTimeout(open, 0)), true)"), 'capture: a Pressable stops Enter at the React root, before a bubbling listener')
   t.ok(web.includes('if (installed ||'), 'installed once')
   t.ok(/export function installLinkEnter \(\) \{\}/.test(read('src/linkEnter.native.js')), 'screen readers activate links themselves')
   const index = read('index.js')

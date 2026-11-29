@@ -4,9 +4,9 @@ Branch `fix/a11y-form-errors`. Refs #154, #55. Parte de código do que restava d
 
 ## O que muda
 
-- `ErrorText` (`apps/app/src/ui/index.js`) fala o texto com `AccessibilityInfo.announceForAccessibility` sempre que ele muda; `createSpeakOnce` (`apps/app/src/speakOnce.js`) descarta a segunda cópia do mesmo erro em menos de 1 s. No react-native-web a chamada não faz nada e o navegador lê `role="alert"` sozinho.
+- `ErrorText` (`apps/app/src/ui/index.js`) fala o texto com `AccessibilityInfo.announceForAccessibility` quando ele aparece; `createSpeakOnce` (`apps/app/src/speakOnce.js`) não fala de novo um erro que outra cópia já mostra na tela, e fala de novo o mesmo erro depois que todas as cópias somem. No react-native-web a chamada não faz nada e o navegador lê `role="alert"` sozinho.
 - `Field` recebe `error`: desenha o texto embaixo do campo e o liga ao campo (`accessibilityHint` no iOS e no Android; `aria-describedby` com `useId`, `nativeID` e `aria-invalid` na web). Telas: Identidade (certificado nos três lugares e @nome nas três formas), Anunciar e AnuncioEditar (campos de texto; as linhas de escolha mantêm o erro embaixo delas), ComunidadeInfo e GrupoAjustes (nome e descrição), NovaPagina (@nome), Comunidades (nome) e NewTopicSheet.
-- Enter em `role="link"` na web (#427): o react-native-web deixa o Enter de um link para o navegador, mas o elemento é um `div` ou `span`. `apps/app/src/linkEnter.web.js` põe um só ouvinte de `keydown` no documento e chama `click()`, que passa pelo `onPress` de sempre; regra pura em `linkEnterRule.js` (sem modificadores, sem repetição, não em `<a>` nem em link desativado, não quando outro tratador já usou a tecla). No celular é um módulo vazio.
+- Enter em `role="link"` na web (#427): o react-native-web deixa o Enter de um link para o navegador, mas o elemento é um `div` ou `span`. `apps/app/src/linkEnter.web.js` põe um só ouvinte de `keydown` no documento, na fase de captura (o `Pressable` interrompe o Enter na raiz do React), e chama `click()` depois que o evento termina, o que passa pelo `onPress` de sempre; regra pura em `linkEnterRule.js` (sem modificadores, sem repetição, não em `<a>` nem em link desativado, não quando outro tratador já usou a tecla, como a menção que abre a si mesma). No celular é um módulo vazio.
 - Áreas de toque na web (#55): `hitPad` (`apps/app/src/hit.js`) transforma o `hitSlop` em padding com margem negativa igual, somado ao estilo da caixa; `PostRow` usa nos alvos do cabeçalho só onde `HIT_SLOP_WORKS` (par `hitSlopWorks.web.js` / `.native.js`) é falso. O `Pill` já tinha 44 pt (nada a fazer).
 - Citação com cartão de link (#388): `quoteHasCard` decide quando a citação tem cartão; `QuoteCard` separa o cartão do bloco agrupado e `PostRow` tira essa citação da camada escondida, como já fazia com o player.
 
@@ -16,6 +16,7 @@ Branch `fix/a11y-form-errors`. Refs #154, #55. Parte de código do que restava d
 - Testes de arquivo (`node apps/app/test/<arquivo>`): `a11yIdentidade`, `speakOnce` (novo), `linkEnter` (novo), `hit`, `linkPreview`, `feiraCompose`, `buttonVariants`, `platformGate` e os demais que leem os arquivos alterados.
 - Regressão: com `ui/index.js`, `PostRow.js`, `QuoteCard.js` e `Identidade.js` da `main`, os testes novos de `a11yIdentidade`, `hit` e `linkPreview` falham; com a mudança, passam.
 - `npm run demo` termina com `DEMO OK`.
+- Enter na web, num navegador de verdade (painel do Claude, Chromium), com uma página mínima de react-native-web 0.21.3 e o `linkEnter.web.js` desta branch: Enter num `Pressable` com papel de link chama `onPress` uma vez; num botão, uma vez (como antes); numa menção dentro de um link, só a menção abre; num link desativado e com Cmd+Enter, nada. Com a primeira versão desta branch (ouvinte sem captura), Enter no link não fazia nada, como apontou a revisão do grok.
 - A suíte completa roda na CI do GitHub.
 
 ## Devido (aparelho, ninguém conferiu ainda)
