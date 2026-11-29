@@ -981,9 +981,15 @@
 	# O app é uma página única: um caminho sem extensão é o app (index.html).
 	# Um caminho COM extensão é servido como arquivo ou é um 404 de verdade,
 	# nunca o index.html (que, com nosniff, viraria uma página em branco).
+	# Os pacotes de /_expo/static/ vêm comprimidos uma vez no build
+	# (finish-web.js grava .br e .gz ao lado), em vez de a cada pedido; o
+	# encode do site vale para o resto. index.html, sw.js e
+	# varanda-node-*.js não têm cópia comprimida: o update.sh os regrava.
 	handle {
 		root * /srv/web
 		rewrite @semExtensao /index.html
-		file_server
+		file_server {
+			precompressed br gzip
+		}
 	}
 }
