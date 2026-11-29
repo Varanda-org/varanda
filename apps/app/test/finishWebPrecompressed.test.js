@@ -147,6 +147,16 @@ test('a .gz with no eligible source is an ordinary asset', (t) => {
   t.ok(assets.includes('/' + SMALL + '.gz'), 'its source is too small to be compressed')
 })
 
+test('every precached url is still in dist after the copies are written', (t) => {
+  const dist = makeDist()
+  fs.writeFileSync(path.join(dist, SMALL + '.br'), Buffer.from([1, 2, 3]))
+  fs.writeFileSync(path.join(dist, SMALL + '.gz'), Buffer.from([0x1f, 0x8b, 8, 1]))
+  const { entries } = quiet(() => finishWeb(dist))
+  t.ok(entries.some((e) => e.url === '/' + SMALL + '.br'), 'a copy of a small source is precached as an asset')
+  const missing = entries.filter((e) => !fs.existsSync(path.join(dist, e.url)))
+  t.alike(missing.map((e) => e.url), [], 'no precached url was removed')
+})
+
 test('a rerun rewrites the copies with the same bytes', (t) => {
   const dist = makeDist()
   quiet(() => finishWeb(dist))

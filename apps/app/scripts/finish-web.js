@@ -158,7 +158,9 @@ function writeAtomic (file, bytes) {
 }
 
 function writeCompressedCopies (distDir, assets) {
-  const sources = assets.filter((url) => url.startsWith(PRECOMPRESS_PREFIX) && PRECOMPRESS_EXT_RE.test(url))
+  // Only the sources this run compresses: a .br or .gz next to any other file
+  // is an ordinary asset (isCompressedCopy), already precached as one.
+  const sources = assets.filter((url) => precompressible(url, fs.lstatSync(path.join(distDir, url)).size))
   // Copies from an earlier run go first, so that if this run stops halfway
   // every copy left in dist matches its source byte for byte.
   for (const url of sources) {
@@ -167,7 +169,6 @@ function writeCompressedCopies (distDir, assets) {
   for (const url of sources) {
     const file = path.join(distDir, url)
     const bytes = fs.readFileSync(file)
-    if (!precompressible(url, bytes.length)) continue
     writeAtomic(file + '.br', zlib.brotliCompressSync(bytes, {
       params: {
         [zlib.constants.BROTLI_PARAM_MODE]: zlib.constants.BROTLI_MODE_TEXT,

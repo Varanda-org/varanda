@@ -21,10 +21,11 @@ O Caddy comprime cada resposta na hora (`encode zstd gzip`, `deploy/seeder/Caddy
   - não há cópia para arquivo pequeno, imagem, arquivo fora de `_expo/static`, `.map`, `index.html`, `sw.js` ou `varanda-node-<v>.js`;
   - versão, entradas do precache e `sw.js` iguais com e sem cópias;
   - uma nova execução dá os mesmos arquivos;
+  - um `.br` ou `.gz` ao lado de um arquivo que não ganha cópia (pequeno, por exemplo) é um arquivo comum: entra no precache e continua no `dist` (todo endereço do precache existe depois da execução);
   - só o `file_server` do app tem `precompressed`.
 - `apps/cli/test/caddyfile.test.js`: o pino do `file_server` do app passa a exigir `file_server {` com `precompressed br gzip`; o bloco `/.well-known/*` não pode ter `precompressed`; continuam dois `file_server`.
 
-Com o `finish-web.js` da `origin/main`, 6 dos 7 casos falham. Só sem a exclusão em `listAssets`, os casos de versão e precache falham.
+Com o `finish-web.js` da `origin/main`, falham os casos de cópia, de versão, de precache e de nova execução (este para o arquivo com `TypeError`); passam os dois de arquivo comum, que valem também antes da mudança. Só sem a exclusão em `listAssets`, os casos de versão e precache falham. Se a remoção das cópias antigas valer para todo `.js` de `/_expo/static/` e não só para os que ganham cópia, o caso do endereço do precache falha.
 
 A partir da raiz, um comando por linha:
 
