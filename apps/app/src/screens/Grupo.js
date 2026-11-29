@@ -75,7 +75,7 @@ import {
   EMPTY_PAGES, OWN_LABEL, PAGE_GROUP_LOADING_TEXT, PAGE_NO_KEY_TEXT, PAGE_JOIN_LABEL, PAGE_LEAVE_LABEL, PAGE_REKEYING_TEXT, PAGE_SEAL_AGAIN_LABEL, REKEY_PENDING_LABEL,
   applyPage, mergeNewest, reloadDone, reloadWalks, can, canWriteHere, communitySlots, groupSlots, reserveReachedAny, reserveText, slotRefusal, needsReserveConfirm, itemsOf, knownVisibility, membersLabel, needsDeviceJoin, pageCan, pageGroupHideOp, pageGroupPostOp, pageGroupReactOp, pagePostVisibility, postAsPage, readAsPage, readMarks, pageCommunityToEnter, pageCommunities, pageGroupErrorText, groupNameText, isStandaloneInfo, nextLookup, outsideAbout, outsideNote, pageMode, pageRoleLabel, pageRoleOf, reconcile, roleLabel, roleOf, sealedLabel, visibilityLabel
 } from '../groups'
-import { Btn, ConfirmStack, ErrorText, Label, Notice, Soft, errorText, useAction, useNow } from '../ui'
+import { Btn, ConfirmStack, ErrorText, Label, Notice, Soft, errorText, useAction, useVisibleNow } from '../ui'
 import { useStyles, useTheme } from '../ui/ThemeProvider'
 import { Avatar } from '../ui/Avatar'
 import { Bubble } from '../ui/Bubble'
@@ -897,7 +897,7 @@ function GrupoScreen ({ group, onBack, onOpenCommunity, onOpenMember, onMessage,
   const listed = reader || seedShown
   // The day chips ("hoje", "ontem") follow the clock: the rows are rebuilt
   // when the local day changes, even in a quiet group left open.
-  const now = useNow(60 * 1000)
+  const now = useVisibleNow(60 * 1000)
   const today = new Date(now).toDateString()
   // With marks the node says which messages open or belong to a topic: a root
   // shows as a compact card, what is inside a topic stays in Tópicos.

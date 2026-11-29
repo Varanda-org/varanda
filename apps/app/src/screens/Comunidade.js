@@ -36,7 +36,7 @@ import { NEW_GROUP_LIMIT, newGroupCount, newGroupGate } from '../newGroup'
 import { pagesOn } from '../pageGate'
 import { actAs, pagesGroup } from '../pages'
 import { memberKeyOf, useActing } from './Conversa'
-import { Body, Btn, Card, ErrorText, SectionHeader, Soft, Title, UNCERTAIN, errorText, useAction, useBottomPad, useNow } from '../ui'
+import { Body, Btn, Card, ErrorText, SectionHeader, Soft, Title, UNCERTAIN, errorText, useAction, useBottomPad, useVisibleNow } from '../ui'
 import { Avatar } from '../ui/Avatar'
 import { Badge } from '../ui/Badge'
 import { ChatHeader } from '../ui/ChatHeader'
@@ -211,7 +211,7 @@ export function Comunidade ({ community, afterGroup, isTop, seenTick, onBack, on
   const acting = useActing()
   const asPage = pageMode({ acting, on: pagesOn({ hosted, accountOrigin: node.accountOrigin }) })
   const bottomPad = useBottomPad()
-  const now = useNow(60000)
+  const now = useVisibleNow(60000)
   const [info, setInfo] = useState(null)
   const [loadError, setLoadError] = useState('')
   const [loading, setLoading] = useState(false)
