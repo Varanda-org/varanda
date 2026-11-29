@@ -35,20 +35,22 @@ export function ChatHeader ({ title, subtitle, publicKey, picture, privateItem, 
     />
   )
   // The avatar is decorative for screen readers: the titles carry the label
-  // and the same action, so it is announced once.
-  const leading = press
-    ? (
-      <Pressable
-        onPress={press}
-        accessibilityElementsHidden
-        importantForAccessibility='no-hide-descendants'
-        hitSlop={4}
-        style={({ pressed }) => [styles.avatar, pressed && styles.pressed]}
-      >
-        {avatar}
-      </Pressable>
-      )
-    : avatar
+  // and the same action, so it is announced once. The wrapper stays a
+  // Pressable either way: a bare avatar until onPress arrives is another
+  // element, so the photo remounts when the screen's info loads.
+  const leading = (
+    <Pressable
+      onPress={press}
+      disabled={!press}
+      focusable={press ? undefined : false}
+      accessibilityElementsHidden
+      importantForAccessibility='no-hide-descendants'
+      hitSlop={4}
+      style={({ pressed }) => [styles.avatar, pressed && styles.pressed]}
+    >
+      {avatar}
+    </Pressable>
+  )
   return (
     <TopBar
       onBack={onBack}

@@ -819,18 +819,19 @@ test('ChatHeader forwards mediaAuthor and makes missing group authors explicit',
   const element = (type, props) => ({ type, props })
   const { ChatHeader } = compileAvatarUI('ChatHeader.js', {
     'react/jsx-runtime': { jsx: element, jsxs: element },
-    'react-native': { StyleSheet: { create: (s) => s } },
+    'react-native': { Pressable: 'Pressable', StyleSheet: { create: (s) => s } },
     '@varanda/rpc': require('@varanda/rpc'),
     './Avatar': { Avatar: 'Avatar' },
     './TopBar': { TopBar: 'TopBar' },
     './ThemeProvider': { useStyles: (fn) => fn() }
   })
   const props = { title: 'Grupo', publicKey: '12'.repeat(32), group: true }
-  t.is(ChatHeader({ ...props, mediaAuthor: AUTHOR }).props.leading.props.mediaAuthor, AUTHOR)
-  t.is(ChatHeader(props).props.leading.props.mediaAuthor, null)
-  t.is(ChatHeader({ ...props, group: false }).props.leading.props.mediaAuthor, undefined)
+  const avatarOf = (headerProps) => ChatHeader(headerProps).props.leading.props.children
+  t.is(avatarOf({ ...props, mediaAuthor: AUTHOR }).props.mediaAuthor, AUTHOR)
+  t.is(avatarOf(props).props.mediaAuthor, null)
+  t.is(avatarOf({ ...props, group: false }).props.mediaAuthor, undefined)
   const item = privateImage()
-  const privateProps = ChatHeader({ ...props, mediaAuthor: AUTHOR, privateItem: item }).props.leading.props
+  const privateProps = avatarOf({ ...props, mediaAuthor: AUTHOR, privateItem: item }).props
   t.is(privateProps.privateItem, item)
   t.is(privateProps.mediaAuthor, AUTHOR)
   t.is(privateProps.picture, undefined)
