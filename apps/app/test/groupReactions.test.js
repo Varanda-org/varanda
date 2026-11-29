@@ -47,6 +47,7 @@ async function harness (request, { batchStore = false } = {}) {
     useCallback: (fn) => fn,
     asPage: { page: false },
     forumOn: false,
+    marksRef: { current: false },
     node: {},
     applyPage,
     EMPTY_PAGES,

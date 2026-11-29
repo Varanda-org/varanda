@@ -392,6 +392,14 @@ export function knownVisibility ({ page, info, epoch, pagePrivate = false }) {
   return info && typeof info.visibility === 'string' ? info.visibility : null
 }
 
+// Topic marks on the open read: a hosted member of a public group. A page
+// read never asks, its rows already carry the mark. This is forumOn && !page
+// once group.info is known, which the screen learns a turn after the render
+// that started the load.
+export function readMarks ({ hosted, page, info }) {
+  return !!(hosted && !page && info !== null && info.visibility === 'public')
+}
+
 export function visibilityLabel (visibility) {
   return visibility === 'private' ? PRIVATE_LABEL : PUBLIC_LABEL
 }
