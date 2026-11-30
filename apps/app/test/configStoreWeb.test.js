@@ -416,6 +416,37 @@ test('default origin: the built-in key is accepted and remembered', async (t) =>
   t.alike(remembered(), { v: 1, origin: DEFAULT_ORIGIN, association: DEFAULT_ASSOCIATION })
 })
 
+test('default origin: media is used only on a varanda.app host', async (t) => {
+  const { discoverConfig } = await load()
+  const { DEFAULT_ASSOCIATION } = await pinModule()
+  const { mediaOrigin, setMediaOrigin } = await media()
+  fresh(DEFAULT_ORIGIN)
+  setMediaOrigin('https://old.example')
+  try {
+    fetchImpl = liveJson(DEFAULT_ASSOCIATION, 'https://media.varanda.app')
+    t.is((await discoverConfig()).association, DEFAULT_ASSOCIATION)
+    t.is(mediaOrigin(), 'https://media.varanda.app')
+
+    fetchImpl = liveJson(DEFAULT_ASSOCIATION, 'https://cdn.example')
+    t.is((await discoverConfig()).association, DEFAULT_ASSOCIATION, 'the answer is still accepted')
+    t.is(mediaOrigin(), null, 'a media host outside varanda.app is left out')
+
+    remember(DEFAULT_ASSOCIATION, DEFAULT_ORIGIN)
+    setMediaOrigin('https://old.example')
+    const verdict = deferred()
+    await discoverConfig({ preferRemembered: true, onRevalidated: verdict.resolve })
+    t.alike(await verdict.promise, { verdict: 'same' })
+    t.is(mediaOrigin(), null, 'nor on revalidation')
+
+    fresh()
+    fetchImpl = liveJson(ASSOC, 'https://cdn.example')
+    await discoverConfig()
+    t.is(mediaOrigin(), 'https://cdn.example', 'another installation keeps its media')
+  } finally {
+    setMediaOrigin(null)
+  }
+})
+
 test('default origin: a remembered key revalidated with another is refused, record and media unchanged', async (t) => {
   const { discoverConfig } = await load()
   const { DEFAULT_ASSOCIATION, PIN_REFUSED_TEXT } = await pinModule()

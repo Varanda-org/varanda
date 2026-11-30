@@ -327,12 +327,12 @@ test('native discovery: a late live answer is applied unless a newer one already
     globalThis.fetch = () => slow.promise
     const old = store.discoverConfig()
     await ticks()
-    globalThis.fetch = async () => answer('https://new.example')
+    globalThis.fetch = async () => answer('https://new.varanda.app')
     await store.discoverConfig()
-    t.is(installation.mediaOrigin(), 'https://new.example')
-    slow.resolve(answer('https://stale.example'))
+    t.is(installation.mediaOrigin(), 'https://new.varanda.app')
+    slow.resolve(answer('https://stale.varanda.app'))
     await old
-    t.is(installation.mediaOrigin(), 'https://new.example', 'the older answer, arriving last, is ignored')
+    t.is(installation.mediaOrigin(), 'https://new.varanda.app', 'the older answer, arriving last, is ignored')
 
     // An answer that settles after another installation was chosen is not applied.
     const gone = deferred()
@@ -340,7 +340,7 @@ test('native discovery: a late live answer is applied unless a newer one already
     const pg = store.discoverConfig()
     await ticks()
     installation.setInstallation('https://other.test')
-    gone.resolve(answer('https://late.example'))
+    gone.resolve(answer('https://late.varanda.app'))
     await pg
     t.is(installation.mediaOrigin(), null, 'not applied to the other installation')
   } finally {
@@ -829,10 +829,37 @@ test('pin: a first start on the default installation refuses another association
     t.is(files().size, 0, 'nothing written')
     t.is(installation.mediaOrigin(), 'https://old.example', 'the refused media is not applied')
 
-    globalThis.fetch = mediaAnswer(pin.DEFAULT_ASSOCIATION, DEFAULT + '/varanda.json', 'https://media.example')
+    globalThis.fetch = mediaAnswer(pin.DEFAULT_ASSOCIATION, DEFAULT + '/varanda.json', 'https://media.varanda.app')
     const config = await store.discoverConfig()
     t.is(config && config.association, pin.DEFAULT_ASSOCIATION, 'the pinned association is accepted')
-    t.is(installation.mediaOrigin(), 'https://media.example')
+    t.is(installation.mediaOrigin(), 'https://media.varanda.app')
+
+    globalThis.fetch = mediaAnswer(pin.DEFAULT_ASSOCIATION, DEFAULT + '/varanda.json', 'https://media.example')
+    t.is((await store.discoverConfig()).association, pin.DEFAULT_ASSOCIATION, 'the answer is still accepted')
+    t.is(installation.mediaOrigin(), null, 'a media host outside varanda.app is left out')
+  } finally {
+    globalThis.fetch = realFetch
+    await reset()
+  }
+})
+
+test('pin: the default installation spelled with a trailing dot keeps its pin and media rule', async (t) => {
+  const { store, installation, pin } = await load()
+  const realFetch = globalThis.fetch
+  try {
+    await reset()
+    await store.loadInstallation()
+    t.ok(installation.setInstallation(DEFAULT + '.'))
+    installation.setMediaOrigin('https://old.example')
+    globalThis.fetch = mediaAnswer(ASSOC_A, DEFAULT + './varanda.json', 'https://evil.example')
+    const statuses = []
+    t.is(await store.discoverConfig({ onStatus: (s) => statuses.push(s) }), null)
+    t.alike(statuses, [{ source: 'refused', reason: 'pin', error: pin.PIN_REFUSED_TEXT }])
+    t.is(installation.mediaOrigin(), 'https://old.example', 'the refused media is not applied')
+
+    globalThis.fetch = mediaAnswer(pin.DEFAULT_ASSOCIATION, DEFAULT + './varanda.json', 'https://evil.example')
+    t.is((await store.discoverConfig()).association, pin.DEFAULT_ASSOCIATION)
+    t.is(installation.mediaOrigin(), null, 'a media host outside varanda.app is left out')
   } finally {
     globalThis.fetch = realFetch
     await reset()

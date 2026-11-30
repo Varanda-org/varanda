@@ -16,7 +16,7 @@ import { hostedConfigOf, isHostedPage, reviveWeb } from './config'
 import { webMode } from './client/mode'
 import { setMediaOrigin } from './installation'
 import { discoveryOutcome, rememberedHostedConfig, MAX_DISCOVERY_BYTES } from './discovery'
-import { pinnedAssociation, refusalOf, storedAssociation, usableStored } from './associationPin'
+import { allowedMedia, pinnedAssociation, refusalOf, storedAssociation, usableStored } from './associationPin'
 
 const KEY = 'varanda-web-config'
 
@@ -164,10 +164,10 @@ let discoveries = 0
 // transport failure meanwhile, so a live answer without `media` is not lost to
 // a later failure and an older answer never undoes a newer one.
 let appliedLive = 0
-function applyMedia (seq, value) {
+function applyMedia (seq, origin, value) {
   if (seq <= appliedLive) return
   appliedLive = seq
-  setMediaOrigin(value)
+  setMediaOrigin(allowedMedia(origin, value))
 }
 
 export async function discoverConfig (options = {}) {
@@ -218,12 +218,12 @@ export async function discoverConfig (options = {}) {
       report({ source: 'refused', reason: refusal.reason, error: refusal.error })
       return remembered
     }
-    applyMedia(seq, outcome.config.media)
+    applyMedia(seq, origin, outcome.config.media)
     report({ source: 'live', persisted: current() ? rememberDiscovered(origin, outcome.config) : false })
     return outcome.config
   }
   if (outcome.verdict === 'transport') return fromMemory()
-  applyMedia(seq, null)
+  applyMedia(seq, origin, null)
   if (current()) flagDiscoveredInvalid(origin)
   report({ source: 'invalid' })
   return null
@@ -254,9 +254,9 @@ async function revalidate (seq, origin, pin, onRevalidated, current, known) {
     if (readFailed) stored = typeof known === 'string' ? known : null
     const refusal = outcome.verdict === 'live' ? refusalOfLive(outcome.config, origin, pin, stored) : null
     if (outcome.verdict === 'live') {
-      if (refusal === null) applyMedia(seq, outcome.config.media)
+      if (refusal === null) applyMedia(seq, origin, outcome.config.media)
     } else if (outcome.verdict !== 'transport') {
-      applyMedia(seq, null)
+      applyMedia(seq, origin, null)
     }
     if (!current()) return
     if (refusal !== null) {

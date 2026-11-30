@@ -8,7 +8,7 @@ import { revive } from './config'
 import { installationOrigin, setInstallation, setMediaOrigin } from './installation'
 import { setAppClient } from './appClient'
 import { hostedOutcome, redirectedAway, rememberedHosted, MAX_DISCOVERY_BYTES } from './discoverHosted'
-import { DEFAULT_INSTALLATION, pinnedAssociation, refusalOf, storedAssociation, usableStored } from './associationPin'
+import { allowedMedia, DEFAULT_INSTALLATION, pinnedAssociation, refusalOf, storedAssociation, usableStored } from './associationPin'
 
 function file () {
   return new File(Paths.document, 'varanda-config.json')
@@ -307,7 +307,7 @@ let appliedLive = 0
 function applyMedia (seq, origin, value) {
   if (seq <= appliedLive || installationOrigin() !== origin) return
   appliedLive = seq
-  setMediaOrigin(value)
+  setMediaOrigin(allowedMedia(origin, value))
 }
 
 export async function discoverConfig (options = {}) {

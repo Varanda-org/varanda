@@ -119,3 +119,40 @@ test('the module has no import statement', async (t) => {
   t.absent(/^\s*import\b/m.test(src), 'no import')
   t.absent(src.includes('\u2014'), 'no em dash in the source')
 })
+
+test('allowedMedia keeps the default installation on a varanda.app host and leaves others alone', async (t) => {
+  const { allowedMedia, DEFAULT_INSTALLATION } = await load()
+  for (const media of ['https://media.varanda.app', 'https://a.b.varanda.app', 'https://x-1.varanda.app']) {
+    t.is(allowedMedia(DEFAULT_INSTALLATION, media), media, media)
+  }
+  const refused = [
+    'https://cdn.example.org',
+    'https://varanda.app',
+    'https://evilvaranda.app',
+    'https://media.varanda.app.evil.example',
+    'https://media.varanda.app:8443',
+    'https://media.varanda.app/',
+    'https://media.varanda.app/x',
+    'https://user@media.varanda.app',
+    'http://media.varanda.app',
+    'https://MEDIA.varanda.app',
+    ' https://media.varanda.app'
+  ]
+  for (const media of refused) t.is(allowedMedia(DEFAULT_INSTALLATION, media), null, media)
+  for (const media of [null, undefined, 1, {}]) t.is(allowedMedia(DEFAULT_INSTALLATION, media), null, String(media))
+  t.is(allowedMedia(OTHER, 'https://cdn.example.org'), 'https://cdn.example.org', 'another installation keeps its media')
+  t.is(allowedMedia(OTHER, null), null)
+  for (const origin of [DEFAULT_INSTALLATION + '.', DEFAULT_INSTALLATION + '..']) {
+    t.is(allowedMedia(origin, 'https://cdn.example.org'), null, 'trailing dots: ' + origin)
+    t.is(allowedMedia(origin, 'https://media.varanda.app'), 'https://media.varanda.app', 'trailing dots: ' + origin)
+  }
+  t.is(allowedMedia('https://xbora.varanda.app', 'https://cdn.example.org'), 'https://cdn.example.org', 'another host is not the default')
+})
+
+test('a trailing-dot spelling of the default origin keeps the default pin', async (t) => {
+  const { pinnedAssociation, DEFAULT_INSTALLATION, DEFAULT_ASSOCIATION } = await load()
+  for (const origin of [DEFAULT_INSTALLATION + '.', DEFAULT_INSTALLATION + '..']) {
+    t.alike(pinnedAssociation(origin, { installation: origin, association: ASSOC_A }), { association: DEFAULT_ASSOCIATION }, origin)
+  }
+  t.is(pinnedAssociation('https://bora.varanda.app.example'), null, 'a longer host is not the default')
+})

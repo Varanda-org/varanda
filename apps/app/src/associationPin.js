@@ -16,6 +16,8 @@ export const KEPT_TEXT = 'A instalação respondeu com outra configuração. O a
 
 const HEX64 = /^[0-9a-fA-F]{64}$/
 const LOWER_HEX64 = /^[0-9a-f]{64}$/
+// No port, path or userinfo: the class has no ':', '/' or '@'.
+const DEFAULT_MEDIA = /^https:\/\/[a-z0-9.-]+\.varanda\.app$/
 
 const isPlainObject = (value) => value !== null && typeof value === 'object' && !Array.isArray(value)
 
@@ -26,12 +28,21 @@ const isPlainObject = (value) => value !== null && typeof value === 'object' && 
 // answer).
 export function pinnedAssociation (origin, { installation, association } = {}) {
   // A build env cannot loosen or move the default installation's pin.
-  if (origin === DEFAULT_INSTALLATION) return { association: DEFAULT_ASSOCIATION }
+  if (isDefaultInstallation(origin)) return { association: DEFAULT_ASSOCIATION }
   if (typeof origin !== 'string') return null
   if (typeof association !== 'string' || association === '') return null
   if (!sameOrigin(installation, origin)) return null
   if (!HEX64.test(association)) return { error: BUILD_REFUSED_TEXT }
   return { association: association.toLowerCase() }
+}
+
+// The URL parser keeps trailing dots in a host ('bora.varanda.app.' names the
+// same DNS host), so such a spelling must not escape the default pin.
+function isDefaultInstallation (origin) {
+  if (typeof origin !== 'string') return false
+  let end = origin.length
+  while (end > 0 && origin[end - 1] === '.') end--
+  return origin.slice(0, end) === DEFAULT_INSTALLATION
 }
 
 // Parsed, not compared as text: setInstallation stores the canonical origin
@@ -43,6 +54,17 @@ function sameOrigin (installation, origin) {
   } catch {
     return false
   }
+}
+
+// The media origin of an accepted answer, or null (media stays on the
+// installation). The default installation's /varanda.json alone must not send
+// members' media requests, which carry their address and what they view, to
+// a host outside varanda.app: a CDN elsewhere needs a new build. Other
+// installations keep any media origin installation.js accepts.
+export function allowedMedia (origin, media) {
+  if (typeof media !== 'string') return null
+  if (!isDefaultInstallation(origin)) return media
+  return DEFAULT_MEDIA.test(media) ? media : null
 }
 
 // The association a remembered record holds for this origin, or null. The
