@@ -21,11 +21,16 @@ export class File {
     files.set(this.uri, String(text))
   }
   async text () {
-    // A test can hold the next read only; it answers with the text it saw when asked.
+    // A test can hold one read (the next, or a later one after skipping some);
+    // it answers with the text it saw when asked. __stubTextFails: true fails
+    // every read, a number fails that many reads from the next one.
     const text = files.get(this.uri)
     const gate = globalThis.__stubTextGate
-    if (gate) { globalThis.__stubTextGate = null; await gate }
-    if (text === undefined) throw new Error('missing')
+    if (gate && globalThis.__stubTextGateSkip > 0) globalThis.__stubTextGateSkip--
+    else if (gate) { globalThis.__stubTextGate = null; await gate }
+    const fails = globalThis.__stubTextFails
+    if (typeof fails === 'number' && fails > 0) { globalThis.__stubTextFails = fails - 1; throw new Error('unreadable') }
+    if (text === undefined || fails === true) throw new Error('missing')
     return text
   }
   delete () { files.delete(this.uri) }
@@ -65,7 +70,8 @@ const files = () => globalThis.__stubFiles
 const load = async () => ({
   store: await import('../src/configStore.native.js'),
   installation: await import('../src/installation.js'),
-  appClient: await import('../src/appClient.js')
+  appClient: await import('../src/appClient.js'),
+  pin: await import('../src/associationPin.js')
 })
 
 async function reset () {
@@ -74,9 +80,12 @@ async function reset () {
   installation.setInstallation(null)
   appClient.setAppClient(false)
   delete process.env.EXPO_PUBLIC_VARANDA_INSTALLATION
+  delete process.env.EXPO_PUBLIC_VARANDA_ASSOCIATION
   globalThis.__stubWriteFails = false
   globalThis.__stubMoveFails = null
   globalThis.__stubTextGate = null
+  globalThis.__stubTextGateSkip = 0
+  globalThis.__stubTextFails = false
 }
 
 test('no saved installation and no build-time value: the default installation', async (t) => {
@@ -276,13 +285,22 @@ const jsonAnswer = (association, url) => async () => {
   const body = JSON.stringify({ v: 1, association })
   return { status: 200, redirected: false, url, headers: jsonHeaders(String(Buffer.byteLength(body))), text: async () => body }
 }
+const mediaAnswer = (association, url, media) => async () => {
+  const body = JSON.stringify({ v: 1, association, media })
+  return { status: 200, redirected: false, url, headers: jsonHeaders(String(Buffer.byteLength(body))), text: async () => body }
+}
+const invalidAnswer = (url) => async () => {
+  const body = JSON.stringify({ v: 1, association: 'nope' })
+  return { status: 200, redirected: false, url, headers: jsonHeaders(String(Buffer.byteLength(body))), text: async () => body }
+}
 const stored = () => JSON.parse(files().get(INSTALLATION))
 
 test('native discovery: a late live answer is applied unless a newer one already was, and never from another installation', async (t) => {
-  const { store, installation } = await load()
+  const { store, installation, pin } = await load()
   const realFetch = globalThis.fetch
   const answer = (media) => {
-    const body = JSON.stringify(media ? { v: 1, association: ASSOC_A, media } : { v: 1, association: ASSOC_A })
+    const association = pin.DEFAULT_ASSOCIATION
+    const body = JSON.stringify(media ? { v: 1, association, media } : { v: 1, association })
     return { status: 200, redirected: false, url: DEFAULT + '/varanda.json', headers: jsonHeaders(String(Buffer.byteLength(body))), text: async () => body }
   }
   const deferred = () => {
@@ -309,12 +327,12 @@ test('native discovery: a late live answer is applied unless a newer one already
     globalThis.fetch = () => slow.promise
     const old = store.discoverConfig()
     await ticks()
-    globalThis.fetch = async () => answer('https://new.example')
+    globalThis.fetch = async () => answer('https://new.varanda.app')
     await store.discoverConfig()
-    t.is(installation.mediaOrigin(), 'https://new.example')
-    slow.resolve(answer('https://stale.example'))
+    t.is(installation.mediaOrigin(), 'https://new.varanda.app')
+    slow.resolve(answer('https://stale.varanda.app'))
     await old
-    t.is(installation.mediaOrigin(), 'https://new.example', 'the older answer, arriving last, is ignored')
+    t.is(installation.mediaOrigin(), 'https://new.varanda.app', 'the older answer, arriving last, is ignored')
 
     // An answer that settles after another installation was chosen is not applied.
     const gone = deferred()
@@ -322,7 +340,7 @@ test('native discovery: a late live answer is applied unless a newer one already
     const pg = store.discoverConfig()
     await ticks()
     installation.setInstallation('https://other.test')
-    gone.resolve(answer('https://late.example'))
+    gone.resolve(answer('https://late.varanda.app'))
     await pg
     t.is(installation.mediaOrigin(), null, 'not applied to the other installation')
   } finally {
@@ -332,7 +350,7 @@ test('native discovery: a late live answer is applied unless a newer one already
 })
 
 test('discovery on the default installation: offline leaves no file, live remembers no saved origin', async (t) => {
-  const { store, installation } = await load()
+  const { store, installation, pin } = await load()
   const realFetch = globalThis.fetch
   const asked = []
   try {
@@ -346,7 +364,7 @@ test('discovery on the default installation: offline leaves no file, live rememb
     t.alike(asked, [DEFAULT + '/varanda.json'])
     t.is(files().size, 0, 'offline discovery writes nothing')
 
-    globalThis.fetch = jsonAnswer(ASSOC_A, DEFAULT + '/varanda.json')
+    globalThis.fetch = jsonAnswer(pin.DEFAULT_ASSOCIATION, DEFAULT + '/varanda.json')
     const config = await store.discoverConfig()
     t.is(config && config.kind, 'hosted')
     t.is(config && config.seederUrl, 'wss://bora.varanda.app/seeder')
@@ -555,23 +573,23 @@ test('preferRemembered: the same answer revalidates as same', async (t) => {
   }
 })
 
-test('preferRemembered: a different association revalidates as changed and is remembered', async (t) => {
-  const { store } = await load()
+test('preferRemembered: a different association revalidates as refused; nothing of it is applied or remembered', async (t) => {
+  const { store, installation, pin } = await load()
   const realFetch = globalThis.fetch
   try {
     await reset()
     await rememberA(store)
-    globalThis.fetch = jsonAnswer(ASSOC_B, 'https://a.test/varanda.json')
+    const before = files().get(INSTALLATION)
+    installation.setMediaOrigin('https://old.example')
+    globalThis.fetch = mediaAnswer(ASSOC_B, 'https://a.test/varanda.json', 'https://evil.example')
     const r = revalidation()
     const config = await store.discoverConfig({ preferRemembered: true, onRevalidated: r.onRevalidated })
     t.is(config.association, ASSOC_A, 'the start uses the remembered answer')
-    const v = await r.settled
-    t.is(v.verdict, 'changed')
-    t.is(v.config && v.config.association, ASSOC_B)
-    t.is(v.config && v.config.seederUrl, 'wss://a.test/seeder')
-    t.is(stored().discovered.association, ASSOC_B)
+    t.alike(await r.settled, { verdict: 'refused', reason: 'stored', error: pin.STORED_REFUSED_TEXT }, 'no config carried')
+    t.is(files().get(INSTALLATION), before, 'the remembered answer is untouched')
+    t.is(installation.mediaOrigin(), 'https://old.example', 'the refused media is not applied')
     globalThis.fetch = async () => { throw new Error('offline') }
-    t.is((await store.discoverConfig()).association, ASSOC_B, 'loadDiscovered now returns the new one')
+    t.is((await store.discoverConfig()).association, ASSOC_A, 'the offline fallback is still the remembered one')
     await ticks()
     t.is(r.verdicts.length, 1)
   } finally {
@@ -580,21 +598,49 @@ test('preferRemembered: a different association revalidates as changed and is re
   }
 })
 
-test('preferRemembered: an invalid body revalidates as invalid and forgets the answer', async (t) => {
+test('preferRemembered: a file unreadable during revalidation still refuses another association; nothing written', async (t) => {
+  const { store, installation, pin } = await load()
+  const realFetch = globalThis.fetch
+  try {
+    await reset()
+    await rememberA(store)
+    const before = files().get(INSTALLATION)
+    installation.setMediaOrigin('https://old.example')
+    globalThis.fetch = async (url, init) => {
+      // The fast path already read the file; from here on it cannot be read.
+      globalThis.__stubTextFails = true
+      return mediaAnswer(ASSOC_B, 'https://a.test/varanda.json', 'https://evil.example')()
+    }
+    const r = revalidation()
+    const config = await store.discoverConfig({ preferRemembered: true, onRevalidated: r.onRevalidated })
+    t.is(config.association, ASSOC_A, 'the start uses the remembered answer')
+    t.alike(await r.settled, { verdict: 'refused', reason: 'stored', error: pin.STORED_REFUSED_TEXT }, 'the association the fast path returned still counts')
+    await ticks()
+    t.is(files().get(INSTALLATION), before, 'nothing written')
+    t.is(installation.mediaOrigin(), 'https://old.example', 'the refused media is not applied')
+    globalThis.__stubTextFails = false
+    t.alike(stored(), { v: 1, origin: 'https://a.test', discovered: { v: 1, origin: 'https://a.test', association: ASSOC_A } }, 'the saved origin and its answer stay')
+  } finally {
+    globalThis.fetch = realFetch
+    await reset()
+  }
+})
+
+test('preferRemembered: an invalid body revalidates as invalid and flags the answer, keeping its association', async (t) => {
   const { store } = await load()
   const realFetch = globalThis.fetch
   try {
     await reset()
     await rememberA(store)
-    const body = JSON.stringify({ v: 1, association: 'nope' })
-    globalThis.fetch = async () => ({ status: 200, redirected: false, url: 'https://a.test/varanda.json', headers: jsonHeaders(String(Buffer.byteLength(body))), text: async () => body })
+    globalThis.fetch = invalidAnswer('https://a.test/varanda.json')
     const r = revalidation()
     const config = await store.discoverConfig({ preferRemembered: true, onRevalidated: r.onRevalidated })
     t.is(config.association, ASSOC_A)
     t.alike(await r.settled, { verdict: 'invalid' })
-    t.alike(stored(), { v: 1, origin: 'https://a.test' }, 'remembered answer forgotten')
+    t.alike(stored(), { v: 1, origin: 'https://a.test', discovered: { v: 1, origin: 'https://a.test', association: ASSOC_A, invalid: true } }, 'flagged, not forgotten')
     globalThis.fetch = async () => { throw new Error('offline') }
-    t.is(await store.discoverConfig(), null)
+    t.is(await store.discoverConfig(), null, 'a flagged answer is not the offline fallback')
+    t.is(await store.rememberedConfig(), null, 'nor the cold-start preview')
   } finally {
     globalThis.fetch = realFetch
     await reset()
@@ -686,9 +732,11 @@ test('preferRemembered: another installation saved while the revalidation reads 
     let open
     const gate = new Promise((resolve) => { open = resolve })
     globalThis.fetch = async (url, init) => {
-      // Hold the next file read: the revalidation's read-modify-write.
+      // Hold the revalidation's read-modify-write, past the read of the
+      // remembered association for the pin check.
       globalThis.__stubTextGate = gate
-      return jsonAnswer(ASSOC_B, 'https://a.test/varanda.json')()
+      globalThis.__stubTextGateSkip = 1
+      return jsonAnswer(ASSOC_A, 'https://a.test/varanda.json')()
     }
     const r = revalidation()
     const config = await store.discoverConfig({ preferRemembered: true, onRevalidated: r.onRevalidated })
@@ -744,19 +792,481 @@ test('an older discovery settling after a newer one writes nothing and calls not
     let asked = 0
     globalThis.fetch = () => {
       if (asked++ === 0) return new Promise((resolve) => { release = resolve })
-      return jsonAnswer(ASSOC_B, 'https://a.test/varanda.json')()
+      return jsonAnswer(ASSOC_A, 'https://a.test/varanda.json')()
     }
     const r = revalidation()
     t.is((await store.discoverConfig({ preferRemembered: true, onRevalidated: r.onRevalidated })).association, ASSOC_A)
     await ticks()
     t.is(asked, 1, 'the old revalidation fetch is held')
-    t.is((await store.discoverConfig()).association, ASSOC_B, 'a newer discovery completes with c')
-    t.is(stored().discovered.association, ASSOC_B)
-    const body = JSON.stringify({ v: 1, association: 'nope' })
-    release({ status: 200, redirected: false, url: 'https://a.test/varanda.json', headers: jsonHeaders(String(Buffer.byteLength(body))), text: async () => body })
+    const newer = []
+    t.is((await store.discoverConfig({ onStatus: (s) => newer.push(s.source) })).association, ASSOC_A, 'a newer discovery completes')
+    t.alike(newer, ['live'])
+    const before = files().get(INSTALLATION)
+    release(await invalidAnswer('https://a.test/varanda.json')())
     await ticks()
-    t.is(stored().discovered && stored().discovered.association, ASSOC_B, 'the remembered config is still c')
+    t.is(files().get(INSTALLATION), before, 'the older invalid answer does not flag what the newer one remembered')
+    t.absent(stored().discovered.invalid)
     t.alike(r.verdicts, [], 'the old callback was not called')
+  } finally {
+    globalThis.fetch = realFetch
+    await reset()
+  }
+})
+
+// The association pin (associationPin.js): an installation's /varanda.json
+// cannot swap the association under an app that already trusts another one.
+test('pin: a first start on the default installation refuses another association, applying nothing', async (t) => {
+  const { store, installation, pin } = await load()
+  const realFetch = globalThis.fetch
+  try {
+    await reset()
+    await store.loadInstallation()
+    installation.setMediaOrigin('https://old.example')
+    globalThis.fetch = mediaAnswer(ASSOC_A, DEFAULT + '/varanda.json', 'https://evil.example')
+    const statuses = []
+    t.is(await store.discoverConfig({ preferRemembered: true, onStatus: (s) => statuses.push(s) }), null)
+    t.alike(statuses, [{ source: 'refused', reason: 'pin', error: pin.PIN_REFUSED_TEXT }])
+    t.is(files().size, 0, 'nothing written')
+    t.is(installation.mediaOrigin(), 'https://old.example', 'the refused media is not applied')
+
+    globalThis.fetch = mediaAnswer(pin.DEFAULT_ASSOCIATION, DEFAULT + '/varanda.json', 'https://media.varanda.app')
+    const config = await store.discoverConfig()
+    t.is(config && config.association, pin.DEFAULT_ASSOCIATION, 'the pinned association is accepted')
+    t.is(installation.mediaOrigin(), 'https://media.varanda.app')
+
+    globalThis.fetch = mediaAnswer(pin.DEFAULT_ASSOCIATION, DEFAULT + '/varanda.json', 'https://media.example')
+    t.is((await store.discoverConfig()).association, pin.DEFAULT_ASSOCIATION, 'the answer is still accepted')
+    t.is(installation.mediaOrigin(), null, 'a media host outside varanda.app is left out')
+  } finally {
+    globalThis.fetch = realFetch
+    await reset()
+  }
+})
+
+test('pin: the default installation spelled with a trailing dot keeps its pin and media rule', async (t) => {
+  const { store, installation, pin } = await load()
+  const realFetch = globalThis.fetch
+  try {
+    await reset()
+    await store.loadInstallation()
+    t.ok(installation.setInstallation(DEFAULT + '.'))
+    installation.setMediaOrigin('https://old.example')
+    globalThis.fetch = mediaAnswer(ASSOC_A, DEFAULT + './varanda.json', 'https://evil.example')
+    const statuses = []
+    t.is(await store.discoverConfig({ onStatus: (s) => statuses.push(s) }), null)
+    t.alike(statuses, [{ source: 'refused', reason: 'pin', error: pin.PIN_REFUSED_TEXT }])
+    t.is(installation.mediaOrigin(), 'https://old.example', 'the refused media is not applied')
+
+    globalThis.fetch = mediaAnswer(pin.DEFAULT_ASSOCIATION, DEFAULT + './varanda.json', 'https://evil.example')
+    t.is((await store.discoverConfig()).association, pin.DEFAULT_ASSOCIATION)
+    t.is(installation.mediaOrigin(), null, 'a media host outside varanda.app is left out')
+  } finally {
+    globalThis.fetch = realFetch
+    await reset()
+  }
+})
+
+test('pin: a remembered pinned answer revalidated with another association is refused; record and media unchanged', async (t) => {
+  const { store, installation, pin } = await load()
+  const realFetch = globalThis.fetch
+  try {
+    await reset()
+    await store.loadInstallation()
+    globalThis.fetch = jsonAnswer(pin.DEFAULT_ASSOCIATION, DEFAULT + '/varanda.json')
+    t.is((await store.discoverConfig()).association, pin.DEFAULT_ASSOCIATION)
+    const before = files().get(INSTALLATION)
+    installation.setMediaOrigin('https://old.example')
+    globalThis.fetch = mediaAnswer(ASSOC_A, DEFAULT + '/varanda.json', 'https://evil.example')
+    const r = revalidation()
+    const config = await store.discoverConfig({ preferRemembered: true, onRevalidated: r.onRevalidated })
+    t.is(config.association, pin.DEFAULT_ASSOCIATION)
+    t.alike(await r.settled, { verdict: 'refused', reason: 'pin', error: pin.PIN_REFUSED_TEXT })
+    t.is(files().get(INSTALLATION), before, 'the remembered answer is untouched')
+    t.is(installation.mediaOrigin(), 'https://old.example', 'the refused media is not applied')
+  } finally {
+    globalThis.fetch = realFetch
+    await reset()
+  }
+})
+
+test('pin: a custom installation answering another association than the remembered one is refused', async (t) => {
+  const { store, installation, pin } = await load()
+  const realFetch = globalThis.fetch
+  try {
+    await reset()
+    await rememberA(store)
+    const before = files().get(INSTALLATION)
+    installation.setMediaOrigin('https://old.example')
+    globalThis.fetch = mediaAnswer(ASSOC_B, 'https://a.test/varanda.json', 'https://evil.example')
+    const statuses = []
+    const config = await store.discoverConfig({ onStatus: (s) => statuses.push(s) })
+    t.is(config && config.association, ASSOC_A, 'the usable remembered answer is returned')
+    t.alike(statuses, [{ source: 'refused', reason: 'stored', error: pin.STORED_REFUSED_TEXT }])
+    t.is(files().get(INSTALLATION), before, 'nothing written')
+    t.is(installation.mediaOrigin(), 'https://old.example', 'the refused media is not applied')
+  } finally {
+    globalThis.fetch = realFetch
+    await reset()
+  }
+})
+
+test('pin: an invalid answer cannot clear the way for another association', async (t) => {
+  const { store, installation, pin } = await load()
+  const realFetch = globalThis.fetch
+  try {
+    await reset()
+    await rememberA(store)
+    installation.setMediaOrigin('https://old.example')
+    globalThis.fetch = invalidAnswer('https://a.test/varanda.json')
+    const statuses = []
+    t.is(await store.discoverConfig({ onStatus: (s) => statuses.push(s.source) }), null)
+    t.alike(statuses, ['invalid'])
+    t.is(installation.mediaOrigin(), null, 'an invalid answer drops the media, as before')
+    t.alike(stored().discovered, { v: 1, origin: 'https://a.test', association: ASSOC_A, invalid: true }, 'flagged, association kept')
+
+    globalThis.fetch = async () => { throw new Error('offline') }
+    const offline = []
+    t.is(await store.discoverConfig({ onStatus: (s) => offline.push(s.source) }), null, 'a flagged answer is not the offline fallback')
+    t.alike(offline, ['none'])
+
+    installation.setMediaOrigin('https://old.example')
+    globalThis.fetch = mediaAnswer(ASSOC_B, 'https://a.test/varanda.json', 'https://evil.example')
+    const refused = []
+    t.is(await store.discoverConfig({ preferRemembered: true, onStatus: (s) => refused.push(s) }), null, 'the second step is refused')
+    t.alike(refused, [{ source: 'refused', reason: 'stored', error: pin.STORED_REFUSED_TEXT }])
+    t.is(stored().discovered.association, ASSOC_A)
+    t.is(stored().discovered.invalid, true, 'still flagged')
+    t.is(installation.mediaOrigin(), 'https://old.example')
+
+    globalThis.fetch = jsonAnswer(ASSOC_A, 'https://a.test/varanda.json')
+    const live = []
+    t.is((await store.discoverConfig({ onStatus: (s) => live.push(s.source) })).association, ASSOC_A, 'the known association is accepted again')
+    t.alike(live, ['live'])
+    t.alike(stored().discovered, { v: 1, origin: 'https://a.test', association: ASSOC_A }, 'the flag is cleared')
+  } finally {
+    globalThis.fetch = realFetch
+    await reset()
+  }
+})
+
+test('pin: saving the same origin keeps a flagged record, which still refuses another association', async (t) => {
+  const { store, installation, pin } = await load()
+  const realFetch = globalThis.fetch
+  try {
+    await reset()
+    await rememberA(store)
+    globalThis.fetch = invalidAnswer('https://a.test/varanda.json')
+    t.is(await store.discoverConfig(), null)
+    const flagged = { v: 1, origin: 'https://a.test', association: ASSOC_A, invalid: true }
+    t.alike(stored().discovered, flagged, 'flagged')
+
+    t.ok(await store.saveInstallation('https://a.test'), 'the same origin saved again')
+    t.alike(stored(), { v: 1, origin: 'https://a.test', discovered: flagged }, 'the flagged record is kept')
+
+    const before = files().get(INSTALLATION)
+    installation.setMediaOrigin('https://old.example')
+    globalThis.fetch = mediaAnswer(ASSOC_B, 'https://a.test/varanda.json', 'https://evil.example')
+    const statuses = []
+    t.is(await store.discoverConfig({ onStatus: (s) => statuses.push(s) }), null, 'another association is still refused')
+    t.alike(statuses, [{ source: 'refused', reason: 'stored', error: pin.STORED_REFUSED_TEXT }])
+    t.is(files().get(INSTALLATION), before, 'nothing written')
+    t.is(installation.mediaOrigin(), 'https://old.example', 'the refused media is not applied')
+  } finally {
+    globalThis.fetch = realFetch
+    await reset()
+  }
+})
+
+test('pin: an invalid answer with nothing remembered writes nothing', async (t) => {
+  const { store } = await load()
+  const realFetch = globalThis.fetch
+  try {
+    await reset()
+    await store.saveInstallation('https://a.test')
+    globalThis.fetch = invalidAnswer('https://a.test/varanda.json')
+    t.is(await store.discoverConfig(), null)
+    t.alike(stored(), { v: 1, origin: 'https://a.test' })
+  } finally {
+    globalThis.fetch = realFetch
+    await reset()
+  }
+})
+
+test('unreadable file on the awaited live path: another association is not taken as a first contact', async (t) => {
+  const { store, installation } = await load()
+  const realFetch = globalThis.fetch
+  try {
+    await reset()
+    await rememberA(store)
+    const before = files().get(INSTALLATION)
+    installation.setMediaOrigin('https://old.example')
+    globalThis.fetch = async () => {
+      globalThis.__stubTextFails = true
+      return mediaAnswer(ASSOC_B, 'https://a.test/varanda.json', 'https://evil.example')()
+    }
+    const statuses = []
+    t.is(await store.discoverConfig({ onStatus: (s) => statuses.push(s) }), null, 'nothing of the answer is used')
+    t.alike(statuses, [{ source: 'none' }])
+    t.is(installation.mediaOrigin(), 'https://old.example', 'its media is not applied')
+    t.is(files().get(INSTALLATION), before, 'nothing written')
+    globalThis.__stubTextFails = false
+    t.alike(stored(), { v: 1, origin: 'https://a.test', discovered: { v: 1, origin: 'https://a.test', association: ASSOC_A } }, 'the saved origin and its answer stay')
+
+    const truncated = before.slice(0, before.length - 10)
+    files().set(INSTALLATION, truncated)
+    globalThis.fetch = mediaAnswer(ASSOC_B, 'https://a.test/varanda.json', 'https://evil.example')
+    const corrupt = []
+    const config = await store.discoverConfig({ preferRemembered: true, onStatus: (s) => corrupt.push(s) })
+    t.is(config && config.association, ASSOC_B, 'a file that does not parse holds nothing to keep: a first contact')
+    t.alike(corrupt, [{ source: 'live', persisted: true }])
+    t.is(installation.mediaOrigin(), 'https://evil.example')
+    t.alike(stored(), { v: 1, discovered: { v: 1, origin: 'https://a.test', association: ASSOC_B } }, 'the corrupt file is repaired')
+  } finally {
+    globalThis.fetch = realFetch
+    await reset()
+  }
+})
+
+test('pin: on the default installation a file that does not parse is repaired by the pinned answer', async (t) => {
+  const { store, pin } = await load()
+  const realFetch = globalThis.fetch
+  try {
+    await reset()
+    files().set(INSTALLATION, '{"v":1,"discovered":{"v":1')
+    t.is(await store.loadInstallation(), DEFAULT)
+    globalThis.fetch = jsonAnswer(pin.DEFAULT_ASSOCIATION, DEFAULT + '/varanda.json')
+    const statuses = []
+    const config = await store.discoverConfig({ onStatus: (s) => statuses.push(s) })
+    t.is(config && config.association, pin.DEFAULT_ASSOCIATION)
+    t.alike(statuses, [{ source: 'live', persisted: true }])
+    t.alike(stored(), { v: 1, discovered: { v: 1, origin: DEFAULT, association: pin.DEFAULT_ASSOCIATION } }, 'the file now holds the record')
+  } finally {
+    globalThis.fetch = realFetch
+    await reset()
+  }
+})
+
+test('the build installation running beside a saved origin never replaces that origin\'s record', async (t) => {
+  const { store, installation, pin } = await load()
+  const realFetch = globalThis.fetch
+  try {
+    await reset()
+    await rememberA(store)
+    const before = files().get(INSTALLATION)
+    // As after a failed savedInstallation: the file still names a.test.
+    installation.setInstallation(DEFAULT)
+    globalThis.fetch = jsonAnswer(pin.DEFAULT_ASSOCIATION, DEFAULT + '/varanda.json')
+    const statuses = []
+    const config = await store.discoverConfig({ onStatus: (s) => statuses.push(s) })
+    t.is(config && config.association, pin.DEFAULT_ASSOCIATION, 'the live answer is used')
+    t.alike(statuses, [{ source: 'live', persisted: false }])
+    t.is(files().get(INSTALLATION), before, 'a.test and its association stay')
+  } finally {
+    globalThis.fetch = realFetch
+    await reset()
+  }
+})
+
+test('unreadable file after a flagged record: the association read before the fetch still decides', async (t) => {
+  const { store, installation, pin } = await load()
+  const realFetch = globalThis.fetch
+  try {
+    await reset()
+    await rememberA(store)
+    globalThis.fetch = invalidAnswer('https://a.test/varanda.json')
+    t.is(await store.discoverConfig(), null)
+    t.is(stored().discovered.invalid, true, 'setup: flagged')
+    const before = files().get(INSTALLATION)
+
+    installation.setMediaOrigin('https://old.example')
+    globalThis.fetch = async () => {
+      globalThis.__stubTextFails = true
+      return mediaAnswer(ASSOC_B, 'https://a.test/varanda.json', 'https://evil.example')()
+    }
+    const r = revalidation()
+    const refused = []
+    t.is(await store.discoverConfig({ preferRemembered: true, onStatus: (s) => refused.push(s), onRevalidated: r.onRevalidated }), null)
+    t.alike(refused, [{ source: 'refused', reason: 'stored', error: pin.STORED_REFUSED_TEXT }])
+    t.is(installation.mediaOrigin(), 'https://old.example', 'the refused media is not applied')
+    t.is(files().get(INSTALLATION), before, 'nothing written')
+
+    globalThis.__stubTextFails = false
+    globalThis.fetch = async () => {
+      globalThis.__stubTextFails = true
+      return jsonAnswer(ASSOC_A, 'https://a.test/varanda.json')()
+    }
+    const same = []
+    const config = await store.discoverConfig({ preferRemembered: true, onStatus: (s) => same.push(s) })
+    t.is(config && config.association, ASSOC_A, 'the known association is accepted')
+    t.alike(same, [{ source: 'live', persisted: false }], 'but not written over a file that could not be read')
+    t.is(files().get(INSTALLATION), before, 'the saved origin is not dropped')
+    await ticks()
+    t.alike(r.verdicts, [], 'no revalidation without a usable remembered start')
+  } finally {
+    globalThis.fetch = realFetch
+    await reset()
+  }
+})
+
+test('preferRemembered: an unreadable re-read with the same association is same and writes nothing', async (t) => {
+  const { store } = await load()
+  const realFetch = globalThis.fetch
+  try {
+    await reset()
+    await rememberA(store)
+    // Spelled differently from what a write produces, so any rewrite shows.
+    const before = JSON.stringify(stored(), null, 2)
+    files().set(INSTALLATION, before)
+    globalThis.fetch = async () => {
+      // Only the revalidation's re-read fails; a later read would succeed.
+      globalThis.__stubTextFails = 1
+      return jsonAnswer(ASSOC_A, 'https://a.test/varanda.json')()
+    }
+    const r = revalidation()
+    const config = await store.discoverConfig({ preferRemembered: true, onRevalidated: r.onRevalidated })
+    t.is(config.association, ASSOC_A)
+    t.alike(await r.settled, { verdict: 'same' })
+    await ticks()
+    t.is(files().get(INSTALLATION), before, 'the saved origin and its answer are not rewritten')
+  } finally {
+    globalThis.fetch = realFetch
+    await reset()
+  }
+})
+
+test('a record rewritten without its association during the fetch: the association read before still decides', async (t) => {
+  const { store, pin } = await load()
+  const realFetch = globalThis.fetch
+  try {
+    await reset()
+    await rememberA(store)
+    globalThis.fetch = invalidAnswer('https://a.test/varanda.json')
+    t.is(await store.discoverConfig(), null)
+    t.is(stored().discovered.invalid, true, 'setup: flagged')
+
+    const bare = JSON.stringify({ v: 1, origin: 'https://a.test' })
+    globalThis.fetch = async () => {
+      files().set(INSTALLATION, bare)
+      return jsonAnswer(ASSOC_B, 'https://a.test/varanda.json')()
+    }
+    const refused = []
+    t.is(await store.discoverConfig({ preferRemembered: true, onStatus: (s) => refused.push(s) }), null)
+    t.alike(refused, [{ source: 'refused', reason: 'stored', error: pin.STORED_REFUSED_TEXT }])
+    await ticks()
+    t.is(files().get(INSTALLATION), bare, 'nothing written')
+  } finally {
+    globalThis.fetch = realFetch
+    await reset()
+  }
+})
+
+test('saving an installation: a corrupt file is replaced, a read that throws writes nothing', async (t) => {
+  const { store, installation } = await load()
+  try {
+    await reset()
+    files().set(INSTALLATION, '{"v":1,"origin":"https://a.test","discovered":{"v":1')
+    t.is(await store.saveInstallation('https://a.test'), true)
+    t.alike(stored(), { v: 1, origin: 'https://a.test' })
+    t.is(installation.installationOrigin(), 'https://a.test')
+
+    await store.saveInstallation('https://b.test')
+    const before = files().get(INSTALLATION)
+    globalThis.__stubTextFails = true
+    await t.exception(store.saveInstallation('https://a.test'), /Não foi possível ler a instalação salva/)
+    globalThis.__stubTextFails = false
+    t.is(files().get(INSTALLATION), before, 'the file is not rewritten')
+    t.is(installation.installationOrigin(), 'https://b.test', 'the previous installation stays in memory')
+  } finally {
+    await reset()
+  }
+})
+
+test('pin: choosing another installation and then this one again accepts a new association', async (t) => {
+  const { store } = await load()
+  const realFetch = globalThis.fetch
+  try {
+    await reset()
+    await rememberA(store)
+    t.ok(await store.saveInstallation('https://b.test'))
+    t.ok(await store.saveInstallation('https://a.test'))
+    globalThis.fetch = jsonAnswer(ASSOC_B, 'https://a.test/varanda.json')
+    const statuses = []
+    t.is((await store.discoverConfig({ onStatus: (s) => statuses.push(s.source) })).association, ASSOC_B)
+    t.alike(statuses, ['live'])
+    t.is(stored().discovered.association, ASSOC_B)
+  } finally {
+    globalThis.fetch = realFetch
+    await reset()
+  }
+})
+
+test('pin: a build-time installation and association pin that installation only', async (t) => {
+  const { store, installation, pin } = await load()
+  const realFetch = globalThis.fetch
+  try {
+    for (const built of ['https://built.test', 'https://built.test/', 'https://built.test:443']) {
+      await reset()
+      process.env.EXPO_PUBLIC_VARANDA_INSTALLATION = built
+      process.env.EXPO_PUBLIC_VARANDA_ASSOCIATION = ASSOC_A.toUpperCase()
+      t.is(await store.loadInstallation(), 'https://built.test', built)
+      globalThis.fetch = jsonAnswer(ASSOC_B, 'https://built.test/varanda.json')
+      const statuses = []
+      t.is(await store.discoverConfig({ onStatus: (s) => statuses.push(s) }), null, built + ': first contact with another association refused')
+      t.alike(statuses, [{ source: 'refused', reason: 'pin', error: pin.PIN_REFUSED_TEXT }], built)
+      t.is(files().size, 0, built + ': nothing written')
+      globalThis.fetch = jsonAnswer(ASSOC_A, 'https://built.test/varanda.json')
+      t.is((await store.discoverConfig()).association, ASSOC_A, built + ': the paired association is accepted')
+      t.is((await store.rememberedConfig()).association, ASSOC_A, built + ': and usable from disk')
+    }
+
+    await reset()
+    process.env.EXPO_PUBLIC_VARANDA_INSTALLATION = 'https://built.test'
+    process.env.EXPO_PUBLIC_VARANDA_ASSOCIATION = 'not-a-key'
+    await store.loadInstallation()
+    globalThis.fetch = jsonAnswer(ASSOC_A, 'https://built.test/varanda.json')
+    const statuses = []
+    t.is(await store.discoverConfig({ onStatus: (s) => statuses.push(s) }), null, 'a malformed build key refuses everything')
+    t.alike(statuses, [{ source: 'refused', reason: 'build', error: pin.BUILD_REFUSED_TEXT }])
+    t.is(files().size, 0)
+
+    t.ok(await store.saveInstallation('https://other.test'))
+    globalThis.fetch = jsonAnswer(ASSOC_B, 'https://other.test/varanda.json')
+    t.is((await store.discoverConfig()).association, ASSOC_B, 'no effect on another installation')
+
+    process.env.EXPO_PUBLIC_VARANDA_ASSOCIATION = ASSOC_A
+    installation.setInstallation('https://third.test')
+    globalThis.fetch = jsonAnswer(ASSOC_B, 'https://third.test/varanda.json')
+    t.is((await store.discoverConfig()).association, ASSOC_B, 'a valid pair has no effect on another installation either')
+  } finally {
+    globalThis.fetch = realFetch
+    await reset()
+  }
+})
+
+test('pin: on the default installation a remembered foreign association is not usable and a pinned answer replaces it', async (t) => {
+  const { store, pin } = await load()
+  const realFetch = globalThis.fetch
+  try {
+    await reset()
+    files().set(INSTALLATION, JSON.stringify({ v: 1, discovered: { v: 1, origin: DEFAULT, association: ASSOC_A } }))
+    t.is(await store.loadInstallation(), DEFAULT)
+    t.is(await store.rememberedConfig(), null, 'not the cold-start preview')
+    globalThis.fetch = async () => { throw new Error('offline') }
+    t.is(await store.discoverConfig(), null, 'not the offline fallback')
+    t.is(await store.discoverConfig({ onLine: false }), null)
+
+    let release
+    globalThis.fetch = () => new Promise((resolve) => { release = resolve })
+    const statuses = []
+    let done = false
+    const pending = store.discoverConfig({ preferRemembered: true, onStatus: (s) => statuses.push(s.source) })
+    pending.then(() => { done = true })
+    await ticks()
+    t.absent(done, 'not the fast start: the live answer is awaited')
+    release(await jsonAnswer(pin.DEFAULT_ASSOCIATION, DEFAULT + '/varanda.json')())
+    t.is((await pending).association, pin.DEFAULT_ASSOCIATION)
+    t.alike(statuses, ['live'])
+    t.alike(stored().discovered, { v: 1, origin: DEFAULT, association: pin.DEFAULT_ASSOCIATION }, 'replaced')
   } finally {
     globalThis.fetch = realFetch
     await reset()

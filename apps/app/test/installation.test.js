@@ -247,9 +247,10 @@ test('choosing another installation drops the media origin', async (t) => {
 
 test('web discovery sets the media origin from each live answer and never remembers it', async (t) => {
   const ASSOC = 'ab'.repeat(32)
-  const ORIGIN = 'https://bora.varanda.app'
+  // Not the default installation, whose pin would refuse this fake key.
+  const ORIGIN = 'https://example.test'
   const store = new Map()
-  globalThis.location = { protocol: 'https:', host: 'bora.varanda.app', hostname: 'bora.varanda.app', origin: ORIGIN, hash: '' }
+  globalThis.location = { protocol: 'https:', host: 'example.test', hostname: 'example.test', origin: ORIGIN, hash: '' }
   globalThis.localStorage = {
     getItem: (k) => (store.has(k) ? store.get(k) : null),
     setItem: (k, v) => { store.set(k, String(v)) },
@@ -302,7 +303,7 @@ test('web discovery sets the media origin from each live answer and never rememb
 test('web discovery: a live answer is applied unless a newer live answer already was, whatever happened in between', async (t) => {
   const ASSOC = 'ab'.repeat(32)
   const store = new Map()
-  globalThis.location = { protocol: 'https:', host: 'bora.varanda.app', hostname: 'bora.varanda.app', origin: 'https://bora.varanda.app', hash: '' }
+  globalThis.location = { protocol: 'https:', host: 'example.test', hostname: 'example.test', origin: 'https://example.test', hash: '' }
   globalThis.localStorage = {
     getItem: (k) => (store.has(k) ? store.get(k) : null),
     setItem: (k, v) => { store.set(k, String(v)) },

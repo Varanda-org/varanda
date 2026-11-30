@@ -7,12 +7,16 @@
 // passkey and lives only in the node's memory: never here, never stored.
 // On a hosted installation the association of the last valid /varanda.json is
 // also remembered (apart, bound to this origin, not a secret) and used only
-// when the installation does not answer, so the installed app starts offline.
+// when the installation does not answer or answers with an association this
+// page refuses, so the installed app starts offline. Once remembered, it is
+// never replaced by a later answer with another association (see
+// associationPin).
 
 import { hostedConfigOf, isHostedPage, reviveWeb } from './config'
 import { webMode } from './client/mode'
 import { setMediaOrigin } from './installation'
 import { discoveryOutcome, rememberedHostedConfig, MAX_DISCOVERY_BYTES } from './discovery'
+import { allowedMedia, pinnedAssociation, refusalOf, storedAssociation, usableStored } from './associationPin'
 
 const KEY = 'varanda-web-config'
 
@@ -61,27 +65,61 @@ const validate = (json) => hostedConfigOf(json, { host: location.host, secure: l
 // The association of the last valid /varanda.json, bound to this origin. It is
 // not a secret. Stored apart from KEY (the manual configuration), never
 // trusted for the seeder address.
-function rememberDiscovered (config) {
+function rememberDiscovered (origin, config) {
   try {
-    localStorage.setItem(DISCOVERED_KEY, JSON.stringify({ v: 1, origin: location.origin, association: config.association }))
+    localStorage.setItem(DISCOVERED_KEY, JSON.stringify({ v: 1, origin, association: config.association }))
     return true
   } catch {
     return false
   }
 }
 
-function loadDiscovered () {
+// A stored value whose read throws: fail closed. Read as nothing stored, it
+// would let an unpinned origin take any association as a first contact. On
+// such an origin, storage that keeps throwing (blocked) keeps the live answer
+// unused. A value that does not parse counts as absent: nothing in it can be
+// kept, and the next write repairs it.
+const UNREADABLE = Object.freeze({ unreadable: true })
+
+// -> the parsed record, null when none is stored or it does not parse, or
+// UNREADABLE (which storedAssociation and usableStored treat as no
+// association and not usable).
+function readDiscovered () {
+  let text
   try {
-    const text = localStorage.getItem(DISCOVERED_KEY)
-    if (text === null) return null
-    return rememberedHostedConfig(JSON.parse(text), { origin: location.origin }, validate)
+    text = localStorage.getItem(DISCOVERED_KEY)
+  } catch {
+    return UNREADABLE
+  }
+  if (text === null) return null
+  try {
+    return JSON.parse(text)
   } catch {
     return null
   }
 }
 
-function forgetDiscovered () {
-  try { localStorage.removeItem(DISCOVERED_KEY) } catch {}
+function loadDiscovered (origin, pin, record = readDiscovered()) {
+  if (!usableStored(record, { origin, pin })) return null
+  try {
+    return rememberedHostedConfig(record, { origin }, validate)
+  } catch {
+    return null
+  }
+}
+
+// An invalid answer keeps the association it cannot replace: deleting it would
+// let a second answer with another key pass as a first contact.
+function flagDiscoveredInvalid (origin) {
+  const association = storedAssociation(readDiscovered(), { origin })
+  if (association === null) return
+  try {
+    localStorage.setItem(DISCOVERED_KEY, JSON.stringify({ v: 1, origin, association, invalid: true }))
+  } catch {}
+}
+
+function refusalOfLive (config, origin, pin, stored) {
+  return refusalOf(config.association, { pin, stored })
 }
 
 // The configuration of the installation that served this page: the same
@@ -89,24 +127,33 @@ function forgetDiscovered () {
 // throws. The SPA fallback and Expo's dev server answer index.html
 // (text/html), which is refused by the content type. A live answer is
 // remembered; the remembered association is used only when the installation
-// does not answer (offline, network error, 408/429/5xx, redirect). An answer
-// that is not a valid configuration forgets it and is never concealed by a
-// stale one. options: { onStatus, onLine, preferRemembered, onRevalidated };
-// onStatus({ source, persisted? }) is called at most once, source: 'live' |
-// 'remembered' | 'none' | 'invalid'.
+// does not answer (offline, network error, 408/429/5xx, redirect) or its
+// answer is refused. A live answer whose association differs from this
+// origin's pin, or, without a pin, from the remembered one, is refused: none
+// of it is used (media included) and nothing is written. An answer that is not
+// a valid configuration flags the remembered record invalid (no longer used,
+// still blocking another association) and is never concealed by a stale one.
+// A stored value that cannot be read counts as holding an association: on an
+// unpinned origin with none known from this call's earlier read, a live
+// answer is then not used and the remembered path reports instead.
+// options: { onStatus, onLine, preferRemembered, onRevalidated };
+// onStatus({ source, persisted?, reason?, error? }) is called at most once,
+// source: 'live' | 'remembered' | 'none' | 'invalid' | 'refused' (with the
+// refusal's reason and error; the usable remembered config, else null, is
+// returned).
 //
 // preferRemembered (a returning member's start): when this origin has a
-// remembered answer and onLine is not false, it is returned at once (status
-// 'remembered') so the node starts without waiting up to 8 s for the
+// usable remembered answer and onLine is not false, it is returned at once
+// (status 'remembered') so the node starts without waiting up to 8 s for the
 // installation; the live fetch then runs detached and, when it settles,
-// onRevalidated is called exactly once with { verdict: 'same' },
-// { verdict: 'changed', config } (the new answer, now remembered),
+// onRevalidated is called exactly once with { verdict: 'same' } (accepted and
+// remembered), { verdict: 'refused', reason, error } (nothing of it used),
 // { verdict: 'invalid' } (a valid response with an invalid body; the
-// remembered answer is forgotten) or { verdict: 'transport' } (the remembered
-// answer is kept). It is not called when a newer discovery started meanwhile.
-// Without a remembered answer the live path runs as usual and onRevalidated is
-// never called. The remembered record is only that of this origin
-// (rememberedHostedConfig), and its association is revalidated.
+// remembered record is flagged invalid) or { verdict: 'transport' } (the
+// remembered answer is kept). It is not called when a newer discovery started
+// meanwhile. Without a usable remembered answer the live path runs as usual
+// and onRevalidated is never called. The remembered record is only that of
+// this origin (usableStored), and its association is revalidated.
 // Each discovery is numbered: an older one that settles late writes nothing,
 // so it can neither erase nor replace what a newer one remembered.
 let discoveries = 0
@@ -117,10 +164,10 @@ let discoveries = 0
 // transport failure meanwhile, so a live answer without `media` is not lost to
 // a later failure and an older answer never undoes a newer one.
 let appliedLive = 0
-function applyMedia (seq, value) {
+function applyMedia (seq, origin, value) {
   if (seq <= appliedLive) return
   appliedLive = seq
-  setMediaOrigin(value)
+  setMediaOrigin(allowedMedia(origin, value))
 }
 
 export async function discoverConfig (options = {}) {
@@ -128,33 +175,56 @@ export async function discoverConfig (options = {}) {
   const seq = ++discoveries
   const current = () => seq === discoveries
   const { onStatus, onLine, preferRemembered = false, onRevalidated } = options || {}
+  const origin = location.origin
+  const pin = pinnedAssociation(origin, {
+    installation: process.env.EXPO_PUBLIC_VARANDA_INSTALLATION,
+    association: process.env.EXPO_PUBLIC_VARANDA_ASSOCIATION
+  })
   const report = (status) => {
     if (typeof onStatus !== 'function') return
     try { onStatus(status) } catch {}
   }
   const fromMemory = () => {
-    const remembered = loadDiscovered()
+    const remembered = loadDiscovered(origin, pin)
     report({ source: remembered ? 'remembered' : 'none' })
     return remembered
   }
   if (onLine === false) return fromMemory()
+  // A flagged record is not usable but still names the association to keep.
+  let known = null
   if (preferRemembered === true) {
-    const remembered = loadDiscovered()
+    const record = readDiscovered()
+    known = storedAssociation(record, { origin })
+    const remembered = loadDiscovered(origin, pin, record)
     if (remembered !== null) {
       report({ source: 'remembered' })
-      revalidate(seq, remembered, onRevalidated, current)
+      revalidate(seq, origin, pin, onRevalidated, current, remembered.association)
       return remembered
     }
   }
   const outcome = await liveOutcome()
   if (outcome.verdict === 'live') {
-    applyMedia(seq, outcome.config.media)
-    report({ source: 'live', persisted: current() ? rememberDiscovered(outcome.config) : false })
+    const record = readDiscovered()
+    const unreadable = record === UNREADABLE
+    // A record removed or rewritten during the fetch still had `known`.
+    const stored = storedAssociation(record, { origin }) ?? known
+    // The unreadable record may hold the association this answer would
+    // replace: with no pin to decide, the answer is not taken as a first
+    // contact.
+    if (unreadable && stored === null && pin === null) return fromMemory()
+    const refusal = refusalOfLive(outcome.config, origin, pin, stored)
+    if (refusal !== null) {
+      const remembered = loadDiscovered(origin, pin, record)
+      report({ source: 'refused', reason: refusal.reason, error: refusal.error })
+      return remembered
+    }
+    applyMedia(seq, origin, outcome.config.media)
+    report({ source: 'live', persisted: current() ? rememberDiscovered(origin, outcome.config) : false })
     return outcome.config
   }
   if (outcome.verdict === 'transport') return fromMemory()
-  applyMedia(seq, null)
-  if (current()) forgetDiscovered()
+  applyMedia(seq, origin, null)
+  if (current()) flagDiscoveredInvalid(origin)
   report({ source: 'invalid' })
   return null
 }
@@ -172,22 +242,32 @@ async function liveOutcome () {
 }
 
 // The detached live fetch of a preferRemembered start (see discoverConfig).
-async function revalidate (seq, remembered, onRevalidated, current) {
+// known is the association the fast path returned: a re-read that yields no
+// association (UNREADABLE included) must not let an unpinned origin take
+// another key as a first contact. Nothing is written after such a read.
+async function revalidate (seq, origin, pin, onRevalidated, current, known) {
   let result
   try {
     const outcome = await liveOutcome()
-    if (outcome.verdict === 'live') applyMedia(seq, outcome.config.media)
-    else if (outcome.verdict !== 'transport') applyMedia(seq, null)
-    if (!current()) return
+    let stored = storedAssociation(readDiscovered(), { origin })
+    const readFailed = stored === null
+    if (readFailed) stored = typeof known === 'string' ? known : null
+    const refusal = outcome.verdict === 'live' ? refusalOfLive(outcome.config, origin, pin, stored) : null
     if (outcome.verdict === 'live') {
-      const { config } = outcome
-      rememberDiscovered(config)
-      const same = config.association === remembered.association && config.seederUrl === remembered.seederUrl
-      result = same ? { verdict: 'same' } : { verdict: 'changed', config }
+      if (refusal === null) applyMedia(seq, origin, outcome.config.media)
+    } else if (outcome.verdict !== 'transport') {
+      applyMedia(seq, origin, null)
+    }
+    if (!current()) return
+    if (refusal !== null) {
+      result = { verdict: 'refused', reason: refusal.reason, error: refusal.error }
+    } else if (outcome.verdict === 'live') {
+      if (!readFailed) rememberDiscovered(origin, outcome.config)
+      result = { verdict: 'same' }
     } else if (outcome.verdict === 'transport') {
       result = { verdict: 'transport' }
     } else {
-      forgetDiscovered()
+      flagDiscoveredInvalid(origin)
       result = { verdict: 'invalid' }
     }
   } catch {

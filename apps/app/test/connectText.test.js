@@ -4,6 +4,7 @@ const test = require('brittle')
 const fs = require('fs')
 const path = require('path')
 const load = () => import('../src/connectText.js')
+const loadPin = () => import('../src/associationPin.js')
 
 const LOAD_FAILED = 'Não foi possível carregar o app. Recarregue a página.'
 
@@ -25,6 +26,14 @@ test('the load failure sentence is already plain and kept as is', async (t) => {
   t.alike(connectProblem(LOAD_FAILED), { text: LOAD_FAILED, detail: '' })
 })
 
+test('a refused installation answer passes through, not as an internet failure', async (t) => {
+  const { connectProblem } = await load()
+  const pin = await loadPin()
+  for (const text of [pin.PIN_REFUSED_TEXT, pin.STORED_REFUSED_TEXT, pin.BUILD_REFUSED_TEXT]) {
+    t.alike(connectProblem(text), { text, detail: '' })
+  }
+})
+
 test('any other message becomes the generic sentence with the message as detail', async (t) => {
   const { connectProblem, CONNECT_FAILED_TEXT } = await load()
   t.alike(connectProblem('QuotaExceededError'), { text: CONNECT_FAILED_TEXT, detail: 'QuotaExceededError' })
@@ -41,7 +50,8 @@ test('no error means no problem', async (t) => {
 
 test('the shown strings avoid technical words and the em dash', async (t) => {
   const mod = await load()
-  const strings = [mod.OTHER_TAB_TEXT, mod.CONNECT_FAILED_TEXT, mod.RETRY_LABEL, mod.DETAILS_LABEL, LOAD_FAILED]
+  const pin = await loadPin()
+  const strings = [mod.OTHER_TAB_TEXT, mod.CONNECT_FAILED_TEXT, mod.RETRY_LABEL, mod.DETAILS_LABEL, LOAD_FAILED, pin.PIN_REFUSED_TEXT, pin.STORED_REFUSED_TEXT, pin.BUILD_REFUSED_TEXT, pin.KEPT_TEXT]
   const banned = new Set(['semeador', 'nó', 'chave', 'certificado', 'bootstrap', 'dht', 'hypercore', 'índice'])
   for (const s of strings) {
     t.absent(s.includes('\u2014'), 'no em dash: ' + s)

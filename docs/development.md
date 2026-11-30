@@ -256,7 +256,7 @@ node apps/cli/scripts/hosted-lab.js --port 8090 --expo http://127.0.0.1:8081
 node apps/cli/scripts/hosted-lab.js --ui apps/app/dist       # um export já feito
 ```
 
-`--port` (padrão 8080), `--host` (só `127.0.0.1` ou `localhost`), `--ui <dist>` ou `--expo <http://127.0.0.1:porta>` (padrão `http://127.0.0.1:8081`). Ctrl-C encerra e apaga os dados do laboratório. O script nunca imprime chave secreta. Para medir o carregamento com dezenas de diários seguidos, `--dataset <semente>` (com `--dataset-size` e `--rajada`) cria um conjunto de dados: veja [performance.md](performance.md).
+`--port` (padrão 8080), `--host` (só `127.0.0.1` ou `localhost`), `--ui <dist>` ou `--expo <http://127.0.0.1:porta>` (padrão `http://127.0.0.1:8081`). Ctrl-C encerra e apaga os dados do laboratório. O script nunca imprime chave secreta. Cada execução cria uma associação nova, e um perfil de navegador reaproveitado continua na antiga: a página abre com a configuração guardada, Conexão mostra "A instalação respondeu com outra configuração. O app continua com a que já conhecia." e nada sincroniza. Limpe os dados do site. Para medir o carregamento com dezenas de diários seguidos, `--dataset <semente>` (com `--dataset-size` e `--rajada`) cria um conjunto de dados: veja [performance.md](performance.md).
 
 `--publicacoes` liga as páginas públicas de publicações (protocolo §16), como `VARANDA_POSTS_ORIGIN` numa instalação; sem ela, `/p/policy` responde que estão desligadas e cada link vai para o app.
 
@@ -313,11 +313,12 @@ Configuração em `apps/app/eas.json` (perfis `preview` e `preview-simulator`; o
 eas login
 eas init
 eas env:create --name EXPO_PUBLIC_VARANDA_INSTALLATION --value https://<dominio> --environment preview --visibility plaintext
+eas env:create --name EXPO_PUBLIC_VARANDA_ASSOCIATION --value <64hex> --environment preview --visibility plaintext
 eas build --profile preview --platform android
 eas credentials -p android
 ```
 
-- A variável `EXPO_PUBLIC_VARANDA_INSTALLATION` é opcional: sem ela, o build usa `https://bora.varanda.app`. Defina a variável só para apontar o build para outra instalação.
+- A variável `EXPO_PUBLIC_VARANDA_INSTALLATION` é opcional: sem ela, o build usa `https://bora.varanda.app`. Defina a variável só para apontar o build para outra instalação. `EXPO_PUBLIC_VARANDA_ASSOCIATION` é o par opcional: 64 caracteres hexadecimais, a chave pública da associação que essa instalação serve em `/varanda.json`. As duas são casadas pela origem. Um valor malformado faz o app recusar a instalação. A chave da instalação padrão fica em `apps/app/src/associationPin.js` e nenhum valor de ambiente a muda.
 - O app já está ligado ao projeto `@varanda-org/varanda`: o `eas init` escreveu `owner` e `extra.eas.projectId` no `app.json`, e eles estão no repositório. Só rode `eas init` de novo para ligar o app a outra conta Expo.
 - O hook `eas-build-post-install` (`scripts/eas-post-install.sh`) roda `prepare-native.sh` para a plataforma do build: link dos addons, `main.bundle.js` do worklet e, no iOS, `pod install`. No iOS o serviço pode rodar o `pod install` dele antes ou depois do hook, e o hook roda de novo; o script é idempotente, então a ordem não importa. Ele falha se `assets/worklet/main.bundle.js` não existir no fim.
 - O perfil `preview` fixa o Node 24.22.1 (`"node"` no `eas.json`, que só aceita versão completa). A imagem da EAS vem com o Node 20, e o `bare-module-lexer` que o `pack-worklet` carrega exige Node ^22.21 ou >= 24.9: com o Node 20, o hook falha com `undefined symbol: node_api_is_sharedarraybuffer`.
@@ -362,10 +363,11 @@ Passos únicos, de quem tem as contas Apple e Expo, da pasta `apps/app`:
 eas build:version:set -p ios
 eas credentials -p ios
 eas env:create --name EXPO_PUBLIC_VARANDA_INSTALLATION --value https://<dominio> --environment production --visibility plaintext
+eas env:create --name EXPO_PUBLIC_VARANDA_ASSOCIATION --value <64hex> --environment production --visibility plaintext
 eas build -p ios --profile production --auto-submit
 ```
 
-- A variável `EXPO_PUBLIC_VARANDA_INSTALLATION` é opcional: sem ela, o build usa `https://bora.varanda.app`. Defina a variável só para apontar o build para outra instalação.
+- A variável `EXPO_PUBLIC_VARANDA_INSTALLATION` é opcional: sem ela, o build usa `https://bora.varanda.app`. Defina a variável só para apontar o build para outra instalação. `EXPO_PUBLIC_VARANDA_ASSOCIATION` é o par opcional: 64 caracteres hexadecimais, a chave pública da associação que essa instalação serve em `/varanda.json`. As duas são casadas pela origem. Um valor malformado faz o app recusar a instalação. A chave da instalação padrão fica em `apps/app/src/associationPin.js` e nenhum valor de ambiente a muda.
 - `eas build:version:set` passou a numeração para a EAS (`"appVersionSource": "remote"`), e `autoIncrement` sobe o número do build a cada build, sem editar o projeto. O `CFBundleVersion` do `Info.plist` deixa de valer para a loja. Foi rodado em 2026-11-06, a partir de 1; o primeiro build de loja que terminou foi o 4.
 - A versão (`CFBundleShortVersionString`, hoje `0.2.0`) continua no projeto nativo. Para uma versão nova na App Store, mude no mesmo PR `MARKETING_VERSION` em `ios/Varanda.xcodeproj/project.pbxproj`, `CFBundleShortVersionString` em `ios/Varanda/Info.plist`, `version` no `app.json` e `apple.version` no `store.config.json`, e escreva o "O que há de novo" da versão em `apple.info.pt-BR.releaseNotes` do `store.config.json` (sem ele, o job para antes do build). O merge desse PR manda a versão para a revisão. `apps/cli/test/ios-app-review.test.js` confere que as quatro versões batem.
 - Em `eas credentials -p ios`, escolha `production`, deixe a EAS criar o certificado de distribuição e o perfil de provisionamento, e em "App Store Connect: Manage your API Key" configure a chave que o EAS Submit usa. Sem essa chave guardada na EAS, o envio com `--non-interactive` falha. Só Account Holder ou Admin da conta Apple cria a chave. Ela nunca entra no repositório (`*.p8` está no `.easignore` e o teste confere).

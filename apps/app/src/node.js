@@ -55,7 +55,9 @@
 // otherwise, because the core kind's worklet suspends its session in Bare.
 // `hostedSource` is where the hosted configuration came from: 'live'
 // (the installation answered), 'remembered' (the installation did not answer
-// and the last valid configuration of this origin is used) or null.
+// and the last valid configuration of this origin is used), 'refused' (the
+// installation answered with another association, which the app did not use:
+// it keeps the one it already knew) or null.
 //
 // `legacyFollows` (browser node only, unlocked, handle has `follows`; null
 // otherwise): `{ keys, confirm(keys) }`. The provider calls the handle's
@@ -1020,10 +1022,16 @@ function LiveNodeProvider ({ children }) {
   // 'invalid' take a new attempt (the remembered connect, if still in flight,
   // ends early), drop the queued requests (CLOSED, never resent) and close
   // the old connection as forgetConfig does; 'changed' then connects once to
-  // the new configuration.
+  // the new configuration. 'refused' keeps the running node and its caches:
+  // tearing down on it would hand whoever alters /varanda.json a remote
+  // cache-wipe switch.
   const revalidated = useCallback(async ({ verdict, config: next }) => {
     if (verdict === 'same') {
       setHostedSource('live')
+      return
+    }
+    if (verdict === 'refused') {
+      setHostedSource('refused')
       return
     }
     if (verdict !== 'changed' && verdict !== 'invalid') return
@@ -1053,12 +1061,12 @@ function LiveNodeProvider ({ children }) {
   }, [connect, setConnection])
 
   // Precedence: varanda-serve (no onboarding), then a saved configuration (an
-  // explicit manual choice), then the installation's own (not saved, so a
-  // changed key in the deployment propagates on reload), then the form. On a
-  // hosted page a missing installation configuration is an error to retry,
-  // never the form. Native: the saved core configuration wins until it is
-  // cleared; then the chosen installation's /varanda.json starts the web
-  // kind, and with no installation the form is shown.
+  // explicit manual choice), then the installation's own (remembered per
+  // origin; an answer with another association is refused, never swapped in),
+  // then the form. On a hosted page a missing installation configuration is
+  // an error to retry, never the form. Native: the saved core configuration
+  // wins until it is cleared; then the chosen installation's /varanda.json
+  // starts the web kind, and with no installation the form is shown.
   const begin = useCallback(async () => {
     const token = attemptsRef.current.begin()
     const obsolete = () => !attemptsRef.current.isCurrent(token) || unmountedRef.current
@@ -1094,9 +1102,14 @@ function LiveNodeProvider ({ children }) {
     setPhase('loading')
     // A returning member starts from the remembered /varanda.json at once;
     // the live answer then only revalidates it (see revalidated below).
+    let refused = null
     const onStatus = (s) => {
+      if (s.source === 'refused') refused = s
       if (!obsolete()) setHostedSource(s.source === 'live' || s.source === 'remembered' ? s.source : null)
     }
+    const failText = () => (refused !== null && typeof refused.error === 'string' && refused.error !== '')
+      ? refused.error
+      : 'não foi possível carregar a configuração desta instalação'
     const onRevalidated = (outcome) => {
       if (obsolete()) return
       revalidated(outcome)
@@ -1105,8 +1118,11 @@ function LiveNodeProvider ({ children }) {
       setHosted(false)
       const found = await discoverConfig({ onLine: isOnline(), preferRemembered: true, onStatus, onRevalidated })
       if (obsolete()) return
-      if (found !== null) return connect(found)
-      setError('não foi possível carregar a configuração desta instalação')
+      if (found !== null) {
+        if (refused !== null) setHostedSource('refused')
+        return connect(found)
+      }
+      setError(failText())
       setPhase('config-error')
       return
     }
@@ -1114,11 +1130,12 @@ function LiveNodeProvider ({ children }) {
     if (obsolete()) return
     if (found !== null) {
       setHosted(true)
+      if (refused !== null) setHostedSource('refused')
       return connect(found)
     }
     setHosted(false)
     if (hostedPage) {
-      setError('não foi possível carregar a configuração desta instalação')
+      setError(failText())
       setPhase('config-error')
     } else {
       setPhase('config')

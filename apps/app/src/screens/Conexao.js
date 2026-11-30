@@ -15,6 +15,7 @@
 import { useEffect, useState } from 'react'
 import { Platform, Pressable, Text, View } from 'react-native'
 import { displayText } from '@varanda/rpc'
+import { KEPT_TEXT } from '../associationPin'
 import { checkForm, checkWebForm, formOf, webFormOf } from '../config'
 import * as configStore from '../configStore'
 import { installationOrigin } from '../installation'
@@ -136,6 +137,7 @@ function ConexaoNavegador ({ active = true, embedded = false }) {
               {node.hostedSource === 'remembered'
                 ? <Soft>sem resposta da instalação: usando a configuração guardada da última visita</Soft>
                 : null}
+              {node.hostedSource === 'refused' ? <Soft>{KEPT_TEXT}</Soft> : null}
               <Btn label={configError ? 'Configurar manualmente' : 'Usar outra configuração'} onPress={() => setManual(true)} secondary />
               <Notice>Limpar os dados deste site apaga os diários guardados; a identidade volta com a mesma passkey.</Notice>
             </Card>
@@ -186,6 +188,7 @@ function ConexaoNavegador ({ active = true, embedded = false }) {
           {node.hostedSource === 'remembered'
             ? <Soft>sem resposta da instalação: usando a configuração guardada da última visita</Soft>
             : null}
+          {node.hostedSource === 'refused' ? <Soft>{KEPT_TEXT}</Soft> : null}
           {ready ? null : <Btn label='Tentar de novo' onPress={() => apply.run(() => node.reconnect())} pending={busy} />}
           <Btn label='Usar outra configuração' onPress={() => setManual(true)} secondary />
         </Card>
@@ -364,6 +367,7 @@ function ConexaoNo ({ active = true, embedded = false }) {
           {node.hostedSource === 'remembered'
             ? <Soft>sem resposta da instalação: usando a configuração guardada da última vez</Soft>
             : null}
+          {node.hostedSource === 'refused' ? <Soft>{KEPT_TEXT}</Soft> : null}
           <Btn label='Avançado' onPress={() => setAdvanced(true)} disabled={busy} secondary />
         </Card>
       </Page>
