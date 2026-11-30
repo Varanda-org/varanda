@@ -1,7 +1,10 @@
 // Connection slots shared by remote address (issue #32) on a real Seeder:
 // one address filling the table cannot keep another address out, members
 // that prove a diary the seeder serves keep their slot behind one shared
-// address, and the rules of the `prove` message.
+// address, and the rules of the `prove` message. The seeder certificates
+// (#68): a seeder peer whose v2 certificate expires loses its verdict and
+// its connection, a renewed seeder-cert.json is picked up without a restart,
+// and the seeder's own lapse is logged while it keeps serving.
 const test = require('brittle')
 const fs = require('node:fs')
 const net = require('node:net')
@@ -15,7 +18,7 @@ const NoiseSecretStream = require('@hyperswarm/secret-stream')
 const { testnet, until, localSwarmOptions } = require('./helpers/net')
 const { tmpDir } = require('./helpers/tmp')
 const { Seeder } = require('../lib/seeder')
-const { createCert, createSeederCert, generateAssociationKeyPair } = require('../lib/cert')
+const { createCert, createSeederCert, generateAssociationKeyPair, SEEDER_CERT_SKEW_MS } = require('../lib/cert')
 const { createSwarm, attachAdmission, generateNoiseKeyPair, CAP_PEER_PROOF } = require('../lib/net')
 const { memberCertRecord, postRecord } = require('../lib/records')
 const { signPeerProof, MAX_PROOFS_PER_DIARY } = require('../lib/peer-proof')
@@ -35,20 +38,23 @@ function makeAssociation () {
   return { kp, hex: hex(kp.publicKey) }
 }
 
-// A seeder data dir with config, Noise key pair and seeder certificate.
-function prepareSeederDir (t, assoc) {
+// A seeder data dir with config, Noise key pair and seeder certificate (v2
+// when `expires` is given).
+function prepareSeederDir (t, assoc, expires) {
   const dataDir = tmpDir(t, 'varanda-seed-')
   Seeder.ensureConfig(dataDir, assoc.hex)
   const { publicKey } = Seeder.createKey(dataDir)
   const certFile = path.join(tmpDir(t, 'varanda-sc-'), 'seeder-cert.json')
-  fs.writeFileSync(certFile, JSON.stringify(createSeederCert({ seeder: publicKey }, assoc.kp)))
+  fs.writeFileSync(certFile, JSON.stringify(createSeederCert({ seeder: publicKey, expires }, assoc.kp)))
   Seeder.addCert(dataDir, certFile, assoc.hex)
   return { dataDir, publicKey }
 }
 
 async function startSeeder (t, bootstrap, opts = {}) {
+  const { expires, ...rest } = opts
+  opts = rest
   const assoc = makeAssociation()
-  const { dataDir, publicKey } = prepareSeederDir(t, assoc)
+  const { dataDir, publicKey } = prepareSeederDir(t, assoc, expires)
   const events = []
   const seeder = new Seeder({
     dataDir,
@@ -60,7 +66,7 @@ async function startSeeder (t, bootstrap, opts = {}) {
   })
   t.teardown(() => seeder.close(), { force: true })
   await seeder.start()
-  return { seeder, events, assoc, publicKey }
+  return { seeder, events, assoc, publicKey, dataDir }
 }
 
 const displaced = (events) => events.filter((e) => e.event === 'peer-dropped' && e.reason === 'connection-displaced')
@@ -709,4 +715,273 @@ test('slots: a limit set below 1 at run time counts as 1', async (t) => {
   await new Promise((resolve) => second.once('close', resolve))
   t.is(limited(events).length, 1, 'the next one is refused, nothing throws')
   t.is(seeder.stats().external, 1)
+})
+
+// ---- seeder certificates (#68) ----
+
+const DAY_MS = 24 * 60 * 60 * 1000
+const HOUR_MS = 60 * 60 * 1000
+const RECHECK_MS = 50
+
+function iso (ms) {
+  return new Date(ms).toISOString()
+}
+
+function writeCertFile (dataDir, cert) {
+  fs.writeFileSync(path.join(dataDir, 'seeder-cert.json'), JSON.stringify(cert))
+}
+
+const named = (events, reason) => events.filter((e) => e.reason === reason)
+
+test('certs: a v2 seeder peer loses its verdict and its connection once the clock passes expires + skew; a v1 one and a member never', async (t) => {
+  t.timeout(120000)
+  const { bootstrap } = await testnet(t)
+  const clock = { now: Date.now() }
+  const { seeder, events, assoc, publicKey } = await startSeeder(t, bootstrap, { certRecheckMs: RECHECK_MS, certNow: () => clock.now })
+  const start = clock.now
+  const expires = iso(start + DAY_MS)
+
+  const v1Kp = generateNoiseKeyPair()
+  const v1 = await swarmClient(t, bootstrap, publicKey, { keyPair: v1Kp, role: 'seeder', cert: createSeederCert({ seeder: hex(v1Kp.publicKey) }, assoc.kp) })
+  const v2Kp = generateNoiseKeyPair()
+  const v2 = await swarmClient(t, bootstrap, publicKey, { keyPair: v2Kp, role: 'seeder', cert: createSeederCert({ seeder: hex(v2Kp.publicKey), date: iso(start), expires }, assoc.kp) })
+  const member = await swarmClient(t, bootstrap, publicKey)
+  for (const c of [v1, v2, member]) c.dial()
+  const [v1Peer, v2Peer, memberPeer] = await Promise.all([v1.first(), v2.first(), member.first()])
+  await until(() => seederSide(seeder, v1Kp.publicKey)?.slotSeederOk === true && seederSide(seeder, v2Kp.publicKey)?.slotSeederOk === true, { name: 'certificados conferidos' })
+  const v2Side = seederSide(seeder, v2Kp.publicKey)
+
+  // Inside the skew the v2 certificate still counts.
+  clock.now = Date.parse(expires) + SEEDER_CERT_SKEW_MS
+  await sleep(RECHECK_MS * 6)
+  t.is(v2Side.slotSeederOk, true, 'still valid within the skew')
+  t.is(named(events, 'seeder-cert-expired').length, 0)
+
+  clock.now = Date.parse(expires) + SEEDER_CERT_SKEW_MS + 1
+  await until(() => events.some((e) => e.event === 'peer-dropped' && e.peerKey === v2.key && e.reason === 'seeder-cert-expired'), { name: 'v2 vencido derrubado' })
+  t.is(v2Side.slotSeederOk, false, 'verdict withdrawn')
+  await until(() => v2Peer.socket.destroyed, { name: 'conexão v2 encerrada' })
+  await sleep(RECHECK_MS * 6)
+  t.is(seederSide(seeder, v1Kp.publicKey).slotSeederOk, true, 'a v1 certificate has no expiry')
+  t.absent(v1Peer.socket.destroyed, 'v1 seeder still connected')
+  t.absent(memberPeer.socket.destroyed, 'member still connected')
+  t.is(events.filter((e) => e.event === 'peer-dropped' && (e.peerKey === v1.key || e.peerKey === member.key)).length, 0)
+  t.is(events.filter((e) => e.event === 'peer-dropped' && e.peerKey === v2.key).length, 1, 'dropped once')
+})
+
+test('certs: a renewed seeder-cert.json is carried by the next hello without a restart; a bad one keeps the certificate in memory and warns once', async (t) => {
+  t.timeout(120000)
+  const { bootstrap } = await testnet(t)
+  const { seeder, events, assoc, publicKey, dataDir } = await startSeeder(t, bootstrap, { certRecheckMs: RECHECK_MS })
+  const original = seeder._cert
+  const helloCert = async () => {
+    const c = await swarmClient(t, bootstrap, publicKey)
+    c.dial()
+    const p = await c.first()
+    return { client: c, peer: p, cert: p.remoteCert }
+  }
+  const before = await helloCert()
+  t.is(before.cert.signature, original.signature)
+
+  // A certificate for another Noise key, then one from another association.
+  writeCertFile(dataDir, createSeederCert({ seeder: hex(generateNoiseKeyPair().publicKey) }, assoc.kp))
+  await until(() => named(events, 'seeder-cert-rejected').length === 1, { name: 'aviso de certificado recusado' })
+  await sleep(RECHECK_MS * 6)
+  t.is(named(events, 'seeder-cert-rejected').length, 1, 'warned once for that file')
+  t.is(named(events, 'seeder-cert-rejected')[0].detail, 'seeder-mismatch')
+  t.is(seeder._cert, original, 'the certificate in memory stays')
+  t.is((await helloCert()).cert.signature, original.signature, 'new hellos keep the old certificate')
+  writeCertFile(dataDir, createSeederCert({ seeder: publicKey }, makeAssociation().kp))
+  await until(() => named(events, 'seeder-cert-rejected').length === 2, { name: 'segundo aviso' })
+  t.is(named(events, 'seeder-cert-rejected')[1].detail, 'untrusted-association')
+  fs.writeFileSync(path.join(dataDir, 'seeder-cert.json'), '{')
+  await sleep(RECHECK_MS * 6)
+  t.is(named(events, 'seeder-cert-rejected').length, 2, 'a file that does not parse changes nothing')
+  t.is(seeder._cert, original)
+
+  const expires = iso(Date.now() + 30 * DAY_MS)
+  const renewed = createSeederCert({ seeder: publicKey, expires }, assoc.kp)
+  writeCertFile(dataDir, renewed)
+  await until(() => events.some((e) => e.event === 'seeder-cert' && e.action === 'reloaded'), { name: 'certificado recarregado' })
+  t.alike(events.filter((e) => e.event === 'seeder-cert'), [{ event: 'seeder-cert', action: 'reloaded', expires }])
+  const after = await helloCert()
+  t.alike(after.cert, renewed, 'the next hello carries the renewed certificate')
+  t.is(before.peer.remoteCert.signature, original.signature, 'an open connection keeps its hello')
+  t.absent(before.peer.socket.destroyed, 'and stays open')
+  t.is(seeder.stats().status, 'ok')
+})
+
+test('certs: an own certificate that expires while running is logged, hourly, and the seeder keeps serving until a renewal', async (t) => {
+  t.timeout(120000)
+  const { bootstrap } = await testnet(t)
+  const clock = { now: Date.now() }
+  const expires = iso(clock.now + 20 * DAY_MS)
+  const { seeder, events, assoc, publicKey, dataDir } = await startSeeder(t, bootstrap, { expires, certRecheckMs: RECHECK_MS, certNow: () => clock.now })
+  t.is(seeder._cert.expires, expires)
+  await sleep(RECHECK_MS * 4)
+  t.is(named(events, 'seeder-cert-expiring').length, 0, 'no warning 20 days ahead')
+
+  clock.now = Date.parse(expires) - DAY_MS
+  await until(() => named(events, 'seeder-cert-expiring').length === 1, { name: 'aviso de vencimento próximo' })
+  await sleep(RECHECK_MS * 6)
+  t.alike(named(events, 'seeder-cert-expiring'), [{ event: 'warning', reason: 'seeder-cert-expiring', expires }], 'once a day at most')
+
+  clock.now = Date.parse(expires) + SEEDER_CERT_SKEW_MS + 1
+  await until(() => named(events, 'seeder-cert-expired').length === 1, { name: 'erro de certificado vencido' })
+  await sleep(RECHECK_MS * 6)
+  t.alike(named(events, 'seeder-cert-expired'), [{ event: 'error', reason: 'seeder-cert-expired', expires }], 'not repeated within the hour')
+  clock.now += HOUR_MS
+  await until(() => named(events, 'seeder-cert-expired').length === 2, { name: 'erro de novo uma hora depois' })
+  t.is(seeder.stats().status, 'ok', 'stats unchanged')
+  const member = await swarmClient(t, bootstrap, publicKey)
+  member.dial()
+  t.ok(await member.first(), 'still serving')
+
+  const renewedExpires = iso(clock.now + 100 * DAY_MS)
+  writeCertFile(dataDir, createSeederCert({ seeder: publicKey, date: iso(clock.now), expires: renewedExpires }, assoc.kp))
+  await until(() => events.some((e) => e.event === 'seeder-cert' && e.expires === renewedExpires), { name: 'renovação' })
+  clock.now += HOUR_MS
+  await sleep(RECHECK_MS * 6)
+  t.is(named(events, 'seeder-cert-expired').length, 2, 'the renewal ends the errors')
+})
+
+test('certs: a renewal after the own certificate lapsed ends every open connection so peers redial; one before the lapse ends none', async (t) => {
+  t.timeout(120000)
+  const { bootstrap } = await testnet(t)
+  const clock = { now: Date.now() }
+  const expires = iso(clock.now + 20 * DAY_MS)
+  const { events, assoc, publicKey, dataDir } = await startSeeder(t, bootstrap, { expires, certRecheckMs: RECHECK_MS, certNow: () => clock.now })
+  const early = await swarmClient(t, bootstrap, publicKey)
+  early.dial()
+  const earlyPeer = await early.first()
+
+  // Renewed while still valid: the open connection stays.
+  const expires2 = iso(clock.now + 40 * DAY_MS)
+  writeCertFile(dataDir, createSeederCert({ seeder: publicKey, date: iso(clock.now), expires: expires2 }, assoc.kp))
+  await until(() => events.some((e) => e.event === 'seeder-cert' && e.expires === expires2), { name: 'renovação antes do vencimento' })
+  await sleep(2500) // past the end-then-destroy grace
+  t.absent(earlyPeer.socket.destroyed, 'a renewal of a valid certificate closes nothing')
+
+  // Lapsed: a member connects and is shown the lapsed certificate; the
+  // renewal ends both connections.
+  clock.now = Date.parse(expires2) + SEEDER_CERT_SKEW_MS + 1
+  await until(() => named(events, 'seeder-cert-expired').length === 1, { name: 'certificado vencido' })
+  const late = await swarmClient(t, bootstrap, publicKey)
+  late.dial()
+  const latePeer = await late.first()
+  t.is(latePeer.remoteCert.expires, expires2, 'the late member got the lapsed certificate')
+  const expires3 = iso(clock.now + 100 * DAY_MS)
+  writeCertFile(dataDir, createSeederCert({ seeder: publicKey, date: iso(clock.now), expires: expires3 }, assoc.kp))
+  await until(() => events.some((e) => e.event === 'seeder-cert' && e.expires === expires3), { name: 'renovação depois do vencimento' })
+  await until(() => latePeer.socket.destroyed && earlyPeer.socket.destroyed, { name: 'conexões encerradas' })
+  t.is(events.filter((e) => e.event === 'peer-dropped' && (e.peerKey === early.key || e.peerKey === late.key)).length, 0, 'no misbehaviour reason')
+  await until(() => late.peers.some((p) => p.remoteCert && p.remoteCert.expires === expires3), { name: 'redial recebe o certificado renovado' })
+})
+
+test('certs: a seeder-cert.json refused only as expired is loaded once the clock steps back; other refusals stay cached', async (t) => {
+  t.timeout(120000)
+  const { bootstrap } = await testnet(t)
+  const clock = { now: Date.now() }
+  const start = clock.now
+  const { seeder, events, assoc, publicKey, dataDir } = await startSeeder(t, bootstrap, { certRecheckMs: RECHECK_MS, certNow: () => clock.now })
+  const expires = iso(start + DAY_MS)
+  const file = createSeederCert({ seeder: publicKey, date: iso(start), expires }, assoc.kp)
+  clock.now = start + 2 * DAY_MS
+  writeCertFile(dataDir, file)
+  await until(() => named(events, 'seeder-cert-rejected').length === 1, { name: 'recusado como vencido' })
+  t.is(named(events, 'seeder-cert-rejected')[0].detail, 'expired')
+  await sleep(RECHECK_MS * 6)
+  t.is(named(events, 'seeder-cert-rejected').length, 1, 'warned once')
+  clock.now = start
+  await until(() => events.some((e) => e.event === 'seeder-cert' && e.expires === expires), { name: 'carregado depois do relógio voltar' })
+  t.is(seeder._cert.signature, file.signature)
+})
+
+test('certs: the sweep looks only at peers that said they are seeders, and only withdraws', async (t) => {
+  t.timeout(60000)
+  const { bootstrap } = await testnet(t)
+  const { seeder, events, assoc } = await startSeeder(t, bootstrap)
+  const fake = (remoteRole, slotSeederOk, remoteCert, peerKey) => {
+    const socket = { destroyed: false, ended: false, end () { this.ended = true }, destroy () { this.destroyed = true } }
+    return { remoteRole, slotSeederOk, remoteCert, peerKey, socket }
+  }
+  const kp = generateNoiseKeyPair()
+  const key = hex(kp.publicKey)
+  const valid = createSeederCert({ seeder: key }, assoc.kp)
+  // A member carries no certificate: without the role check the sweep would
+  // judge it 'malformed' and end it.
+  const member = fake('member', true, null, 'aa'.repeat(32))
+  const ok = fake('seeder', true, valid, key)
+  const unverified = fake('seeder', false, null, 'bb'.repeat(32))
+  const revoked = fake('seeder', true, createSeederCert({ seeder: 'cc'.repeat(32) }, assoc.kp), 'cc'.repeat(32))
+  for (const p of [member, ok, unverified, revoked]) seeder._peers.add(p)
+  t.teardown(() => { for (const p of [member, ok, unverified, revoked]) seeder._peers.delete(p) })
+  seeder._revokedSeeders.revoked().add('cc'.repeat(32))
+  t.teardown(() => seeder._revokedSeeders.revoked().delete('cc'.repeat(32)))
+  seeder._sweepSeederPeers()
+  t.is(member.slotSeederOk, true, 'a member is never judged')
+  t.absent(member.socket.ended || member.socket.destroyed)
+  t.is(ok.slotSeederOk, true)
+  t.absent(ok.socket.ended)
+  t.is(unverified.slotSeederOk, false, 'never turned on')
+  t.absent(unverified.socket.ended)
+  t.is(revoked.slotSeederOk, false)
+  t.ok(revoked.socket.ended, 'ended, not destroyed at once')
+  t.absent(revoked.socket.destroyed)
+  t.alike(events.filter((e) => e.event === 'peer-dropped'), [{ event: 'peer-dropped', peerKey: 'cc'.repeat(32), reason: 'seeder-revoked' }])
+})
+
+test('certs: a log that throws on a drop still ends every seeder peer lapsed in the same sweep', async (t) => {
+  t.timeout(60000)
+  const { bootstrap } = await testnet(t)
+  const logged = []
+  const { seeder, assoc } = await startSeeder(t, bootstrap, {
+    log: (e) => {
+      if (e.event === 'peer-dropped') {
+        logged.push(e.peerKey)
+        throw new Error('log failed')
+      }
+    }
+  })
+  const fake = (peerKey) => {
+    const socket = { destroyed: false, ended: false, end () { this.ended = true }, destroy () { this.destroyed = true } }
+    return { remoteRole: 'seeder', slotSeederOk: true, remoteCert: createSeederCert({ seeder: peerKey }, assoc.kp), peerKey, socket }
+  }
+  const a = fake('dd'.repeat(32))
+  const b = fake('ee'.repeat(32))
+  for (const p of [a, b]) {
+    seeder._peers.add(p)
+    seeder._revokedSeeders.revoked().add(p.peerKey)
+  }
+  t.teardown(() => {
+    for (const p of [a, b]) {
+      seeder._peers.delete(p)
+      seeder._revokedSeeders.revoked().delete(p.peerKey)
+    }
+  })
+  t.execution(() => seeder._sweepSeederPeers(), 'the sweep does not throw')
+  t.ok(a.socket.ended, 'the first lapsed seeder is ended')
+  t.ok(b.socket.ended, 'the second lapsed seeder is ended too')
+  t.is(a.slotSeederOk, false)
+  t.is(b.slotSeederOk, false)
+  t.alike(logged.sort(), [a.peerKey, b.peerKey], 'both drops reached the log')
+})
+
+test('certs: the certificate tick stops on close', async (t) => {
+  t.timeout(60000)
+  const { bootstrap } = await testnet(t)
+  const { seeder } = await startSeeder(t, bootstrap, { certRecheckMs: RECHECK_MS })
+  t.ok(seeder._certTimer !== null, 'running')
+  let ticks = 0
+  const tick = seeder._certTick.bind(seeder)
+  seeder._certTick = () => {
+    ticks++
+    tick()
+  }
+  await until(() => ticks > 0, { name: 'tick' })
+  await seeder.close()
+  t.is(seeder._certTimer, null)
+  const after = ticks
+  await sleep(RECHECK_MS * 4)
+  t.is(ticks, after, 'no tick after close')
 })

@@ -30,6 +30,7 @@ const { openBlobLink, openStampLink } = require('../lib/dm-link')
 const { wsStream } = require('../lib/ws-stream')
 const { rsaKey } = require('./helpers/dm-seeder')
 const { tmpDir } = require('./helpers/net')
+const { createRevokedSeeders } = require('@varanda/core/lib/seeder-revocations')
 
 function noop () {}
 
@@ -95,6 +96,7 @@ async function blobSeeder (t, { signer, blobBudget = 10000, copyBudget = null, c
   const seeder = {
     url: 'ws://127.0.0.1:' + wss.address().port + '/seeder',
     assoc: hex(signer.publicKey),
+    key: hex(keyPair.publicKey),
     dmPub,
     blobPub,
     pool,
@@ -1840,4 +1842,21 @@ test('a copy source on a seeder from before the copy kind fails with its own rea
   t.ok(seeder.blobIssues > 0, 'the daily allowance backs the blob')
   const got = await fetchBlob(sealed.descriptor, seeder.origin, { mime: 'image/png' })
   t.ok(b4a.equals(got.bytes, plain), 'the blob reads back')
+})
+
+test('the stored association list naming the seeder refuses the client\'s links, read again at every dial', async (t) => {
+  t.timeout(120000)
+  const assoc = generateAssociationKeyPair()
+  const seeder = await blobSeeder(t, { signer: assoc })
+  const identity = crypto.keyPair()
+  const client = clientFor(seeder)
+  // No revokedSeeders option: the client reads kv revokedSeeders itself.
+  await store.writeRevokedSeeders(client.storage, createRevokedSeeders({ seq: 1, revokedSeeders: [seeder.key] }, assoc))
+  t.is(await client.topUp(identity, { force: true }), 0, 'no stamp from a revoked seeder')
+  t.is(seeder.connections, 1, 'the dial reached the hello')
+  t.is(seeder.blobProofs.length, 0, 'no proof signed for it')
+  t.is(seeder.blobIssues, 0)
+  // A list from another association is not this node's: ignored.
+  await store.writeRevokedSeeders(client.storage, createRevokedSeeders({ seq: 2, revokedSeeders: [seeder.key] }, generateAssociationKeyPair()))
+  t.is(await client.topUp(identity, { force: true }), 8, 'a foreign list revokes nothing')
 })

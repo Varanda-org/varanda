@@ -78,6 +78,7 @@ const { UsageError } = require('@varanda/core/lib/errors')
 const { mediaBounds } = require('@varanda/rpc')
 const { openBlobLink, openStampLink, NO_SEEDER } = require('./dm-link')
 const store = require('./node-store')
+const { revokedSeedersFrom } = require('@varanda/core/lib/seeder-revocations')
 
 const { BLOB_CHUNK_BYTES, BLOB_FRAME_BYTES, BLOB_MAC_BYTES } = blob
 const KEY_BYTES = sodium.crypto_secretbox_KEYBYTES
@@ -222,8 +223,9 @@ function sealBlob (plain) {
 // wallet uses it (./dm-store.js); both may throw while locked.
 // limits (tests): wallet, walletLow, issueBurst, issuePaceMs, topUpEveryMs,
 // topUpRetryMs, keyCheckMs, rotationMs, putBurst, putPaceMs, forceMargin, copyBatch,
-// copyReserveChunk, link (dm-link limits). stampDiary: as ./dm.js's.
-function createBlobClient ({ seederUrl, createSocket, association, storage, seal, open, log = noop, limits = {}, stampDiary = () => null } = {}) {
+// copyReserveChunk, link (dm-link limits). stampDiary and revokedSeeders: as
+// ./dm.js's (by default the stored list in this storage).
+function createBlobClient ({ seederUrl, createSocket, association, storage, seal, open, log = noop, limits = {}, stampDiary = () => null, revokedSeeders = async () => revokedSeedersFrom(await store.readRevokedSeeders(storage), association) } = {}) {
   if (storage === null || typeof storage !== 'object') throw new TypeError('storage is required')
   if (typeof seal !== 'function' || typeof open !== 'function') throw new TypeError('seal and open are required')
   const L = {
@@ -244,7 +246,7 @@ function createBlobClient ({ seederUrl, createSocket, association, storage, seal
     ...(limits || {})
   }
   const safeLog = (t) => { try { log(t) } catch {} }
-  const linkOpts = { seederUrl, createSocket, association, log: safeLog, limits: L.link }
+  const linkOpts = { seederUrl, createSocket, association, log: safeLog, limits: L.link, revokedSeeders }
   let walletLock = Promise.resolve()
   let topping = null
   // The earliest time the next unforced top-up may run.

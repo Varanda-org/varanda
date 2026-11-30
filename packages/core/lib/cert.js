@@ -11,12 +11,20 @@ const LF = '\n'
 const MEMBER_PREFIX = 'varanda-cert-v1'
 const MEMBER_PREFIX_V2 = 'varanda-cert-v2'
 const SEEDER_PREFIX = 'varanda-seeder-v1'
+const SEEDER_PREFIX_V2 = 'varanda-seeder-v2'
 const ISSUER_PREFIX = 'varanda-issuer-v1'
 const USERNAME_PREFIX = 'varanda-username-v1'
 const MODERATOR_PREFIX = 'varanda-moderator-v1'
 const MEMBER_KEYS = ['v', 'member', 'ageBand', 'method', 'date', 'association', 'signature']
 const MEMBER_KEYS_V2 = ['v', 'member', 'ageBand', 'method', 'date', 'association', 'issuer', 'issuerDate', 'issuerSignature', 'signature']
 const SEEDER_KEYS = ['v', 'seeder', 'date', 'association', 'signature']
+const SEEDER_KEYS_V2 = ['v', 'seeder', 'date', 'expires', 'association', 'signature']
+const SEEDER_CERT_VERSION_MIN = 1
+const SEEDER_CERT_VERSION_MAX = 2
+const MAX_SEEDER_CERT_LIFETIME_MS = 400 * 24 * 60 * 60 * 1000
+// Tolerance for a reader whose clock runs ahead of the issuer's.
+const SEEDER_CERT_SKEW_MS = 10 * 60 * 1000
+const SEEDER_RECHECK_MS = 60 * 1000
 const ISSUER_KEYS = ['v', 'issuer', 'date', 'association', 'signature']
 const MODERATOR_KEYS = ['v', 'moderator', 'date', 'association', 'signature']
 const USERNAME_KEYS = ['type', 'username', 'member', 'date', 'association', 'issuer', 'issuerDate', 'issuerSignature', 'signature']
@@ -82,6 +90,15 @@ function certPayload (cert) {
 }
 
 function seederCertPayload (cert) {
+  if (cert.v === 2) {
+    return b4a.from([
+      SEEDER_PREFIX_V2,
+      cert.seeder.toLowerCase(),
+      cert.date,
+      cert.expires,
+      cert.association.toLowerCase()
+    ].join(LF), 'utf8')
+  }
   return b4a.from([
     SEEDER_PREFIX,
     cert.seeder.toLowerCase(),
@@ -160,17 +177,37 @@ function createCert ({ member, ageBand = '18+', method = 'stub', date = new Date
   return cert
 }
 
-function createSeederCert ({ seeder, date = new Date().toISOString() } = {}, keyPair) {
+function validLifetime (date, expires) {
+  const span = Date.parse(expires) - Date.parse(date)
+  return span > 0 && span <= MAX_SEEDER_CERT_LIFETIME_MS
+}
+
+// Without `expires` the v1 certificate is unchanged, so existing issuers and
+// readers keep working; with it, a v2 certificate that lapses.
+function createSeederCert ({ seeder, date = new Date().toISOString(), expires } = {}, keyPair) {
   if (!isHex(seeder, 32)) throw new TypeError('seeder must be 64 hex characters')
   if (!isCanonicalIso(date)) throw new TypeError('date must be a canonical ISO-8601 UTC string')
-  checkKeyPair(keyPair)
-  const cert = {
-    v: 1,
-    seeder: seeder.toLowerCase(),
-    date,
-    association: b4a.toString(keyPair.publicKey, 'hex'),
-    signature: ''
+  if (expires !== undefined) {
+    if (!isCanonicalIso(expires)) throw new TypeError('expires must be a canonical ISO-8601 UTC string')
+    if (!validLifetime(date, expires)) throw new TypeError('expires must be after date and at most 400 days later')
   }
+  checkKeyPair(keyPair)
+  const cert = expires === undefined
+    ? {
+        v: 1,
+        seeder: seeder.toLowerCase(),
+        date,
+        association: b4a.toString(keyPair.publicKey, 'hex'),
+        signature: ''
+      }
+    : {
+        v: 2,
+        seeder: seeder.toLowerCase(),
+        date,
+        expires,
+        association: b4a.toString(keyPair.publicKey, 'hex'),
+        signature: ''
+      }
   cert.signature = b4a.toString(crypto.sign(seederCertPayload(cert), keyPair.secretKey), 'hex')
   return cert
 }
@@ -366,16 +403,35 @@ function validateUsernameRecordShape (record) {
   }
 }
 
+// null for a valid v1 or v2 seeder certificate shape, 'unsupported-cert-version'
+// for a plain object whose v is a safe integer above SEEDER_CERT_VERSION_MAX
+// (checked on v alone, before the keys), else 'malformed'.
 function validateSeederCertShape (cert) {
   try {
-    if (!isPlainObject(cert) || !hasExactKeys(cert, SEEDER_KEYS)) return 'malformed'
-    if (cert.v !== 1) return 'malformed'
+    if (!isPlainObject(cert)) return 'malformed'
+    const unsupported = certVersionReason(cert, SEEDER_CERT_VERSION_MAX)
+    if (unsupported !== null) return unsupported
+    let v2
+    if (hasExactKeys(cert, SEEDER_KEYS) && cert.v === 1) v2 = false
+    else if (hasExactKeys(cert, SEEDER_KEYS_V2) && cert.v === 2) v2 = true
+    else return 'malformed'
     if (!isLowerHex(cert.seeder, 32) || !isLowerHex(cert.association, 32)) return 'malformed'
     if (!isLowerHex(cert.signature, 64)) return 'malformed'
     if (!isCanonicalIso(cert.date)) return 'malformed'
+    if (v2 && (!isCanonicalIso(cert.expires) || !validLifetime(cert.date, cert.expires))) return 'malformed'
     return null
   } catch {
     return 'malformed'
+  }
+}
+
+// Date.parse(expires) for a valid v2 shape, else null (a v1 never expires).
+function seederCertExpiry (cert) {
+  try {
+    if (validateSeederCertShape(cert) !== null || cert.v !== 2) return null
+    return Date.parse(cert.expires)
+  } catch {
+    return null
   }
 }
 
@@ -502,23 +558,53 @@ function link (message, signatureHex, keyHex) {
   return { message, signature: b4a.from(signatureHex, 'hex'), publicKey: b4a.from(keyHex, 'hex') }
 }
 
-function verifySeederCert (cert, associationHex) {
+// `opts.revokedSeeders`: null or undefined means none revoked, an object with
+// a `has` function is the revoked set. Unlike revokedSet, any other value
+// (a function, a Promise, an array) makes the verdict 'malformed': a caller
+// that forgot to resolve its set must never silently trust a revoked seeder.
+const BAD_REVOKED = {}
+
+function revokedSeederSet (opts) {
+  if (opts === null || opts === undefined) return null
+  if (typeof opts !== 'object') return BAD_REVOKED
+  const set = opts.revokedSeeders
+  if (set === null || set === undefined) return null
+  if (typeof set === 'object' && typeof set.has === 'function') return set
+  return BAD_REVOKED
+}
+
+function seederNow (opts) {
+  const now = opts !== null && typeof opts === 'object' ? opts.now : undefined
+  return typeof now === 'number' && Number.isFinite(now) ? now : Date.now()
+}
+
+// `opts` = { now, revokedSeeders }. Revocation and expiry come after the
+// signature, so they are only ever claimed for a certificate the association
+// really signed; a forgery keeps its signature reason. `date` is never
+// compared with the clock (no not-before).
+function verifySeederCert (cert, associationHex, opts) {
   try {
-    if (validateSeederCertShape(cert) !== null) return { ok: false, reason: 'malformed' }
+    const shape = validateSeederCertShape(cert)
+    if (shape !== null) return { ok: false, reason: shape }
     if (!isHex(associationHex, 32)) return { ok: false, reason: 'malformed' }
     if (cert.association !== normalizeHex(associationHex)) return { ok: false, reason: 'untrusted-association' }
     if (!checkSignature(seederCertPayload(cert), cert)) return { ok: false, reason: 'bad-signature' }
+    const revoked = revokedSeederSet(opts)
+    if (revoked === BAD_REVOKED) return { ok: false, reason: 'malformed' }
+    if (revoked !== null && revoked.has(cert.seeder)) return { ok: false, reason: 'revoked-seeder' }
+    if (cert.v === 2 && seederNow(opts) > Date.parse(cert.expires) + SEEDER_CERT_SKEW_MS) return { ok: false, reason: 'expired' }
     return { ok: true }
   } catch {
     return { ok: false, reason: 'malformed' }
   }
 }
 
-function seederCertForKey (cert, noiseHex, associationHex) {
+function seederCertForKey (cert, noiseHex, associationHex, opts) {
   try {
-    if (validateSeederCertShape(cert) !== null) return { ok: false, reason: 'malformed' }
+    const shape = validateSeederCertShape(cert)
+    if (shape !== null) return { ok: false, reason: shape }
     if (cert.seeder !== normalizeHex(noiseHex)) return { ok: false, reason: 'seeder-mismatch' }
-    return verifySeederCert(cert, associationHex)
+    return verifySeederCert(cert, associationHex, opts)
   } catch {
     return { ok: false, reason: 'malformed' }
   }
@@ -701,9 +787,17 @@ module.exports = {
   loadKeyPairFile,
   saveAssociationKeyPair,
   loadAssociationKeyPair,
+  SEEDER_PREFIX_V2,
+  SEEDER_KEYS_V2,
+  SEEDER_CERT_VERSION_MIN,
+  SEEDER_CERT_VERSION_MAX,
+  MAX_SEEDER_CERT_LIFETIME_MS,
+  SEEDER_CERT_SKEW_MS,
+  SEEDER_RECHECK_MS,
   seederCertPayload,
   createSeederCert,
   validateSeederCertShape,
+  seederCertExpiry,
   verifySeederCert,
   seederCertForKey
 }

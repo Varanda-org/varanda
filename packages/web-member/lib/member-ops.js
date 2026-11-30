@@ -113,6 +113,7 @@ const { validateDescriptor, validateMediaHeader, latestMediaCores, followSet, ha
 const { latestUsername, heldUsernames } = require('@varanda/core/lib/username')
 const { MAX_INVENTORY } = require('@varanda/core/lib/admission')
 const { pickAlt } = require('@varanda/core/lib/post-alt')
+const { revokedSeedersFrom } = require('@varanda/core/lib/seeder-revocations')
 const { buildFeed } = require('@varanda/core/lib/feed')
 const { mergeHeld } = require('@varanda/core/lib/export')
 const { warmLogs } = require('./warm-sigs')
@@ -325,16 +326,18 @@ async function ensureHidden (ctx, association = null) {
   if (!store.hasHiddenPosts(ctx.storage)) store.setHiddenPosts(ctx.storage, () => map)
 }
 
-// The stored lists -> { blocked, revokedIssuers } from the snapshot and
+// The stored lists -> { blocked, revokedIssuers } from the snapshot,
 // `hiddenPosts` (blocklist.js hiddenPostMap, the posts the association hid)
-// from the hidden-posts list; a list that is not stored or does not verify
-// reads as empty, and a storage failure throws.
+// from the hidden-posts list and `revokedSeeders` (a fresh Set per call, for
+// a seeder link's hello) from the revoked-seeders list; a list that is not
+// stored or does not verify reads as empty, and a storage failure throws.
 async function moderation (storage, association) {
   const data = await store.readBlocklist(storage)
   const snapshot = data === null || !verifySnapshot(data.snapshot, association).ok ? null : data.snapshot
   const hidden = await store.readHiddenList(storage)
   const hiddenList = hidden === null || !verifyHiddenList(hidden.snapshot, association).ok ? null : hidden.snapshot
-  return { blocked: blockedSet(snapshot), revokedIssuers: revokedIssuerSet(snapshot), hiddenPosts: hiddenPostMap(hiddenList) }
+  const revokedSeeders = revokedSeedersFrom(await store.readRevokedSeeders(storage), association)
+  return { blocked: blockedSet(snapshot), revokedIssuers: revokedIssuerSet(snapshot), hiddenPosts: hiddenPostMap(hiddenList), revokedSeeders }
 }
 
 // The stored snapshot's number and dates (docs/rpc.md 5.177), all null when
@@ -363,7 +366,7 @@ async function memberMutes (storage) {
 async function readerModeration (storage, association) {
   const mod = await moderation(storage, association)
   const hidden = await memberBlocks(storage)
-  return { blocked: new Set([...mod.blocked, ...hidden]), revokedIssuers: mod.revokedIssuers, hidden, hiddenPosts: mod.hiddenPosts }
+  return { blocked: new Set([...mod.blocked, ...hidden]), revokedIssuers: mod.revokedIssuers, hidden, hiddenPosts: mod.hiddenPosts, revokedSeeders: mod.revokedSeeders }
 }
 
 // ---- id ----

@@ -57,6 +57,8 @@ const {
   writeBlocklist,
   readHiddenList,
   writeHiddenList,
+  readRevokedSeeders,
+  writeRevokedSeeders,
   replicaStored,
   openGroupWriter,
   openGroupReplica,
@@ -74,9 +76,10 @@ const { genesisCert, genesisReason, decodeBlock, validateRecord, validRecordCopy
 const { followSet } = require('./media')
 const { foldFollowsFile } = require('./follows-fold')
 const { pageLifecycle, originOf, verifyClose, verifyMoved } = require('./page-lifecycle')
-const { certForKey, seederCertForKey } = require('./cert')
+const { certForKey, seederCertForKey, SEEDER_RECHECK_MS } = require('./cert')
 const { createBlocklistState, verifySnapshot, verifyHiddenList, compareSnapshots, parseHiddenRef } = require('./blocklist')
-const { attachBlocklist, PROTOCOL_HIDDEN } = require('./blocklist-net')
+const { attachBlocklist, PROTOCOL_HIDDEN, PROTOCOL_REVOKED_SEEDERS } = require('./blocklist-net')
+const { createRevokedSeedersState, verifyRevokedSeeders, compareRevokedSeeders } = require('./seeder-revocations')
 const { validateGroupHeader, validateWriterHeader, validateGroupRecord, buildCommunity, diaryGroupKeys, groupJoinHistory, groupCutHistory, groupConfirmHistory, diaryWriterCut, diaryWalkRecords, walkRecordsCut, MAX_GROUP_WRITERS, MAX_GROUPS_PER_DIARY, MAX_GROUP_WRITERS_PER_DIARY, MAX_FROZEN_WRITERS_PER_DIARY, MAX_WRITER_RELEASES_PER_DIARY, MAX_GROUPS_PER_COMMUNITY } = require('./group')
 const { advertisedHeld, keptPastSeqs, askHeld, peerHolds, nextHeld } = require('./sparse-held')
 const { attachGroups, GROUPS_LIMIT_MAX, GROUPS_REQUEST_TIMEOUT_MS, MESSAGE_BURST: GROUPS_BURST, MESSAGE_RATE: GROUPS_RATE } = require('./groups-net')
@@ -115,6 +118,9 @@ const GATE_TIMEOUT_MS = 15000
 const GATE_MIN_TIMEOUT_MS = 250
 const GATE_RETRY_MS = 15000
 const GRACE_MS = 5000
+// How long a seeder that lost its standing may take to close its side of
+// the stream before it is destroyed.
+const SOCKET_END_MS = 2000
 // docs/protocol.md "Mudar de chave": a chain of moves stops here.
 const MAX_PAGE_MOVES = 4
 // A move not final yet ('unreadable', 'locked', 'failed') is retried after
@@ -709,6 +715,10 @@ async function runSync ({
   quarantineHook = null,
   addressOf = defaultAddressOf,
   probationMs = PROBATION_MS,
+  // Test-only: the wall clock seeder certificates are judged by (#68) and
+  // the interval of their re-check on open connections.
+  seederNow = Date.now,
+  seederRecheckMs = SEEDER_RECHECK_MS,
   // true (or VARANDA_NO_CLEAR=1, the rollout kill switch) keeps the bytes of
   // deleted blocks and every unfollowed replica, as before deletion existed;
   // deleted blocks still do not hold the present length back.
@@ -800,6 +810,9 @@ async function runSync ({
   let blocklistGen = 0 // bumped on every adoption: gates started earlier run again
   const blocklistHandles = new Set() // open 'varanda/blocklist/1' handles (fan-out, C4)
   const hiddenListHandles = new Set() // open 'varanda/blocklist/2' handles (the same)
+  let revocations = null // createRevokedSeedersState (seeder-revocations.js), ready before any peer
+  const revokedSeederHandles = new Set() // open 'varanda/blocklist/3' handles (the same)
+  const closingSockets = new WeakSet() // ended by closeSocket, destroyed on close or after SOCKET_END_MS
   const purgeChains = new Map() // key -> the last purge of that key (serialized per key)
   const releasing = new Map() // binding diary key -> its release (close and purge) in flight
   const groupPurges = new Map() // group core key -> the purge of a failed entry, while in flight
@@ -1320,10 +1333,103 @@ async function runSync ({
     return r
   }
 
+  // The same for the association's seeder revocation list (channel 3). A
+  // seeder this list revokes loses its standing once the have to the origin
+  // went out: blocklist-net sends it only after this offer returned.
+  async function offerRevokedSeeders (list, origin) {
+    if (ending) return { adopted: false, reason: 'ending' }
+    const p = revocations.offer(list)
+    track(p, noop, noop)
+    const r = await p
+    if (r.adopted && !ended) {
+      const removed = r.removed
+      // Scheduled before the announces, so a throw in one cannot skip the
+      // sweep; still a tick later, after the have reached the origin.
+      setImmediate(() => trySweepSeeders(removed))
+      for (const h of revokedSeederHandles) if (h !== origin) h.announce()
+    }
+    return r
+  }
+
+  function seederOpts () {
+    return { now: seederNow(), revokedSeeders: revocations.revoked() }
+  }
+
+  // Re-judges the certificate every verified seeder showed at hello, against
+  // the clock and the revocation list now held. It only ever withdraws: the
+  // standing is granted by the hello alone. A seeder refused at hello whose
+  // key a newer list gives back is disconnected, so its reconnect hello is
+  // judged again.
+  function sweepSeeders (removed = null) {
+    if (ending) return
+    const opts = seederOpts()
+    let changed = false
+    for (const p of [...peers]) {
+      if (p.verifiedSeeder) {
+        const verdict = seederCertForKey(p.remoteCert, p.peerKey, association, opts)
+        if (verdict.ok) continue
+        p.verifiedSeeder = false
+        // A writer page already in flight is dropped when it lands, as on
+        // close: the socket stays readable until SOCKET_END_MS.
+        p.groupClosed = true
+        changed = true
+        if (p.relay) p.relay.stop()
+        // Closed before the caller's log runs: a throwing log must not keep
+        // the lapsed connection open.
+        closeSocket(p.socket)
+        // Per peer: a throwing log must not leave the other seeders lapsed
+        // in this same sweep verified and connected.
+        try {
+          onPeerDropped({ event: 'peer-dropped', peerKey: p.peerKey, reason: verdict.reason === 'revoked-seeder' ? 'seeder-revoked' : 'seeder-cert-expired' })
+        } catch {}
+      } else if (removed !== null && removed.has(p.peerKey) && p.remoteRole === 'seeder' &&
+        seederCertForKey(p.remoteCert, p.peerKey, association, opts).ok) {
+        closeSocket(p.socket)
+      }
+    }
+    if (changed) evaluate()
+  }
+
+  // A throw (the caller's log) must not escape a timer or end the re-check.
+  function trySweepSeeders (removed = null) {
+    try {
+      sweepSeeders(removed)
+    } catch {}
+  }
+
+  // Ends the stream before destroying it, so what was already written (the
+  // have of an adoption) still reaches the peer; a peer that never closes
+  // its side is destroyed after a short wait.
+  function closeSocket (socket) {
+    if (socket.destroyed || closingSockets.has(socket)) return
+    closingSockets.add(socket)
+    // No close listener: destroying a socket that already closed is a no-op.
+    const timer = later(() => socket.destroy(), SOCKET_END_MS)
+    if (timer.unref) timer.unref()
+    try {
+      socket.end()
+    } catch {
+      socket.destroy()
+    }
+  }
+
+  // One re-check of the open seeders per interval for the life of the run;
+  // unref'd and cleared with the run's other timers, so it never holds a
+  // --once run or the process.
+  function armSeederRecheck () {
+    if (ending) return
+    const timer = later(() => {
+      armSeederRecheck()
+      trySweepSeeders()
+    }, seederRecheckMs)
+    if (timer.unref) timer.unref()
+  }
+
   // Right after store.replicate (C2): the blocklist channels are opened
   // before the admission hello, so whichever side opens first is paired.
-  // Channel 2 carries the hidden-posts list; a peer without it never pairs
-  // there and keeps channel 1.
+  // Channel 2 carries the hidden-posts list, channel 3 the seeder
+  // revocation list; a peer without one never pairs there and keeps the
+  // others.
   function attachModeration (socket) {
     attachList(socket, blocklistHandles, {
       current: blocklist.current,
@@ -1338,16 +1444,24 @@ async function runSync ({
       failed: 'aviso: falha ao gravar a lista de publicações ocultas',
       channel: 'aviso: canal de publicações ocultas: '
     })
+    attachList(socket, revokedSeederHandles, {
+      protocol: PROTOCOL_REVOKED_SEEDERS,
+      current: revocations.current,
+      offer: offerRevokedSeeders,
+      compare: compareRevokedSeeders,
+      failed: 'aviso: falha ao gravar a lista de semeadores revogados',
+      channel: 'aviso: canal de semeadores revogados: '
+    })
   }
 
-  function attachList (socket, handles, { protocol, current, offer, failed, channel }) {
+  function attachList (socket, handles, { protocol, current, offer, compare = compareSnapshots, failed, channel }) {
     let handle = null
     try {
       handle = attachBlocklist(socket, {
         protocol,
         current,
         offer: (doc) => offer(doc, handle),
-        compare: compareSnapshots,
+        compare,
         log: (ev) => {
           if (ev && ev.event === 'peer-dropped') onPeerDropped(ev)
           else if (ev && ev.event === 'blocklist-offer-failed') log(failed)
@@ -1358,8 +1472,8 @@ async function runSync ({
       return
     }
     handles.add(handle)
-    // The hidden-posts list's own handle set listener (#225), beside the
-    // one blocklist-net adds for channel 2.
+    // The handle set listener of channel 2 (#225) and of channel 3, beside
+    // the one blocklist-net adds for each.
     if (protocol !== undefined && typeof socket.getMaxListeners === 'function' && socket.getMaxListeners() > 0) {
       socket.setMaxListeners(socket.getMaxListeners() + 1)
     }
@@ -5712,7 +5826,7 @@ async function runSync ({
       case 'hello': {
         peer.verifiedSeeder = msg.role === 'seeder' &&
           peer.peerKey !== null &&
-          seederCertForKey(peer.remoteCert, peer.peerKey, association).ok
+          seederCertForKey(peer.remoteCert, peer.peerKey, association, seederOpts()).ok
         if (!peer.verifiedSeeder) startBudget()
         maybeProve(peer)
         if (!peer.gotHello) {
@@ -6078,6 +6192,30 @@ async function runSync ({
     } catch {
       throw new Error('falha ao ler a lista de bloqueio')
     }
+    // The seeder revocation list (#68), read the same way. A missing list
+    // revokes nothing, so a lost file never holds a seeder back.
+    revocations = createRevokedSeedersState({
+      association,
+      load: () => {
+        const stored = readRevokedSeeders(dataDir, {
+          onUnreadable: (aside, restored) => log(aside === null
+            ? 'aviso: lista de semeadores revogados ausente; usando a cópia anterior'
+            : 'aviso: lista de semeadores revogados ilegível guardada como ' + aside + (restored ? '; usando a cópia anterior' : '; pedindo a lista a um par'))
+        })
+        if (stored === null) return null
+        if (!verifyRevokedSeeders(stored.snapshot, association).ok) {
+          log('aviso: lista de semeadores revogados inválida ignorada')
+          return null
+        }
+        return stored.snapshot
+      },
+      save: (list) => writeRevokedSeeders(dataDir, list)
+    })
+    try {
+      await revocations.ready()
+    } catch {
+      throw new Error('falha ao ler a lista de semeadores revogados')
+    }
     // Every diary session of this store, and of the sessions lent to the
     // RPC (member.js openStore), passes the holes of the posts the adopted
     // list hides (lib/deletion.js hiddenOf).
@@ -6219,6 +6357,7 @@ async function runSync ({
     if (!ending) {
       swarm = createSwarm({ bootstrap, host })
       swarm.on('connection', onConnection)
+      armSeederRecheck()
       const rendezvous = topicFor(association)
       rendezvousHex = b4a.toString(rendezvous, 'hex')
       const topics = [rendezvous, diary.discoveryKey]

@@ -17,7 +17,7 @@ const NoiseSecretStream = require('@hyperswarm/secret-stream')
 const { testnet, tmpDir, until, localSwarmOptions } = require('./helpers/net')
 const { Seeder } = require('@varanda/core/lib/seeder')
 const { PROTOCOL } = require('@varanda/core/lib/admission')
-const { createCert, createSeederCert, generateAssociationKeyPair, seederCertForKey } = require('@varanda/core/lib/cert')
+const { createCert, createSeederCert, generateAssociationKeyPair, seederCertForKey, SEEDER_CERT_SKEW_MS } = require('@varanda/core/lib/cert')
 const { createMember } = require('../lib/member')
 const { memoryStorage } = require('../lib/storage')
 const { connectSeeder } = require('../lib/seeder-link')
@@ -355,4 +355,148 @@ test('an impostor seeder that sends no hello never receives a diary block', asyn
 test('an impostor seeder with a bogus certificate never receives a diary block', async (t) => {
   t.timeout(30000)
   await impostorRun(t, { sendHello: true })
+})
+
+// An endpoint that answers as a certified seeder: the hello carries a
+// certificate signed for ITS Noise key (certOpts: date, expires), then it
+// admits the member, so the admission timer is out of the way.
+async function certifiedEndpoint (t, assocKp, m, certOpts = {}) {
+  let seederKey = null
+  const endpoint = await fakeEndpoint(t, (e) => {
+    const noise = endpoint.noises[endpoint.noises.length - 1]
+    seederKey = hex(noise.publicKey)
+    const cert = createSeederCert({ seeder: seederKey, ...certOpts }, assocKp)
+    e.send({ type: 'hello', v: 1, role: 'seeder', count: 0, have: [], cert })
+    e.send({ type: 'admitted', key: m.key, length: 1 })
+  })
+  endpoint.key = () => seederKey
+  return endpoint
+}
+
+async function certMember (t, assocKp) {
+  const m = await createMember({ storage: memoryStorage(), association: hex(assocKp.publicKey), ...DIARY_OPTIONS })
+  t.teardown(() => m.close(), { force: true })
+  await m.setCert(createCert({ member: m.key }, assocKp))
+  return m
+}
+
+const DAY = 24 * 60 * 60 * 1000
+const iso = (ms) => new Date(ms).toISOString()
+const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
+
+test('an open link to a v2 seeder closes once the clock passes expires plus the skew', async (t) => {
+  t.timeout(30000)
+  await testnet(t)
+  const assocKp = generateAssociationKeyPair()
+  const m = await certMember(t, assocKp)
+  const expires = Date.now() + DAY
+  const { port } = await certifiedEndpoint(t, assocKp, m, { date: iso(Date.now() - DAY), expires: iso(expires) })
+  let now = Date.now()
+  const linkEvents = []
+  const ws = new WebSocket('ws://127.0.0.1:' + port)
+  const link = connectSeeder({ member: m, socket: ws, association: hex(assocKp.publicKey), onEvent: (e) => linkEvents.push(e), seederCertNow: () => now, seederCertCheckMs: 20 })
+  t.teardown(() => link.close(), { force: true })
+  await link.admitted
+  t.ok(link.verified, 'verified at the hello')
+  now = expires + SEEDER_CERT_SKEW_MS
+  await pause(200)
+  t.absent(link.noise.destroyed, 'still open at expires + skew')
+  const waiting = link.waitServed(5).then(() => null, (err) => err)
+  now = expires + SEEDER_CERT_SKEW_MS + 1
+  await until(() => link.noise.destroyed, { name: 'link encerrado', timeoutMs: 5000 })
+  t.is(link.verified, false, 'the verdict is withdrawn')
+  t.is((await waiting).message, 'certificado do semeador vencido', 'a pending wait fails with the reason')
+  t.ok(linkEvents.some((e) => e.event === 'closed'))
+})
+
+test('an open link closes once the revoked getter later names its seeder', async (t) => {
+  t.timeout(30000)
+  await testnet(t)
+  const assocKp = generateAssociationKeyPair()
+  const m = await certMember(t, assocKp)
+  const endpoint = await certifiedEndpoint(t, assocKp, m)
+  let revoked = new Set()
+  let reads = 0
+  const ws = new WebSocket('ws://127.0.0.1:' + endpoint.port)
+  const link = connectSeeder({ member: m, socket: ws, association: hex(assocKp.publicKey), revokedSeeders: () => { reads++; return revoked }, seederCertCheckMs: 20 })
+  t.teardown(() => link.close(), { force: true })
+  await link.admitted
+  t.ok(link.verified)
+  await pause(200)
+  t.absent(link.noise.destroyed, 'open while the set does not name it')
+  t.ok(reads > 2, 'the getter is read at every re-check (' + reads + ')')
+  const waiting = link.waitServed(5).then(() => null, (err) => err)
+  revoked = new Set([endpoint.key()])
+  await until(() => link.noise.destroyed, { name: 'link encerrado', timeoutMs: 5000 })
+  t.is(link.verified, false)
+  t.is((await waiting).message, 'semeador revogado')
+})
+
+test('a revoked or expired seeder is refused at the hello; a v1 link never closes by the clock', async (t) => {
+  t.timeout(30000)
+  await testnet(t)
+  const assocKp = generateAssociationKeyPair()
+  const association = hex(assocKp.publicKey)
+
+  const m1 = await certMember(t, assocKp)
+  const expired = await certifiedEndpoint(t, assocKp, m1, { date: iso(Date.now() - 30 * DAY), expires: iso(Date.now() - DAY) })
+  const l1 = connectSeeder({ member: m1, socket: new WebSocket('ws://127.0.0.1:' + expired.port), association })
+  t.teardown(() => l1.close(), { force: true })
+  await t.exception(l1.admitted, /semeador não verificado/, 'expired at the hello')
+
+  const m2 = await certMember(t, assocKp)
+  const revokedEp = await certifiedEndpoint(t, assocKp, m2)
+  const l2 = connectSeeder({ member: m2, socket: new WebSocket('ws://127.0.0.1:' + revokedEp.port), association, revokedSeeders: () => new Set([revokedEp.key()]) })
+  t.teardown(() => l2.close(), { force: true })
+  await t.exception(l2.admitted, /semeador não verificado/, 'revoked at the hello')
+
+  const m3 = await certMember(t, assocKp)
+  const v1 = await certifiedEndpoint(t, assocKp, m3, { date: iso(Date.now() - 3650 * DAY) })
+  const l3 = connectSeeder({ member: m3, socket: new WebSocket('ws://127.0.0.1:' + v1.port), association, seederCertNow: () => Date.now() + 100 * 365 * DAY, seederCertCheckMs: 20 })
+  t.teardown(() => l3.close(), { force: true })
+  await l3.admitted
+  await pause(300)
+  t.absent(l3.noise.destroyed, 'a v1 link stays open whatever the clock')
+  t.ok(l3.verified)
+  l3.close()
+})
+
+test('a revoked getter that answers no set (null, undefined, a Promise) is refused at the hello and at a re-check', async (t) => {
+  t.timeout(30000)
+  await testnet(t)
+  const assocKp = generateAssociationKeyPair()
+  const association = hex(assocKp.publicKey)
+  const unhandled = []
+  const onUnhandled = (err) => unhandled.push(err)
+  process.on('unhandledRejection', onUnhandled)
+  t.teardown(() => process.off('unhandledRejection', onUnhandled), { force: true })
+
+  const answers = [
+    ['null', () => null],
+    ['undefined', () => undefined],
+    ['a rejecting Promise', () => Promise.reject(new Error('IndexedDB'))],
+    ['a resolving Promise', () => Promise.resolve(new Set())]
+  ]
+  for (const [name, getter] of answers) {
+    const m = await certMember(t, assocKp)
+    const ep = await certifiedEndpoint(t, assocKp, m)
+    const l = connectSeeder({ member: m, socket: new WebSocket('ws://127.0.0.1:' + ep.port), association, revokedSeeders: getter })
+    t.teardown(() => l.close(), { force: true })
+    await t.exception(l.admitted, /semeador não verificado/, name + ' at the hello')
+    t.is(l.verified, false, name + ': not verified')
+  }
+
+  const m = await certMember(t, assocKp)
+  const ep = await certifiedEndpoint(t, assocKp, m)
+  let answer = new Set()
+  const l = connectSeeder({ member: m, socket: new WebSocket('ws://127.0.0.1:' + ep.port), association, revokedSeeders: () => answer, seederCertCheckMs: 20 })
+  t.teardown(() => l.close(), { force: true })
+  await l.admitted
+  t.ok(l.verified, 'a set at the hello')
+  answer = null
+  await until(() => l.noise.destroyed, { name: 'link encerrado', timeoutMs: 5000 })
+  t.is(l.verified, false, 'null at a re-check withdraws the verdict')
+
+  await pause(100)
+  t.is(unhandled.length, 0, 'no unhandled rejection')
 })

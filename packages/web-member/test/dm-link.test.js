@@ -17,7 +17,7 @@ const { createSeederCert } = require('@varanda/core/lib/cert')
 const { attachAdmission } = require('@varanda/core/lib/admission')
 const { attachBlob } = require('@varanda/core/lib/blob-net')
 const { BLOB_FRAME_BYTES } = require('@varanda/core/lib/blob')
-const { openDmLink, openStampLink, openBlobLink, openVisitLink } = require('../lib/dm-link')
+const { dial, openDmLink, openStampLink, openBlobLink, openVisitLink } = require('../lib/dm-link')
 const { attachDm } = require('@varanda/core/lib/dm-net')
 const { attachDmNotice, DM_NOTICE_PROTOCOL } = require('@varanda/core/lib/dm-notice-net')
 const { createNoticeWindow, openDmNotice } = require('@varanda/core/lib/dm-notice')
@@ -27,6 +27,8 @@ const { dmSeeder } = require('./helpers/dm-seeder')
 const { wsStream } = require('../lib/ws-stream')
 
 function noop () {}
+
+const NO_SEEDER_MSG = 'sem conexão com o semeador'
 
 function createSocket (url) {
   const ws = new WebSocket(url)
@@ -369,4 +371,119 @@ test('the visit link opens no notice channel', async (t) => {
   const link = await openVisitLink({ seederUrl: seeder.url, createSocket, association: hex(assoc.publicKey) })
   t.absent('notice' in link)
   link.close()
+})
+
+// A seeder stand-in with admission only, whose certificate the test shapes
+// (certOpts: date, expires), and a count of the sockets the member opened.
+async function certSeeder (t, { signer, certOpts = {} }) {
+  const keyPair = crypto.keyPair()
+  const key = hex(keyPair.publicKey)
+  const cert = createSeederCert({ seeder: key, ...certOpts }, signer)
+  const wss = new WebSocketServer({ host: '127.0.0.1', port: 0 })
+  await new Promise((resolve) => wss.once('listening', resolve))
+  const seeder = { url: 'ws://127.0.0.1:' + wss.address().port + '/seeder', key, assoc: hex(signer.publicKey), sockets: 0 }
+  t.teardown(async () => {
+    for (const s of wss.clients) s.terminate()
+    await new Promise((resolve) => wss.close(() => resolve()))
+  }, { force: true })
+  wss.on('connection', (ws) => {
+    const noise = new NoiseSecretStream(false, wsStream(ws), { keyPair })
+    noise.on('error', noop)
+    noise.once('connect', () => {
+      Hypercore.createProtocolStream(noise)
+      attachAdmission(noise, { role: 'seeder', cert, have: [] })
+    })
+  })
+  seeder.createSocket = (url) => {
+    seeder.sockets++
+    return createSocket(url)
+  }
+  return seeder
+}
+
+// -> null when the dial verified the seeder (the link is closed at once),
+// else the error message.
+async function dialOutcome (seeder, opts = {}) {
+  try {
+    const link = await dial({ seederUrl: seeder.url, createSocket: seeder.createSocket, association: seeder.assoc, deadlineMs: 10000, attach: noop, ...opts })
+    link.noise.destroy()
+    return null
+  } catch (err) {
+    return err.message
+  }
+}
+
+test('dial: a seeder in the revoked set is refused at the hello; an empty set or none accepts it', async (t) => {
+  t.timeout(60000)
+  const assoc = generateAssociationKeyPair()
+  const seeder = await certSeeder(t, { signer: assoc })
+  const logs = []
+  t.is(await dialOutcome(seeder), null, 'control: no set')
+  t.is(await dialOutcome(seeder, { revokedSeeders: new Set() }), null, 'an empty set')
+  t.is(await dialOutcome(seeder, { revokedSeeders: new Set(['ab'.repeat(32)]) }), null, 'a set naming another seeder')
+  t.is(await dialOutcome(seeder, { revokedSeeders: new Set([seeder.key]), log: (text) => logs.push(text) }), NO_SEEDER_MSG, 'a revoked seeder')
+  t.ok(logs.some((text) => text.includes('semeador verificado')), 'the refusal is logged')
+  t.absent(logs.some((text) => text.includes(seeder.assoc)), 'no certificate field in the log')
+  t.is(await dialOutcome(seeder, { revokedSeeders: () => new Set([seeder.key]) }), NO_SEEDER_MSG, 'a getter returning a set naming it')
+  t.is(await dialOutcome(seeder, { revokedSeeders: async () => new Set([seeder.key]) }), NO_SEEDER_MSG, 'a getter resolving a set naming it')
+  t.is(await dialOutcome(seeder, { revokedSeeders: async () => new Set() }), null, 'a getter resolving an empty set')
+  t.is(seeder.sockets, 7, 'every one of them reached the hello')
+})
+
+test('dial: a revokedSeeders read that fails, or answers no set, rejects before any socket', async (t) => {
+  t.timeout(60000)
+  const assoc = generateAssociationKeyPair()
+  const seeder = await certSeeder(t, { signer: assoc })
+  const logs = []
+  t.is(await dialOutcome(seeder, { revokedSeeders: async () => { throw new Error('IndexedDB') }, log: (text) => logs.push(text) }), NO_SEEDER_MSG, 'a rejecting read')
+  t.ok(logs.some((text) => text.includes('revogados')), 'logged')
+  t.is(await dialOutcome(seeder, { revokedSeeders: () => { throw new Error('x') } }), NO_SEEDER_MSG, 'a throwing read')
+  t.is(await dialOutcome(seeder, { revokedSeeders: async () => null }), NO_SEEDER_MSG, 'a read that answers null')
+  t.is(await dialOutcome(seeder, { revokedSeeders: () => [seeder.key] }), NO_SEEDER_MSG, 'a read that answers an array')
+  t.is(seeder.sockets, 0, 'no socket opened')
+})
+
+test('dial: a revokedSeeders read that never settles fails within the connect budget, with no socket', async (t) => {
+  t.timeout(60000)
+  const assoc = generateAssociationKeyPair()
+  const seeder = await certSeeder(t, { signer: assoc })
+  const startedAt = Date.now()
+  t.is(await dialOutcome(seeder, { revokedSeeders: () => new Promise(noop), connectTimeoutMs: 300 }), NO_SEEDER_MSG, 'the usual timeout error')
+  const took = Date.now() - startedAt
+  t.ok(took >= 250 && took < 5000, 'bounded by the connect budget (' + took + ' ms)')
+  t.is(await dialOutcome(seeder, { revokedSeeders: () => new Promise(noop), connectTimeoutMs: 10000, deadlineMs: 300 }), NO_SEEDER_MSG, 'a shorter deadline bounds it too')
+  t.is(seeder.sockets, 0, 'no socket opened')
+})
+
+test('dial: an expired v2 certificate is refused with no set passed; a current v2 and a v1 are accepted', async (t) => {
+  t.timeout(60000)
+  const assoc = generateAssociationKeyPair()
+  const day = 24 * 60 * 60 * 1000
+  const iso = (ms) => new Date(ms).toISOString()
+  const expired = await certSeeder(t, { signer: assoc, certOpts: { date: iso(Date.now() - 30 * day), expires: iso(Date.now() - day) } })
+  t.is(await dialOutcome(expired), NO_SEEDER_MSG, 'expired a day ago')
+  const current = await certSeeder(t, { signer: assoc, certOpts: { date: iso(Date.now() - day), expires: iso(Date.now() + day) } })
+  t.is(await dialOutcome(current), null, 'a current v2')
+  const v1 = await certSeeder(t, { signer: assoc, certOpts: { date: iso(Date.now() - 3650 * day) } })
+  t.is(await dialOutcome(v1), null, 'a v1 never expires')
+})
+
+test('every DM-family link takes revokedSeeders: a revoked seeder is refused before any request', async (t) => {
+  t.timeout(60000)
+  const assoc = generateAssociationKeyPair()
+  const seeder = await dmSeeder(t, { signer: assoc })
+  seeder.assoc = hex(assoc.publicKey)
+  const probe = await dial({ seederUrl: seeder.url, createSocket, association: seeder.assoc, deadlineMs: 10000, attach: noop })
+  const key = hex(probe.noise.remotePublicKey)
+  probe.noise.destroy()
+  const revokedSeeders = async () => new Set([key])
+  const base = { seederUrl: seeder.url, createSocket, association: seeder.assoc, revokedSeeders }
+  for (const [name, open] of [['dm', () => openDmLink(base)], ['visit', () => openVisitLink(base)], ['blob', () => openBlobLink(base)], ['stamp', () => openStampLink({ ...base, keyPair: crypto.keyPair() })]]) {
+    const err = await open().then(() => null, (e) => e)
+    t.is(err && err.message, NO_SEEDER_MSG, name)
+  }
+  t.is(seeder.stampProofs.length, 0, 'no proof was signed')
+  const ok = await openDmLink({ ...base, revokedSeeders: async () => new Set() })
+  ok.close()
+  t.pass('control: the same seeder with an empty set')
 })

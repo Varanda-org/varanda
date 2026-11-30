@@ -10,8 +10,9 @@
 // One short-lived link per read: a WebSocket to the loopback seeder
 // (/seeder), a NoiseSecretStream with a FRESH key, the admission hello with
 // role 'member', an EMPTY inventory and no announce, the seeder's hello
-// verified (role 'seeder', seederCertForKey on its Noise key) before
-// anything else is sent. Then 'varanda/notices/3' (else 'varanda/notices/2',
+// verified (role 'seeder', seederCertForKey on its Noise key, against
+// `revokedSeeders`, the account service's revocation list and clock, when
+// given) before anything else is sent. Then 'varanda/notices/3' (else 'varanda/notices/2',
 // which has no likes or reposts) in the member role proves the PAGE key: the
 // channel builds its own payload (notices-v3.js / notices-v2.js, own prefix,
 // so a v1 proof never opens it) and the page secret only signs it. A v3
@@ -169,7 +170,8 @@ function zeroRow (row) {
 // seederWs: the loopback seeder URL; blocklist: { has(key) } or null;
 // revokedIssuers: () => Set | Array of revoked issuer keys; env: where
 // VARANDA_PAGE_KEYS is read for the `seen` seed; limits: test overrides.
-function createPagesNotices ({ keys, writer, seederWs, association, blocklist = null, revokedIssuers = null, env = process.env, tmpRoot = os.tmpdir(), log = noop, limits = {} } = {}) {
+function createPagesNotices ({ keys, writer, seederWs, association, blocklist = null, revokedIssuers = null, revokedSeeders = null, env = process.env, tmpRoot = os.tmpdir(), log = noop, limits = {} } = {}) {
+  if (revokedSeeders !== null && (typeof revokedSeeders !== 'object' || typeof revokedSeeders.opts !== 'function')) throw new TypeError('revokedSeeders must be an account revoked-seeders state')
   if (!keys || typeof keys.get !== 'function') throw new TypeError('keys must be a page-keys table')
   if (!writer || typeof writer.readEntries !== 'function') throw new TypeError('writer must be a pages writer')
   if (typeof association !== 'string' || !KEY_RE.test(association)) throw new TypeError('association must be 64 lowercase hex characters')
@@ -277,7 +279,7 @@ function createPagesNotices ({ keys, writer, seederWs, association, blocklist = 
               if (msg.type !== 'hello') return
               link.verified = msg.role === 'seeder' &&
                 peer.peerKey !== null &&
-                seederCertForKey(peer.remoteCert, peer.peerKey, association).ok
+                seederCertForKey(peer.remoteCert, peer.peerKey, association, revokedSeeders === null ? undefined : revokedSeeders.opts()).ok
               if (!link.verified) {
                 note('semeador-nao-verificado')
                 finish(fail('sem-semeador'))

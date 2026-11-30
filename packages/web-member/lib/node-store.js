@@ -871,6 +871,17 @@ function writeHiddenList (storage, list) {
   return storage.writeJson('hiddenList', { v: 1, snapshot: list })
 }
 
+// The association's revoked-seeders list (varanda-revoked-seeders-v1), kv
+// revokedSeeders, with the same wrapper and rules. Association state, not
+// identity: reset() leaves it, as it leaves hiddenList.
+function readRevokedSeeders (storage) {
+  return readSignedList(storage, 'revokedSeeders')
+}
+
+function writeRevokedSeeders (storage, list) {
+  return storage.writeJson('revokedSeeders', { v: 1, snapshot: list })
+}
+
 // kv memberBlocks = { v: 1, entries }: the member's own block list
 // (@varanda/core lib/member-block.js). Identity state: reset() deletes it.
 async function readMemberBlocks (storage) {
@@ -2609,6 +2620,8 @@ module.exports = {
   writeBlocklist,
   readHiddenList,
   writeHiddenList,
+  readRevokedSeeders,
+  writeRevokedSeeders,
   readMemberBlocks,
   writeMemberBlocks,
   readMemberMutes,

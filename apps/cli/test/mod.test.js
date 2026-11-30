@@ -4,7 +4,8 @@
 // moderation key on the operator's machine, the signed blocklist chain it
 // builds (and the hidden-posts list, #225), and publishing to the
 // association's seeder (a certified stand-in on the loopback hyperdht
-// testnet), never to an echoing or foreign peer.
+// testnet), never to an echoing or foreign peer. `mod publish --file` sends
+// the association-signed list of revoked seeders (#68) on channel 3.
 
 const test = require('brittle')
 const fs = require('node:fs')
@@ -13,7 +14,9 @@ const { spawn, spawnSync } = require('node:child_process')
 const Corestore = require('corestore')
 const assoc = require('@varanda/core/lib/assoc')
 const { verifySnapshot, acceptSnapshot, verifyHiddenList, acceptHiddenList, createBlocklistState, compareSnapshots } = require('@varanda/core/lib/blocklist')
-const { attachBlocklist, PROTOCOL_HIDDEN } = require('@varanda/core/lib/blocklist-net')
+const { attachBlocklist, PROTOCOL_HIDDEN, PROTOCOL_REVOKED_SEEDERS } = require('@varanda/core/lib/blocklist-net')
+const { createRevokedSeeders, createRevokedSeedersState, compareRevokedSeeders } = require('@varanda/core/lib/seeder-revocations')
+const { loadAssociationKeyPair, createSeederCert } = require('@varanda/core/lib/cert')
 const { createSwarm, topicFor, attachAdmission, joinAndFlush, generateNoiseKeyPair } = require('@varanda/core/lib/net')
 const { testnet, tmpDir, localSwarmOptions, bootstrapFlags } = require('./helpers/net')
 
@@ -932,4 +935,390 @@ test('a missing seeder key or a missing/extra --new-list refuses before signing'
   t.is(next.seq, 2)
   t.alike(next.blocked, [A, B].sort(), 'the earlier block survives the rotation')
   t.alike(acceptSnapshot(readList(modDir), next, association), { ok: true })
+})
+
+// `mod publish --file` (#68): the list `assoc revoke-seeder` writes, built
+// here directly with the association key so these tests do not depend on
+// that command.
+function revokedSeedersFile (root, assocDir, { seq = 1, revokedSeeders = [], name = 'revoked-seeders.json' } = {}) {
+  const kp = loadAssociationKeyPair(path.join(assocDir, 'association.json'))
+  const list = createRevokedSeeders({ seq, revokedSeeders }, kp)
+  const file = path.join(root, name)
+  fs.writeFileSync(file, JSON.stringify({ v: 1, list }))
+  return { file, list }
+}
+
+// Every file of the (flat) mod dir with its contents, mode and mtime.
+function dirState (dir) {
+  const out = {}
+  for (const name of fs.readdirSync(dir).sort()) {
+    const st = fs.statSync(path.join(dir, name))
+    out[name] = st.isFile() ? [fs.readFileSync(path.join(dir, name), 'utf8'), st.mode & 0o777, st.mtimeMs] : 'dir'
+  }
+  return out
+}
+
+// One stand-in publisher for the whole test (a second stub would be
+// restored in the wrong order); `answer` may change between runs.
+function stubPublish (t) {
+  const modPublish = require('../lib/mod-publish')
+  const original = modPublish.publish
+  const stub = { calls: [], answer: { delivered: true, conflict: false, unsupported: false, peers: 1 } }
+  modPublish.publish = async (opts) => { stub.calls.push(opts); return stub.answer }
+  t.teardown(() => { modPublish.publish = original }, { force: true })
+  return stub
+}
+
+// A parse failure is an assertion failure, not a crash of the whole file.
+function jsonOf (text) {
+  try {
+    return JSON.parse(text)
+  } catch {
+    return null
+  }
+}
+
+// `mod` in this process, with stdout and stderr captured.
+async function runMod (argv, cwd) {
+  const { commands } = require('../lib/commands/mod')
+  const { parseArgs } = require('../lib/cli')
+  const write = process.stdout.write
+  const writeErr = process.stderr.write
+  const res = { code: null, out: '', err: '', error: null }
+  try {
+    const flags = parseArgs(argv, {}, cwd)
+    process.stdout.write = (chunk) => { res.out += chunk; return true }
+    process.stderr.write = (chunk) => { res.err += chunk; return true }
+    res.code = await commands.mod.run(flags)
+  } catch (err) {
+    res.error = err
+  } finally {
+    process.stdout.write = write
+    process.stderr.write = writeErr
+  }
+  return res
+}
+
+test('mod publish --file sends the association-signed list on channel 3, with no moderator key and no write', async (t) => {
+  const { root, assocDir, modDir, association } = setup(t)
+  const { file, list } = revokedSeedersFile(root, assocDir, { seq: 3, revokedSeeders: [C] })
+  // Not needed on this path: without them the moderator key cannot be read.
+  fs.unlinkSync(path.join(modDir, 'moderator.json'))
+  fs.unlinkSync(path.join(modDir, 'moderator-cert.json'))
+  const before = dirState(modDir)
+  const stub = stubPublish(t)
+
+  const res = await runMod(['mod', 'publish', '--file', file, '--seeder', B, '--data', modDir], modDir)
+  t.is(res.error, null, res.error && res.error.message)
+  t.is(res.code, 0)
+  t.is(res.out, 'lista de semeadores revogados seq 3 publicada\n')
+  t.is(res.err, '')
+  t.is(stub.calls.length, 1, 'one send, no retry')
+  const call = stub.calls[0] || {}
+  t.is(call.protocol, 'varanda/blocklist/3')
+  t.is(call.protocol, PROTOCOL_REVOKED_SEEDERS)
+  t.is(call.compare, compareRevokedSeeders, 'the seq-only order')
+  t.alike(call.snapshot, list)
+  t.is(call.association, association)
+  t.is(call.seeder, B)
+
+  const json = await runMod(['mod', 'publish', '--file', file, '--seeder', B, '--json', '--data', modDir], modDir)
+  t.is(json.code, 0)
+  t.alike(jsonOf(json.out), { op: 'publish', published: true, revokedSeeders: list })
+  t.is(stub.calls.length, 2)
+
+  t.alike(dirState(modDir), before, 'no file in the mod dir changes')
+  t.absent(fs.existsSync(path.join(modDir, 'moderation.jsonl')), 'no audit line')
+})
+
+test('mod publish --file refuses a foreign, tampered, malformed or missing list before any send', async (t) => {
+  const { bootstrap } = await testnet(t)
+  const { root, assocDir, modDir } = setup(t)
+  const stub = stubPublish(t)
+  const before = dirState(modDir)
+  const net = ['--seeder', B, '--data', modDir, '--timeout-ms', '1500', ...bootstrapFlags(bootstrap)]
+
+  const otherDir = path.join(root, 'assoc2')
+  assoc.initAssociation(otherDir)
+  const foreign = revokedSeedersFile(root, otherDir, { name: 'foreign.json', revokedSeeders: [C] })
+
+  const good = revokedSeedersFile(root, assocDir, { name: 'good.json', revokedSeeders: [C] })
+  const tamperedFile = path.join(root, 'tampered.json')
+  fs.writeFileSync(tamperedFile, JSON.stringify({ v: 1, list: { ...good.list, revokedSeeders: [] } }))
+  const bareFile = path.join(root, 'bare.json')
+  fs.writeFileSync(bareFile, JSON.stringify(good.list))
+  const garbageFile = path.join(root, 'garbage.json')
+  fs.writeFileSync(garbageFile, '{not json')
+  const missingFile = path.join(root, 'missing.json')
+  const linkFile = path.join(root, 'link.json')
+  fs.symlinkSync(good.file, linkFile)
+  // A FIFO with no writer: a blocking read would hang the command.
+  const fifoFile = path.join(root, 'fifo.json')
+  t.is(spawnSync('mkfifo', [fifoFile]).status, 0)
+
+  const cases = [
+    [foreign.file, 'erro: lista de semeadores revogados inválida (untrusted-association)\n'],
+    [tamperedFile, 'erro: lista de semeadores revogados inválida (bad-signature)\n'],
+    [bareFile, 'erro: lista de semeadores revogados inválida (malformed)\n'],
+    [garbageFile, 'erro: lista de semeadores revogados inválida (malformed)\n'],
+    [missingFile, 'erro: arquivo não encontrado: ' + missingFile + '\n'],
+    [linkFile, 'erro: não é um arquivo comum: ' + linkFile + '\n'],
+    [fifoFile, 'erro: não é um arquivo comum: ' + fifoFile + '\n']
+  ]
+  for (const [file, message] of cases) {
+    const res = cli(['mod', 'publish', '--file', file, ...net])
+    t.is(res.status, 1, path.basename(file))
+    t.is(res.stdout, '')
+    t.is(res.stderr, message)
+    const inProcess = await runMod(['mod', 'publish', '--file', file, ...net], modDir)
+    t.ok(inProcess.error, 'refused in process too')
+    t.is('erro: ' + (inProcess.error && inProcess.error.message) + '\n', message)
+  }
+  t.is(stub.calls.length, 0, 'never sent')
+
+  // Two lists in one command is a usage error.
+  const two = cli(['mod', 'publish', '--file', good.file, '--file', foreign.file, ...net])
+  t.is(two.status, 2)
+  t.ok(two.stderr.startsWith('uso: node bin/varanda.js mod '), two.stderr)
+  const twoIn = await runMod(['mod', 'publish', '--file', good.file, '--file', good.file, ...net], modDir)
+  t.is(twoIn.error && twoIn.error.code, 'USAGE')
+  // --no-publish stays refused with --file.
+  t.is(cli(['mod', 'publish', '--file', good.file, '--no-publish', '--data', modDir]).status, 2)
+  t.is(stub.calls.length, 0)
+  t.alike(dirState(modDir), before, 'no file in the mod dir changes')
+})
+
+test('mod publish --file: unsupported, conflict and timeout exit 1 with their own message', async (t) => {
+  const { root, assocDir, modDir } = setup(t)
+  const { file, list } = revokedSeedersFile(root, assocDir, { seq: 2, revokedSeeders: [C] })
+  const stub = stubPublish(t)
+  const before = dirState(modDir)
+  const args = ['mod', 'publish', '--file', file, '--seeder', B, '--data', modDir]
+
+  const answers = [
+    [{ delivered: false, conflict: false, unsupported: true, peers: 1 },
+      'erro: o semeador ainda não recebe a lista de semeadores revogados\natualize o semeador e rode mod publish --file de novo\n'],
+    [{ delivered: false, conflict: true, unsupported: false, newer: false, newerSeq: null, peers: 1 },
+      'erro: o semeador já tem outra lista de semeadores revogados com o mesmo número (seq 2)\n' +
+      'gere a próxima com assoc revoke-seeder (ela recebe um número maior) e publique essa\n'],
+    [{ delivered: false, conflict: false, unsupported: false, newer: true, newerSeq: 5, peers: 1 },
+      'erro: o semeador já tem uma lista de semeadores revogados mais nova (seq 5, esta é seq 2)\n' +
+      'publique a lista mais recente ou gere a próxima com assoc revoke-seeder\n'],
+    [{ delivered: false, conflict: false, unsupported: false, peers: 0 },
+      'erro: não foi possível publicar a lista\nrode mod publish --file de novo quando o semeador estiver no ar\n']
+  ]
+  for (const [answer, message] of answers) {
+    stub.answer = answer
+    const calls = stub.calls.length
+    const res = await runMod(args, modDir)
+    t.is(res.error, null, res.error && res.error.message)
+    t.is(res.code, 1)
+    t.is(res.out, '', 'no publicada line')
+    t.is(res.err, message)
+    t.is(stub.calls.length, calls + 1, 'one send, never retried')
+    t.is(stub.calls[stub.calls.length - 1].stopOnNewer, true, 'stops on a newer list')
+  }
+
+  const json = await runMod([...args, '--json'], modDir)
+  t.is(json.code, 1)
+  t.alike(jsonOf(json.out), { op: 'publish', published: false, revokedSeeders: list })
+  const reasons = [
+    [answers[0][0], { reason: 'unsupported' }],
+    [answers[1][0], { reason: 'conflict' }],
+    [answers[2][0], { reason: 'newer', seederSeq: 5 }]
+  ]
+  for (const [answer, extra] of reasons) {
+    stub.answer = answer
+    const res = await runMod([...args, '--json'], modDir)
+    t.is(res.code, 1)
+    t.alike(jsonOf(res.out), { op: 'publish', published: false, revokedSeeders: list, ...extra })
+  }
+  t.alike(dirState(modDir), before, 'no file in the mod dir changes')
+})
+
+// A rogue revoked seeder (or a clone with its stolen key) can confirm the
+// list and relay it to nobody: the send stays allowed, the operator is warned.
+function targetRevokedWarning (file) {
+  return 'aviso: esta lista revoga o próprio semeador de destino; a confirmação dele não prova que ela chegue aos outros\n' +
+    'publique também por um semeador que a lista não revoga (mod publish --file ' + file + ' --seeder <chave>)\n'
+}
+
+test('mod publish --file warns when the list revokes its own target seeder, whatever the outcome', async (t) => {
+  const { root, assocDir, modDir } = setup(t)
+  const stub = stubPublish(t)
+  const own = revokedSeedersFile(root, assocDir, { seq: 4, revokedSeeders: [B, C], name: 'own.json' })
+  const other = revokedSeedersFile(root, assocDir, { seq: 4, revokedSeeders: [C], name: 'other.json' })
+
+  // An upper case --seeder names the same key.
+  const res = await runMod(['mod', 'publish', '--file', own.file, '--seeder', B.toUpperCase(), '--data', modDir], modDir)
+  t.is(res.error, null, res.error && res.error.message)
+  t.is(res.code, 0, 'still sent and delivered')
+  t.is(res.out, 'lista de semeadores revogados seq 4 publicada\n')
+  t.is(res.err, targetRevokedWarning(own.file))
+  t.is(stub.calls.length, 1, 'never refused')
+
+  const json = await runMod(['mod', 'publish', '--file', own.file, '--seeder', B, '--json', '--data', modDir], modDir)
+  t.is(json.code, 0)
+  t.alike(jsonOf(json.out), { op: 'publish', published: true, revokedSeeders: own.list, targetRevoked: true })
+  t.is(json.err, targetRevokedWarning(own.file))
+
+  stub.answer = { delivered: false, conflict: false, unsupported: true, peers: 1 }
+  const failed = await runMod(['mod', 'publish', '--file', own.file, '--seeder', B, '--json', '--data', modDir], modDir)
+  t.is(failed.code, 1, 'exit code unchanged')
+  t.alike(jsonOf(failed.out), { op: 'publish', published: false, revokedSeeders: own.list, targetRevoked: true, reason: 'unsupported' })
+  t.ok(failed.err.startsWith(targetRevokedWarning(own.file)), 'warned on a failure too')
+
+  // A timeout (an unreachable or silent target) and a claimed newer list
+  // are outcomes the revoked target can fake as well: warned the same way.
+  stub.answer = { delivered: false, conflict: false, unsupported: false, peers: 0 }
+  const timedOut = await runMod(['mod', 'publish', '--file', own.file, '--seeder', B, '--data', modDir], modDir)
+  t.is(timedOut.code, 1)
+  t.is(timedOut.out, '')
+  t.is(timedOut.err, targetRevokedWarning(own.file) +
+    'erro: não foi possível publicar a lista\nrode mod publish --file de novo quando o semeador estiver no ar\n')
+  const timedOutJson = await runMod(['mod', 'publish', '--file', own.file, '--seeder', B, '--json', '--data', modDir], modDir)
+  t.is(timedOutJson.code, 1)
+  t.alike(jsonOf(timedOutJson.out), { op: 'publish', published: false, revokedSeeders: own.list, targetRevoked: true })
+  t.is(timedOutJson.err, targetRevokedWarning(own.file) +
+    'erro: não foi possível publicar a lista\nrode mod publish --file de novo quando o semeador estiver no ar\n')
+  stub.answer = { delivered: false, conflict: false, unsupported: false, newer: true, newerSeq: 9, peers: 1 }
+  const newer = await runMod(['mod', 'publish', '--file', own.file, '--seeder', B, '--json', '--data', modDir], modDir)
+  t.is(newer.code, 1)
+  t.alike(jsonOf(newer.out), { op: 'publish', published: false, revokedSeeders: own.list, targetRevoked: true, reason: 'newer', seederSeq: 9 })
+  t.ok(newer.err.startsWith(targetRevokedWarning(own.file)))
+
+  stub.answer = { delivered: true, conflict: false, unsupported: false, peers: 1 }
+  const clean = await runMod(['mod', 'publish', '--file', other.file, '--seeder', B, '--data', modDir], modDir)
+  t.is(clean.code, 0)
+  t.is(clean.err, '', 'no warning when the target is not revoked')
+  const cleanJson = await runMod(['mod', 'publish', '--file', other.file, '--seeder', B, '--json', '--data', modDir], modDir)
+  t.alike(jsonOf(cleanJson.out), { op: 'publish', published: true, revokedSeeders: other.list })
+  t.is(cleanJson.err, '')
+})
+
+test('mod publish without --file still sends the stored lists on channels 1 and 2', async (t) => {
+  const { modDir, association } = setup(t)
+  t.is(cli(['mod', 'block', A, '--no-publish', '--new-list', '--data', modDir]).status, 0)
+  t.is(cli(['mod', 'hide', B, '4', '--no-publish', '--new-list', '--data', modDir]).status, 0)
+  const stub = stubPublish(t)
+  const res = await runMod(['mod', 'publish', '--seeder', C, '--data', modDir], modDir)
+  t.is(res.code, 0, res.error && res.error.message)
+  t.is(res.out, 'lista seq 1 publicada\nlista de publicações ocultas seq 1 publicada\n')
+  t.is(stub.calls.length, 2)
+  t.is(stub.calls[0].protocol, undefined)
+  t.is(stub.calls[0].compare, undefined, 'publish keeps its default order')
+  t.absent('stopOnNewer' in stub.calls[0], 'channels 1 and 2 keep waiting')
+  t.absent('stopOnNewer' in stub.calls[1])
+  t.alike(stub.calls[0].snapshot, readList(modDir))
+  t.is(stub.calls[1].protocol, PROTOCOL_HIDDEN)
+  t.is(stub.calls[1].compare, undefined)
+  t.alike(stub.calls[1].snapshot, readHidden(modDir))
+  t.is(stub.calls[0].association, association)
+})
+
+// A stand-in seeder that speaks channel 3 (the real Seeder gets it in
+// another change): reachable by its Noise key, it holds a revoked-seeders
+// state and sends a seeder hello with certFor(ownKey). `adopted` records the
+// seqs it adopted, as listeningPeer does.
+async function revokedSeedersPeer (t, bootstrap, association, certFor) {
+  const dir = tmpDir(t)
+  const store = new Corestore(path.join(dir, 'store'))
+  await store.ready()
+  const state = createRevokedSeedersState({ association, load: () => null, save: () => {} })
+  await state.ready()
+  const adopted = []
+  const offer = async (list) => {
+    const result = await state.offer(list)
+    if (result.adopted) adopted.push(list.seq)
+    return result
+  }
+  const swarm = createSwarm({ ...localSwarmOptions(bootstrap), keyPair: generateNoiseKeyPair() })
+  t.teardown(() => swarm.destroy(), { force: true })
+  t.teardown(() => store.close(), { order: 1, force: true })
+  const key = hexOf(swarm.keyPair.publicKey)
+  const cert = certFor(key)
+  swarm.on('connection', (socket) => {
+    socket.on('error', () => {})
+    store.replicate(socket)
+    attachBlocklist(socket, { protocol: PROTOCOL_REVOKED_SEEDERS, current: state.current, offer })
+    attachAdmission(socket, { role: 'seeder', cert, have: [] })
+  })
+  await swarm.listen()
+  await swarm.flush()
+  return { key, state, adopted }
+}
+
+test('mod publish --file delivers on channel 3, and an un-revoke still reaches the revoked seeder', async (t) => {
+  t.timeout(150000)
+  const { bootstrap } = await testnet(t)
+  const { root, assocDir, modDir, association } = setup(t)
+  const seeder = await revokedSeedersPeer(t, bootstrap, association, (key) => assoc.issueSeederCertificate(assocDir, { seeder: key }))
+  t.is(cli(['mod', 'init', '--seeder', seeder.key, '--data', modDir]).status, 0)
+  const before = dirState(modDir)
+  const net = ['--data', modDir, '--timeout-ms', '60000', ...bootstrapFlags(bootstrap)]
+
+  // The seeder's own key is revoked by seq 1...
+  const revoke = revokedSeedersFile(root, assocDir, { seq: 1, revokedSeeders: [seeder.key], name: 'seq1.json' })
+  const first = await cliAsync(['mod', 'publish', '--file', revoke.file, ...net])
+  t.is(first.status, 0, first.stderr)
+  t.is(first.stdout, 'lista de semeadores revogados seq 1 publicada\n')
+  t.is(first.stderr, targetRevokedWarning(revoke.file), 'the target revokes itself')
+  // No polling: delivery (exit 0) is the seeder's post-adoption `have`.
+  t.alike(seeder.adopted, [1])
+  t.ok(seeder.state.revoked().has(seeder.key))
+
+  // ...and seq 2 un-revokes it: its hello is checked with no revoked set.
+  const undo = revokedSeedersFile(root, assocDir, { seq: 2, revokedSeeders: [], name: 'seq2.json' })
+  const second = await cliAsync(['mod', 'publish', '--file', undo.file, ...net])
+  t.is(second.status, 0, second.stderr)
+  t.is(second.stdout, 'lista de semeadores revogados seq 2 publicada\n')
+  t.is(second.stderr, '', 'the un-revoke does not name it')
+  t.alike(seeder.adopted, [1, 2])
+  t.alike(seeder.state.current(), undo.list)
+  t.is(seeder.state.revoked().size, 0)
+  t.absent(/\d+\.\d+\.\d+\.\d+:\d+/.test(first.stdout + first.stderr + second.stdout + second.stderr), 'no peer address printed')
+
+  // The seeder now holds seq 2: seq 1 again stops at once, not on the timeout.
+  const started = Date.now()
+  const stale = await cliAsync(['mod', 'publish', '--file', revoke.file, ...net])
+  t.is(stale.status, 1)
+  t.is(stale.stdout, '')
+  t.is(stale.stderr, targetRevokedWarning(revoke.file) +
+    'erro: o semeador já tem uma lista de semeadores revogados mais nova (seq 2, esta é seq 1)\n' +
+    'publique a lista mais recente ou gere a próxima com assoc revoke-seeder\n')
+  t.ok(Date.now() - started < 45000, 'stops at once')
+  t.alike(seeder.adopted, [1, 2])
+  t.alike(dirState(modDir), before, 'no file in the mod dir changes')
+})
+
+test('mod publish --file: a seeder without channel 3 is unsupported, an expired seeder never counts', async (t) => {
+  t.timeout(150000)
+  const { bootstrap } = await testnet(t)
+  const { root, assocDir, modDir, association } = setup(t)
+  const { file } = revokedSeedersFile(root, assocDir, { seq: 1, revokedSeeders: [C] })
+
+  // A certified seeder speaking only channels 1 and 2.
+  const old = await listeningPeer(t, bootstrap, association, {
+    certFor: (key) => assoc.issueSeederCertificate(assocDir, { seeder: key })
+  })
+  const started = Date.now()
+  const res = await cliAsync(['mod', 'publish', '--file', file, '--seeder', old.key, '--data', modDir, '--timeout-ms', '60000', ...bootstrapFlags(bootstrap)])
+  t.is(res.status, 1)
+  t.is(res.stdout, '')
+  t.is(res.stderr, 'erro: o semeador ainda não recebe a lista de semeadores revogados\natualize o semeador e rode mod publish --file de novo\n')
+  t.ok(Date.now() - started < 45000, 'stops at once, not on the timeout')
+
+  // A seeder whose v2 certificate expired a day ago: it may take the list,
+  // but its hello does not verify by this machine's clock.
+  const kp = loadAssociationKeyPair(path.join(assocDir, 'association.json'))
+  const now = Date.now()
+  const expired = await revokedSeedersPeer(t, bootstrap, association, (key) => createSeederCert({
+    seeder: key,
+    date: new Date(now - 10 * 86400000).toISOString(),
+    expires: new Date(now - 86400000).toISOString()
+  }, kp))
+  const late = await cliAsync(['mod', 'publish', '--file', file, '--seeder', expired.key, '--data', modDir, '--timeout-ms', '6000', ...bootstrapFlags(bootstrap)])
+  t.is(late.status, 1)
+  t.is(late.stdout, '')
+  t.is(late.stderr, 'erro: não foi possível publicar a lista\nrode mod publish --file de novo quando o semeador estiver no ar\n')
 })

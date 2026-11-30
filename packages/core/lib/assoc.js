@@ -2,7 +2,15 @@
 const fs = require('#fs')
 const path = require('#path')
 const b4a = require('b4a')
+const crypto = require('hypercore-crypto')
 const cert = require('./cert')
+const revocations = require('./seeder-revocations')
+
+const DAY_MS = 86400000
+const MAX_VALID_DAYS = 400
+const REVOKED_SEEDERS_FILE = 'revoked-seeders.json'
+const REVOKED_SEEDERS_LOG = 'revoked-seeders.jsonl'
+const FSYNC_DIR_IGNORED = new Set(['EISDIR', 'EPERM', 'EINVAL'])
 
 function keyFile (dir) {
   return path.join(dir, 'association.json')
@@ -96,13 +104,181 @@ function issueCertificate (dir, { member, ageBand = '18+', method = 'stub' } = {
   return issued
 }
 
-function issueSeederCertificate (dir, { seeder } = {}) {
+// Without validDays the certificate stays v1 (no expiry), so scripts that
+// never pass it keep today's output.
+function issueSeederCertificate (dir, { seeder, validDays } = {}) {
+  if (validDays !== undefined && validDays !== null &&
+      (!Number.isSafeInteger(validDays) || validDays < 1 || validDays > MAX_VALID_DAYS)) {
+    throw new TypeError('validDays must be an integer from 1 to ' + MAX_VALID_DAYS)
+  }
   const kp = loadKeyPair(dir)
-  const issued = cert.createSeederCert({ seeder }, kp)
-  // Only the seeder key and the date are recorded: never a signature or a secret.
-  const line = JSON.stringify({ seeder: issued.seeder, date: issued.date }) + '\n'
-  appendPrivate(path.join(dir, 'seeders.jsonl'), line)
+  let issued
+  if (validDays === undefined || validDays === null) {
+    issued = cert.createSeederCert({ seeder }, kp)
+  } else {
+    const date = new Date().toISOString()
+    const expires = new Date(Date.parse(date) + validDays * DAY_MS).toISOString()
+    issued = cert.createSeederCert({ seeder, date, expires }, kp)
+  }
+  // Only the seeder key and the dates are recorded: never a signature or a secret.
+  const entry = { seeder: issued.seeder, date: issued.date }
+  if (issued.expires !== undefined) entry.expires = issued.expires
+  appendPrivate(path.join(dir, 'seeders.jsonl'), JSON.stringify(entry) + '\n')
   return issued
+}
+
+function invalidRevokedList () {
+  return new Error('lista de semeadores revogados gravada inválida')
+}
+
+function notRegularFile () {
+  const err = new Error('não é um arquivo comum')
+  err.code = 'NOT_REGULAR'
+  return err
+}
+
+// Reads a whole file without following a symlink and without blocking on a
+// FIFO (O_NONBLOCK; the fstat check then refuses it). ENOENT keeps its code;
+// a symlink, FIFO, socket or directory is NOT_REGULAR.
+function readRegularFile (file) {
+  const { O_RDONLY, O_NOFOLLOW, O_NONBLOCK } = fs.constants
+  let fd
+  try {
+    fd = fs.openSync(file, O_RDONLY | O_NOFOLLOW | O_NONBLOCK)
+  } catch (err) {
+    if (err.code === 'ELOOP' || err.code === 'EMLINK' || err.code === 'ENXIO' || err.code === 'EISDIR') throw notRegularFile()
+    throw err
+  }
+  try {
+    if (!fs.fstatSync(fd).isFile()) throw notRegularFile()
+    return fs.readFileSync(fd, 'utf8')
+  } finally {
+    fs.closeSync(fd)
+  }
+}
+
+// The stored list ({ v: 1, list }) verified for this association, or null
+// when there is none. Anything else (a symlink, a torn or foreign file) is an
+// error and the file is left as is: restarting at seq 1 would publish a list
+// that every peer holding the old one ignores.
+function readRevokedList (file, associationHex) {
+  let raw
+  try {
+    raw = readRegularFile(file)
+  } catch (err) {
+    if (err.code === 'ENOENT') return null
+    throw invalidRevokedList()
+  }
+  let wrapper
+  try { wrapper = JSON.parse(raw) } catch { throw invalidRevokedList() }
+  if (!cert.isPlainObject(wrapper) || !cert.hasExactKeys(wrapper, ['v', 'list']) || wrapper.v !== 1) throw invalidRevokedList()
+  if (!revocations.verifyRevokedSeeders(wrapper.list, associationHex).ok) throw invalidRevokedList()
+  return wrapper.list
+}
+
+// Same publish as store.js writeJsonAtomic (exclusive temp file, never through
+// a symlink, fsync, rename, fsync of the dir), kept here so assoc.js does not
+// load the store.
+function writePrivateAtomic (file, obj) {
+  const dir = path.dirname(file)
+  const tmp = path.join(dir, '.' + path.basename(file) + '.' + b4a.toString(crypto.randomBytes(6), 'hex') + '.tmp')
+  const { O_WRONLY, O_CREAT, O_EXCL, O_NOFOLLOW } = fs.constants
+  const fd = fs.openSync(tmp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0o600)
+  let published = false
+  try {
+    try {
+      fs.fchmodSync(fd, 0o600)
+      fs.writeFileSync(fd, JSON.stringify(obj, null, 2) + '\n')
+      fs.fsyncSync(fd)
+    } finally {
+      fs.closeSync(fd)
+    }
+    fs.renameSync(tmp, file)
+    published = true
+  } finally {
+    if (!published) {
+      try { fs.unlinkSync(tmp) } catch {}
+    }
+  }
+  let dirFd
+  try {
+    dirFd = fs.openSync(dir, fs.constants.O_RDONLY)
+    fs.fsyncSync(dirFd)
+  } catch (err) {
+    // As store.js fsyncDir: only a platform that cannot fsync a directory.
+    if (!FSYNC_DIR_IGNORED.has(err.code)) throw err
+  } finally {
+    if (dirFd !== undefined) {
+      try { fs.closeSync(dirFd) } catch {}
+    }
+  }
+}
+
+// The seqs the audit log has a line for, and whether its last line is torn
+// (no final newline: a crash mid-append), so the next line starts on its own.
+// A torn or foreign line is skipped; a log that is not a regular file is
+// refused here as appendPrivate refuses it.
+function readAudit (logFile) {
+  let text
+  try {
+    text = readRegularFile(logFile)
+  } catch (err) {
+    if (err.code === 'ENOENT') return { seqs: new Set(), torn: false }
+    if (err.code === 'NOT_REGULAR') throw new Error('registro de auditoria inválido')
+    throw err
+  }
+  const seqs = new Set()
+  for (const raw of text.split('\n')) {
+    if (raw === '') continue
+    try {
+      const line = JSON.parse(raw)
+      if (line !== null && typeof line === 'object') seqs.add(line.seq)
+    } catch {}
+  }
+  return { seqs, torn: text !== '' && !text.endsWith('\n') }
+}
+
+// Adds (or with undo removes) a seeder key in the association-signed list of
+// revoked seeders. An unchanged set signs and writes nothing, so seq only
+// moves when the list does. The audit log records the key, the operation, the
+// seq and the date: never a signature or a secret. The whole read-modify-write
+// holds the data-dir lock (store.js lockDataDir), so two concurrent revokes
+// never sign the same seq; a held lock rejects with LOCKED. A retry after a
+// crash between the list and its audit line finds the list already in the
+// requested state and adds the missing line for that seq.
+async function revokeSeeder (dir, { seeder, undo = false } = {}) {
+  if (!cert.isHex(seeder, 32)) throw new TypeError('seeder must be 64 hex characters')
+  const key = seeder.toLowerCase()
+  const kp = loadKeyPair(dir)
+  // Loaded here, not at the top: only this command needs the lock.
+  const { lockDataDir } = require('./store')
+  const release = await lockDataDir(dir)
+  try {
+    const associationHex = b4a.toString(kp.publicKey, 'hex')
+    const file = path.join(dir, REVOKED_SEEDERS_FILE)
+    const logFile = path.join(dir, REVOKED_SEEDERS_LOG)
+    const op = undo ? 'unrevoke' : 'revoke'
+    const previous = readRevokedList(file, associationHex)
+    const audit = readAudit(logFile)
+    const auditLine = (list) => (audit.torn ? '\n' : '') + JSON.stringify({ op, seeder: key, seq: list.seq, date: list.date }) + '\n'
+    const keys = new Set(previous ? previous.revokedSeeders : [])
+    if (undo ? !keys.has(key) : keys.has(key)) {
+      if (previous && !audit.seqs.has(previous.seq)) appendPrivate(logFile, auditLine(previous))
+      return { list: previous, changed: false, file }
+    }
+    if (undo) {
+      keys.delete(key)
+    } else {
+      if (keys.size >= revocations.MAX_REVOKED_SEEDERS) throw new Error('lista cheia (máximo ' + revocations.MAX_REVOKED_SEEDERS + ')')
+      keys.add(key)
+    }
+    const list = revocations.createRevokedSeeders({ seq: previous ? previous.seq + 1 : 1, revokedSeeders: [...keys] }, kp)
+    writePrivateAtomic(file, { v: 1, list })
+    appendPrivate(logFile, auditLine(list))
+    return { list, changed: true, file }
+  } finally {
+    release()
+  }
 }
 
 // The association signs a delegation to the account service's issuer key. Only the
@@ -143,5 +319,7 @@ module.exports = {
   issueSeederCertificate,
   issueIssuerCertificate,
   issueModeratorCertificate,
+  revokeSeeder,
+  readRegularFile,
   appendPrivate
 }

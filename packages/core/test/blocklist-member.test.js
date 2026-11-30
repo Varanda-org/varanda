@@ -29,14 +29,20 @@ const {
   writeBlocklist,
   readHiddenList,
   writeHiddenList,
+  readRevokedSeeders,
+  writeRevokedSeeders,
   purgeReplica,
-  replicaStored
+  replicaStored,
+  openGroupWriter,
+  writeGroups
 } = require('../lib/store')
 const { memberCertRecord, profileRecord, postRecord } = require('../lib/records')
-const { createCert, createIssuerCert, createIssuedCert, createModeratorCert, createSeederCert, generateAssociationKeyPair } = require('../lib/cert')
+const { createCert, createIssuerCert, createIssuedCert, createModeratorCert, createSeederCert, generateAssociationKeyPair, SEEDER_CERT_SKEW_MS } = require('../lib/cert')
 const { createSnapshot, createHiddenList } = require('../lib/blocklist')
-const { attachBlocklist } = require('../lib/blocklist-net')
+const { attachBlocklist, PROTOCOL_REVOKED_SEEDERS } = require('../lib/blocklist-net')
+const { createRevokedSeeders } = require('../lib/seeder-revocations')
 const { createSwarm, topicFor, joinAndFlush, attachAdmission } = require('../lib/net')
+const { attachGroups } = require('../lib/groups-net')
 const { Seeder } = require('../lib/seeder')
 
 const MOD_DATE = '2026-01-01T00:00:00.000Z'
@@ -85,9 +91,16 @@ async function ownLength (dir) {
 
 // A raw node on the association rendezvous: every connection gets
 // store.replicate, then (unless `blocklist` is null) a blocklist channel that
-// holds `blocklist()` and refuses every incoming snapshot, then an admission
-// channel (without it the member destroys the socket).
-async function rawNode (t, bootstrap, association, { blocklist = null, open = [] } = {}) {
+// holds `blocklist()` and refuses every incoming snapshot, then (unless
+// `revoked` is null) a channel 3 handle that holds `revoked()`, refuses every
+// incoming list and records the seq of every have it receives in
+// `handle.haves`, then an admission channel (without it the member destroys
+// the socket). With `seederCert` the hello carries role 'seeder' and that
+// certificate; `keyPair` is the node's Noise key pair. `closed()` counts the
+// node's connections that have closed. `holdOpen` makes the node never end
+// its side of a connection the other side ended. With `page` the node also
+// answers 'varanda/groups/1' writer pages as a seeder.
+async function rawNode (t, bootstrap, association, { blocklist = null, open = [], revoked = null, seederCert = null, keyPair = null, holdOpen = false, page = null } = {}) {
   const store = new Corestore(tmpDir(t, 'varanda-blraw-'))
   await store.ready()
   t.teardown(() => store.close(), { force: true })
@@ -97,11 +110,15 @@ async function rawNode (t, bootstrap, association, { blocklist = null, open = []
     await core.ready()
     cores.push(core)
   }
-  const swarm = createSwarm(localSwarmOptions(bootstrap))
+  const swarm = createSwarm({ ...localSwarmOptions(bootstrap), ...(keyPair ? { keyPair } : {}) })
   t.teardown(() => swarm.destroy(), { force: true })
   const handles = []
+  const revokedHandles = []
+  let closed = 0
   swarm.on('connection', (socket) => {
     socket.on('error', () => {})
+    socket.on('close', () => { closed++ })
+    if (holdOpen) socket.end = () => socket
     store.replicate(socket)
     if (blocklist) {
       handles.push(attachBlocklist(socket, {
@@ -109,14 +126,27 @@ async function rawNode (t, bootstrap, association, { blocklist = null, open = []
         offer: async () => ({ adopted: false, reason: 'same' })
       }))
     }
-    attachAdmission(socket, { role: 'member', have: [], onmessage: () => {}, onclose: () => {} })
+    if (revoked) {
+      const haves = []
+      const handle = attachBlocklist(socket, {
+        protocol: PROTOCOL_REVOKED_SEEDERS,
+        current: revoked,
+        offer: async () => ({ adopted: false, reason: 'same' }),
+        onhave: (have) => haves.push(have.seq)
+      })
+      handle.haves = haves
+      revokedHandles.push(handle)
+    }
+    if (page) attachGroups(socket, { role: 'seeder', page })
+    const role = seederCert ? { role: 'seeder', cert: seederCert } : { role: 'member' }
+    attachAdmission(socket, { ...role, have: [], onmessage: () => {}, onclose: () => {} })
   })
   await joinAndFlush(swarm, [topicFor(association)])
-  return { store, swarm, cores, handles }
+  return { store, swarm, cores, handles, revokedHandles, closed: () => closed }
 }
 
 // A long-running sync with an abort handle, its events, logs and purges.
-function longRun (t, bootstrap, dir) {
+function longRun (t, bootstrap, dir, extra = {}) {
   const controller = new AbortController()
   const events = []
   const logs = []
@@ -130,7 +160,8 @@ function longRun (t, bootstrap, dir) {
     purgeHook: async (key, store) => {
       await purgeReplica(store, key)
       purged.push(key)
-    }
+    },
+    ...extra
   })
   t.teardown(() => controller.abort(), { force: true })
   return { done, events, logs, purged, stop: () => { controller.abort(); return done } }
@@ -687,5 +718,331 @@ test('a follower clears a hidden post it held and never fetches it back; an unhi
   rb = await onceRun(bootstrap, bob.dir).result
   t.ok(rb.ok, 'the run after the unhide ends ok ' + JSON.stringify(rb.errors))
   t.alike(await held([2]), [true], 'a list without the post fetches it again')
+  await aliceRun.stop()
+})
+
+// #68: seeder standing on an open connection. The raw nodes below stand in
+// for seeders (an admission hello with role 'seeder' and a certificate) and
+// deliver the association's revocation list on channel 3.
+const DAY_MS = 24 * 60 * 60 * 1000
+const peerEvents = (run, key) => run.events.filter((ev) => ev.event === 'peer' && ev.peerKey === key)
+const drops = (run, key) => run.events.filter((ev) => ev.event === 'peer-dropped' && ev.peerKey === key)
+
+test('an adopted revocation list drops a verified seeder, is stored and reloaded, and a newer one gives it back', async (t) => {
+  t.timeout(150000)
+  const { bootstrap } = await testnet(t)
+  const kp = generateAssociationKeyPair()
+  const association = hex(kp.publicKey)
+  const m = await makeMember(t, kp)
+  const seederKp = crypto.keyPair()
+  const seederKey = hex(seederKp.publicKey)
+  const date = new Date(Date.now() - DAY_MS).toISOString()
+  const expires = new Date(Date.now() + 30 * DAY_MS).toISOString()
+  const seederCert = createSeederCert({ seeder: seederKey, date, expires }, kp)
+  const revoke1 = createRevokedSeeders({ seq: 1, revokedSeeders: [seederKey] }, kp)
+  const giveBack2 = createRevokedSeeders({ seq: 2, revokedSeeders: [] }, kp)
+  let list = null
+  const seeder = await rawNode(t, bootstrap, association, { revoked: () => list, seederCert, keyPair: seederKp })
+
+  // 1. The seeder is verified at hello, then delivers a list naming itself:
+  //    it is withdrawn and dropped, and its connection still carries the
+  //    have that answers the list.
+  let run = longRun(t, bootstrap, m.dir)
+  await until(() => peerEvents(run, seederKey).some((ev) => ev.verified === true), { timeoutMs: 30000, name: 'seeder verified at hello' })
+  t.alike(drops(run, seederKey), [], 'nothing dropped yet')
+  list = revoke1
+  const origin = seeder.revokedHandles.filter((h) => h.announce())
+  t.ok(origin.length >= 1, 'the list is announced on an open channel 3')
+  await until(() => drops(run, seederKey).some((ev) => ev.reason === 'seeder-revoked'), { timeoutMs: 30000, name: 'revoked seeder dropped' })
+  await until(() => origin.some((h) => h.haves.includes(1)), { timeoutMs: 10000, name: 'the origin receives the have of the adopted list' })
+  t.ok(run.logs.some((l) => l.startsWith('aviso: par descartado (') && l.endsWith('): seeder-revoked')), 'the drop is logged')
+  t.alike(readRevokedSeeders(m.dir), { v: 1, snapshot: revoke1 }, 'the adopted list is stored')
+  // The drop closes the connection: the seeder's next hello is judged again.
+  await until(() => peerEvents(run, seederKey).some((ev) => ev.verified === false), { timeoutMs: 60000, name: 'the revoked seeder reconnects unverified' })
+  await run.stop()
+
+  // 2. The next run reloads the stored list: the same seeder reconnects and
+  //    is not verified at hello.
+  run = longRun(t, bootstrap, m.dir)
+  await until(() => peerEvents(run, seederKey).length > 0, { timeoutMs: 30000, name: 'seeder reconnects' })
+  t.ok(peerEvents(run, seederKey).every((ev) => ev.verified === false), 'a seeder in the stored list is not verified')
+  t.absent(run.logs.some((l) => l.includes('semeadores revogados')), 'the stored list loads without a warning')
+
+  // 3. A higher seq gives the key back: the refused connection closes and
+  //    the reconnect hello is verified.
+  list = giveBack2
+  for (const h of seeder.revokedHandles) h.announce()
+  await until(() => peerEvents(run, seederKey).some((ev) => ev.verified === true), { timeoutMs: 60000, name: 'seeder verified after the reconnect' })
+  t.alike(drops(run, seederKey).filter((ev) => ev.reason === 'seeder-revoked' || ev.reason === 'seeder-cert-expired'), [], 'never reported as dropped for its certificate')
+  t.is(readRevokedSeeders(m.dir).snapshot.seq, 2, 'the newer list is stored')
+  await run.stop()
+})
+
+test('a seeder certificate that expires while connected is dropped on the next re-check; v1 and forged ones never', async (t) => {
+  t.timeout(150000)
+  const { bootstrap } = await testnet(t)
+  const kp = generateAssociationKeyPair()
+  const association = hex(kp.publicKey)
+  const m = await makeMember(t, kp)
+  const start = Date.now()
+  let now = start
+  const date = new Date(start - DAY_MS).toISOString()
+  const expires = new Date(start + DAY_MS).toISOString()
+
+  const v1Kp = crypto.keyPair()
+  const v2Kp = crypto.keyPair()
+  const forgedKp = crypto.keyPair()
+  const v1Key = hex(v1Kp.publicKey)
+  const v2Key = hex(v2Kp.publicKey)
+  const forgedKey = hex(forgedKp.publicKey)
+  // Claims this association, signed by another key: 'bad-signature'.
+  const forgedCert = { ...createSeederCert({ seeder: forgedKey, date, expires }, crypto.keyPair()), association }
+  // The forged seeder's key is also in the stored list: it must keep its
+  // signature verdict, never be reported as revoked.
+  writeRevokedSeeders(m.dir, createRevokedSeeders({ seq: 1, revokedSeeders: [forgedKey] }, kp))
+  await rawNode(t, bootstrap, association, { seederCert: createSeederCert({ seeder: v1Key, date }, kp), keyPair: v1Kp })
+  await rawNode(t, bootstrap, association, { seederCert: createSeederCert({ seeder: v2Key, date, expires }, kp), keyPair: v2Kp })
+  await rawNode(t, bootstrap, association, { seederCert: forgedCert, keyPair: forgedKp })
+
+  const run = longRun(t, bootstrap, m.dir, { seederNow: () => now, seederRecheckMs: 100 })
+  await until(() => peerEvents(run, v1Key).some((ev) => ev.verified) && peerEvents(run, v2Key).some((ev) => ev.verified), { timeoutMs: 30000, name: 'both genuine seeders verified' })
+  await until(() => peerEvents(run, forgedKey).length > 0, { timeoutMs: 30000, name: 'forged seeder connects' })
+  t.ok(peerEvents(run, forgedKey).every((ev) => ev.verified === false), 'the forged certificate is not verified')
+  // Several re-checks before the clock moves drop nobody.
+  await new Promise((resolve) => setTimeout(resolve, 500))
+  t.alike(run.events.filter((ev) => ev.event === 'peer-dropped'), [], 'no drop before expiry')
+
+  now = Date.parse(expires) + SEEDER_CERT_SKEW_MS + 1
+  await until(() => drops(run, v2Key).some((ev) => ev.reason === 'seeder-cert-expired'), { timeoutMs: 10000, name: 'expired seeder dropped' })
+  // The drop closes the connection, and the reconnect hello reads the same
+  // injected clock.
+  await until(() => peerEvents(run, v2Key).some((ev) => ev.verified === false), { timeoutMs: 60000, name: 'the expired seeder reconnects unverified' })
+  now += 3650 * DAY_MS
+  await new Promise((resolve) => setTimeout(resolve, 1000))
+  t.alike(drops(run, v1Key), [], 'a v1 seeder is never dropped by the clock')
+  t.alike(drops(run, forgedKey), [], 'the forged seeder is never reported as revoked')
+  t.ok(drops(run, v2Key).every((ev) => ev.reason === 'seeder-cert-expired'), 'the expired seeder is dropped for its expiry only')
+  await run.stop()
+})
+
+test('a key a newer list gives back while its certificate still fails stays connected and unverified', async (t) => {
+  t.timeout(120000)
+  const { bootstrap } = await testnet(t)
+  const kp = generateAssociationKeyPair()
+  const association = hex(kp.publicKey)
+  const m = await makeMember(t, kp)
+  const seederKp = crypto.keyPair()
+  const seederKey = hex(seederKp.publicKey)
+  const start = Date.now()
+  const date = new Date(start - DAY_MS).toISOString()
+  const expires = new Date(start + DAY_MS).toISOString()
+  const now = Date.parse(expires) + SEEDER_CERT_SKEW_MS + 1
+  writeRevokedSeeders(m.dir, createRevokedSeeders({ seq: 1, revokedSeeders: [seederKey] }, kp))
+  let list = null
+  const seederCert = createSeederCert({ seeder: seederKey, date, expires }, kp)
+  const seeder = await rawNode(t, bootstrap, association, { revoked: () => list, seederCert, keyPair: seederKp })
+
+  const run = longRun(t, bootstrap, m.dir, { seederNow: () => now })
+  await until(() => peerEvents(run, seederKey).length > 0, { timeoutMs: 30000, name: 'seeder connects' })
+  t.ok(peerEvents(run, seederKey).every((ev) => ev.verified === false), 'the revoked seeder is not verified at hello')
+  const hellos = peerEvents(run, seederKey).length
+  const closedBefore = seeder.closed()
+
+  list = createRevokedSeeders({ seq: 2, revokedSeeders: [] }, kp)
+  for (const h of seeder.revokedHandles) h.announce()
+  await until(() => readRevokedSeeders(m.dir).snapshot.seq === 2, { timeoutMs: 30000, name: 'the give-back list is adopted' })
+  // Longer than SOCKET_END_MS: a connection the sweep closed is gone by then.
+  await new Promise((resolve) => setTimeout(resolve, 3000))
+  t.is(seeder.closed(), closedBefore, 'the expired seeder keeps its connection')
+  t.is(peerEvents(run, seederKey).length, hellos, 'no new hello')
+  t.ok(peerEvents(run, seederKey).every((ev) => ev.verified === false), 'still not verified')
+  t.alike(drops(run, seederKey), [], 'never reported as dropped')
+  await run.stop()
+})
+
+test('a dropped seeder that never ends its side is destroyed after a short wait', async (t) => {
+  t.timeout(120000)
+  const { bootstrap } = await testnet(t)
+  const kp = generateAssociationKeyPair()
+  const association = hex(kp.publicKey)
+  const m = await makeMember(t, kp)
+  const seederKp = crypto.keyPair()
+  const seederKey = hex(seederKp.publicKey)
+  const start = Date.now()
+  let now = start
+  const date = new Date(start - DAY_MS).toISOString()
+  const expires = new Date(start + DAY_MS).toISOString()
+  const seederCert = createSeederCert({ seeder: seederKey, date, expires }, kp)
+  const seeder = await rawNode(t, bootstrap, association, { seederCert, keyPair: seederKp, holdOpen: true })
+
+  const run = longRun(t, bootstrap, m.dir, { seederNow: () => now, seederRecheckMs: 100 })
+  await until(() => peerEvents(run, seederKey).some((ev) => ev.verified === true), { timeoutMs: 30000, name: 'seeder verified at hello' })
+  const closedBefore = seeder.closed()
+  now = Date.parse(expires) + SEEDER_CERT_SKEW_MS + 1
+  await until(() => drops(run, seederKey).length > 0, { timeoutMs: 10000, name: 'expired seeder dropped' })
+  t.alike(drops(run, seederKey).map((ev) => ev.reason), ['seeder-cert-expired'], 'dropped for its expiry')
+  await until(() => seeder.closed() > closedBefore, { timeoutMs: 10000, name: 'the half-open connection is destroyed' })
+  t.ok(seeder.closed() > closedBefore, 'the connection closes although the seeder never ended its side')
+  await run.stop()
+})
+
+test('a writer page a seeder answers after it lapsed is never admitted', async (t) => {
+  t.timeout(120000)
+  const { bootstrap } = await testnet(t)
+  const kp = generateAssociationKeyPair()
+  const association = hex(kp.publicKey)
+  const m = await makeMember(t, kp)
+  const group = hex(crypto.randomBytes(32))
+  const s = await openStore(m.dir)
+  try {
+    const nonce = b4a.toString(crypto.randomBytes(16), 'hex')
+    const writer = await openGroupWriter(s, nonce)
+    writeGroups(m.dir, [{ group, writer: hex(writer.key), nonce }])
+  } finally {
+    await s.close()
+  }
+  const items = [{ key: hex(crypto.randomBytes(32)), diary: hex(crypto.randomBytes(32)), length: 1, seq: 1 }]
+  const seederKp = crypto.keyPair()
+  const seederKey = hex(seederKp.publicKey)
+  const start = Date.now()
+  let now = start
+  const date = new Date(start - DAY_MS).toISOString()
+  const expires = new Date(start + DAY_MS).toISOString()
+  const seederCert = createSeederCert({ seeder: seederKey, date, expires }, kp)
+  // The first page is held until the test releases it; the seeder never
+  // ends its side, so the answer still reaches the member after the drop.
+  let release = null
+  let asked = 0
+  const held = new Promise((resolve) => { release = resolve })
+  const page = ({ group: g }) => {
+    if (g !== group) return { items: [], next: null, incomplete: false }
+    asked++
+    return held
+  }
+  const seeder = await rawNode(t, bootstrap, association, { seederCert, keyPair: seederKp, holdOpen: true, page })
+
+  let inspect = null
+  const run = longRun(t, bootstrap, m.dir, { seederNow: () => now, seederRecheckMs: 100, inspectHook: (h) => { inspect = h } })
+  await until(() => peerEvents(run, seederKey).some((ev) => ev.verified === true), { timeoutMs: 30000, name: 'seeder verified at hello' })
+  await until(() => asked > 0, { timeoutMs: 30000, name: 'the member asks the seeder for a writer page' })
+  const cores = inspect.groupCoreCount()
+  const targets = inspect.groupTargetCount()
+  const closedBefore = seeder.closed()
+
+  now = Date.parse(expires) + SEEDER_CERT_SKEW_MS + 1
+  await until(() => drops(run, seederKey).length > 0, { timeoutMs: 10000, name: 'expired seeder dropped' })
+  release({ items, next: null, incomplete: false })
+  // The answer lands well before the half-open connection is destroyed.
+  await until(() => seeder.closed() > closedBefore, { timeoutMs: 10000, name: 'the half-open connection is destroyed' })
+  t.is(inspect.groupCoreCount(), cores, 'no group core opened for the late page')
+  t.is(inspect.groupTargetCount(), targets, 'no target noted from the late page')
+  t.absent(run.events.some((ev) => ev.key === items[0].key), 'no event for the listed writer')
+  await run.stop()
+})
+
+test('a log that throws on a lapse still closes the lapsed seeder and keeps the re-check going', async (t) => {
+  t.timeout(120000)
+  const { bootstrap } = await testnet(t)
+  const kp = generateAssociationKeyPair()
+  const association = hex(kp.publicKey)
+  const m = await makeMember(t, kp)
+  const start = Date.now()
+  let now = start
+  const date = new Date(start - DAY_MS).toISOString()
+  const expiresA = new Date(start + DAY_MS).toISOString()
+  const expiresB = new Date(start + 2 * DAY_MS).toISOString()
+  const aKp = crypto.keyPair()
+  const bKp = crypto.keyPair()
+  const aKey = hex(aKp.publicKey)
+  const bKey = hex(bKp.publicKey)
+  const a = await rawNode(t, bootstrap, association, { seederCert: createSeederCert({ seeder: aKey, date, expires: expiresA }, kp), keyPair: aKp })
+  const b = await rawNode(t, bootstrap, association, { seederCert: createSeederCert({ seeder: bKey, date, expires: expiresB }, kp), keyPair: bKp })
+
+  let throws = 0
+  const run = longRun(t, bootstrap, m.dir, {
+    seederNow: () => now,
+    seederRecheckMs: 100,
+    log: (line) => {
+      if (line.startsWith('aviso: par descartado (')) {
+        throws++
+        throw new Error('log failed')
+      }
+    }
+  })
+  await until(() => peerEvents(run, aKey).some((ev) => ev.verified) && peerEvents(run, bKey).some((ev) => ev.verified), { timeoutMs: 30000, name: 'both seeders verified' })
+  const aClosed = a.closed()
+  const bClosed = b.closed()
+
+  now = Date.parse(expiresA) + SEEDER_CERT_SKEW_MS + 1
+  await until(() => a.closed() > aClosed, { timeoutMs: 10000, name: 'the first lapsed seeder is closed' })
+  t.ok(throws >= 1, 'the lapse line threw')
+  t.is(b.closed(), bClosed, 'the seeder still in date keeps its connection')
+
+  now = Date.parse(expiresB) + SEEDER_CERT_SKEW_MS + 1
+  await until(() => b.closed() > bClosed, { timeoutMs: 10000, name: 'the later lapse is still caught' })
+  t.ok(throws >= 2, 'the later lapse line threw too')
+  await run.stop()
+})
+
+test('a log that throws on a lapse still closes every seeder lapsed in the same sweep', async (t) => {
+  t.timeout(120000)
+  const { bootstrap } = await testnet(t)
+  const kp = generateAssociationKeyPair()
+  const association = hex(kp.publicKey)
+  const m = await makeMember(t, kp)
+  const date = new Date(Date.now() - DAY_MS).toISOString()
+  const expires = new Date(Date.now() + 30 * DAY_MS).toISOString()
+  const aKp = crypto.keyPair()
+  const bKp = crypto.keyPair()
+  const aKey = hex(aKp.publicKey)
+  const bKey = hex(bKp.publicKey)
+  let list = null
+  const a = await rawNode(t, bootstrap, association, { revoked: () => list, seederCert: createSeederCert({ seeder: aKey, date, expires }, kp), keyPair: aKp })
+  const b = await rawNode(t, bootstrap, association, { seederCert: createSeederCert({ seeder: bKey, date, expires }, kp), keyPair: bKp })
+
+  let throws = 0
+  // No timer tick during the test: only the sweep right after the adoption
+  // can close them.
+  const run = longRun(t, bootstrap, m.dir, {
+    seederRecheckMs: DAY_MS,
+    log: (line) => {
+      if (line.startsWith('aviso: par descartado (')) {
+        throws++
+        throw new Error('log failed')
+      }
+    }
+  })
+  await until(() => peerEvents(run, aKey).some((ev) => ev.verified) && peerEvents(run, bKey).some((ev) => ev.verified), { timeoutMs: 30000, name: 'both seeders verified' })
+  const aClosed = a.closed()
+  const bClosed = b.closed()
+
+  list = createRevokedSeeders({ seq: 1, revokedSeeders: [aKey, bKey] }, kp)
+  const origin = a.revokedHandles.filter((h) => h.announce())
+  t.ok(origin.length >= 1, 'the list is announced on an open channel 3')
+  await until(() => readRevokedSeeders(m.dir) && readRevokedSeeders(m.dir).snapshot.seq === 1, { timeoutMs: 30000, name: 'the list naming both is adopted' })
+  await until(() => a.closed() > aClosed && b.closed() > bClosed, { timeoutMs: 10000, name: 'both lapsed seeders are closed by the one sweep' })
+  t.ok(a.closed() > aClosed, 'the first revoked seeder is closed')
+  t.ok(b.closed() > bClosed, 'the second revoked seeder is closed too')
+  t.ok(throws >= 2, 'both lapse lines threw (' + throws + ')')
+  await run.stop()
+})
+
+test('a --once run completes with the seeder re-check armed', async (t) => {
+  t.timeout(120000)
+  const { bootstrap } = await testnet(t)
+  const kp = generateAssociationKeyPair()
+  const alice = await makeMember(t, kp)
+  const bob = await makeMember(t, kp)
+  writeFollows(bob.dir, [alice.key])
+  const aliceRun = longRun(t, bootstrap, alice.dir)
+  await until(() => aliceRun.events.some((ev) => ev.event === 'ready'), { timeoutMs: 30000, name: 'Alice ready' })
+  let ticks = 0
+  const rb = await onceRun(bootstrap, bob.dir, { seederNow: () => { ticks++; return Date.now() }, seederRecheckMs: 1 }).result
+  t.ok(rb.ok, 'Bob ok ' + JSON.stringify(rb.errors))
+  t.is(rb.downloaded[alice.key], 4, 'Bob holds Alice')
+  t.ok(ticks >= 1, 'the re-check ran during the run (' + ticks + ')')
+  const after = ticks
+  await new Promise((resolve) => setTimeout(resolve, 300))
+  t.is(ticks, after, 'no re-check after the run ended')
   await aliceRun.stop()
 })

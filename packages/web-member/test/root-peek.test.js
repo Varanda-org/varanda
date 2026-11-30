@@ -63,7 +63,7 @@ async function seederOverWs (t, assocKp, bootstrap) {
     raw.on('error', () => {})
     seeder.acceptStream(raw)
   })
-  return { seeder, url: 'ws://127.0.0.1:' + wss.address().port + '/seeder' }
+  return { seeder, publicKey, url: 'ws://127.0.0.1:' + wss.address().port + '/seeder' }
 }
 
 function rootLength (seeder, group) {
@@ -99,6 +99,17 @@ test('root-peek: block 0 of seeder-held roots, a fast refusal otherwise, and gro
   t.ok(grp.isStandaloneHeader(h), 'the standalone root, verified against its key')
   const g = decodeBlock(await read(general))
   t.alike([g.kind, g.community], ['group', community], 'the community group root')
+
+  // revokedSeeders reaches the dial: the same seeder, once revoked, is
+  // never read, and a failed read of the list refuses too.
+  const logs = []
+  const readWith = (revokedSeeders) => peekGroupRoot({ seederUrl: sd.url, createSocket: (u) => new WebSocket(u), association, key: horta, timeoutMs: 10000, log: (text) => logs.push(text), revokedSeeders })
+  t.ok(grp.isStandaloneHeader(decodeBlock(await readWith(async () => new Set()))), 'control: an empty set reads the root')
+  await t.exception(readWith(new Set([sd.publicKey])), new RegExp(ROOT_UNREAD), 'a revoked seeder')
+  t.ok(logs.some((text) => text.includes('semeador verificado')), 'refused at the hello')
+  logs.length = 0
+  await t.exception(readWith(async () => { throw new Error('IndexedDB') }), new RegExp(ROOT_UNREAD), 'a failed list read')
+  t.ok(logs.some((text) => text.includes('revogados')), 'refused before the dial')
 
   let started = Date.now()
   await t.exception(read('cd'.repeat(32), 1500), new RegExp(ROOT_UNREAD), 'a root no seeder holds')

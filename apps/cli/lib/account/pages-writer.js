@@ -41,7 +41,10 @@
 // diary and media core replicated on it once the seeder's hello proved it
 // holds a seeder certificate (nothing is replicated before). It reconnects with a 1 s .. 60 s
 // backoff. `pushed` says the seeder's have/admitted reached the new length
-// within PUSH_TIMEOUT_MS.
+// within PUSH_TIMEOUT_MS. With `revokedSeeders` (./revoked-seeders.js) the
+// hello is judged against the account service's revocation list and clock,
+// the link carries that list on channel 3, and a certificate revoked or
+// expired while the link is up ends it.
 //
 // Close and move (docs/protocol.md §12): closePage appends the caller's
 // unfollows, group leaves and tombstones, then the countersigned page-close,
@@ -73,6 +76,7 @@ const Hypercore = require('hypercore')
 const { WebSocket, createWebSocketStream } = require('ws')
 const { appendRecords, readAll, readRaw } = require('@varanda/core/lib/store')
 const { writeGuarded, isRefused } = require('./guarded-write')
+const { isRevokedSeeders, lapseReason } = require('./revoked-seeders')
 const { refuseSymlinkDir, certForKey, seederCertForKey, isPlainObject } = require('@varanda/core/lib/cert')
 const { attachAdmission, MAX_INVENTORY } = require('@varanda/core/lib/admission')
 const { generateNoiseKeyPair } = require('@varanda/core/lib/net')
@@ -277,8 +281,9 @@ function validNonces (obj) {
   return true
 }
 
-function createPagesWriter ({ dir, keys, association, seederWs = null, log = noop, pushTimeoutMs = PUSH_TIMEOUT_MS, maxPages = MAX_PAGES, guard = () => true, now = Date.now } = {}) {
+function createPagesWriter ({ dir, keys, association, seederWs = null, log = noop, pushTimeoutMs = PUSH_TIMEOUT_MS, maxPages = MAX_PAGES, guard = () => true, now = Date.now, revokedSeeders = null } = {}) {
   if (typeof dir !== 'string' || dir === '') throw new TypeError('dir must be a path')
+  if (revokedSeeders !== null && !isRevokedSeeders(revokedSeeders)) throw new TypeError('revokedSeeders must be an account revoked-seeders state')
   if (typeof guard !== 'function') throw new TypeError('guard must be a function')
   if (!keys || typeof keys.get !== 'function') throw new TypeError('keys must be a page-keys table')
   if (typeof association !== 'string' || !HEX64_RE.test(association)) throw new TypeError('association must be 64 lowercase hex characters')
@@ -298,6 +303,7 @@ function createPagesWriter ({ dir, keys, association, seederWs = null, log = noo
   let noisePair = null
   let creating = Promise.resolve()
   let failed = false
+  const unwatch = revokedSeeders === null ? noop : revokedSeeders.watch(recheckLink)
 
   const opening = open()
   opening.catch(noop)
@@ -1471,6 +1477,7 @@ function createPagesWriter ({ dir, keys, association, seederWs = null, log = noo
   async function close () {
     if (closed) return
     closed = true
+    unwatch()
     await opening.catch(noop)
     await creating
     clearTimeout(reconnectTimer)
@@ -1511,6 +1518,22 @@ function createPagesWriter ({ dir, keys, association, seederWs = null, log = noo
     if (conn === null || !conn.ready) return
     replicatePage(conn, p)
     announce(p)
+  }
+
+  function seederOpts () {
+    return revokedSeeders === null ? undefined : revokedSeeders.opts()
+  }
+
+  // The revoked-seeders watch (after each adopted list and every recheck
+  // interval): the certificate the hello proved, judged again. A lapse ends
+  // the link; the backoff reconnect then meets a refused hello.
+  function recheckLink () {
+    const c = conn
+    if (c === null || !c.ready || c.done) return
+    const verdict = seederCertForKey(c.seederCert, c.seederKey, association, seederOpts())
+    if (verdict.ok === true) return
+    c.downReason = lapseReason(verdict.reason)
+    c.finish()
   }
 
   function restartLink () {
@@ -1561,13 +1584,13 @@ function createPagesWriter ({ dir, keys, association, seederWs = null, log = noo
 
   function connect () {
     if (closed) return
-    const c = { ws: null, duplex: null, noise: null, peer: null, ready: false, done: false, finish }
+    const c = { ws: null, duplex: null, noise: null, peer: null, ready: false, done: false, seederCert: null, seederKey: null, downReason: null, finish }
     conn = c
     function finish () {
       if (c.done) return
       c.done = true
       if (conn === c) conn = null
-      if (c.ready) log({ event: 'pages-link', state: 'down' })
+      if (c.ready) log({ event: 'pages-link', state: 'down', ...(c.downReason === null ? {} : { reason: c.downReason }) })
       try { if (c.noise) c.noise.destroy() } catch {}
       try { if (c.duplex) c.duplex.destroy() } catch {}
       try { c.ws.terminate() } catch {}
@@ -1599,8 +1622,19 @@ function createPagesWriter ({ dir, keys, association, seederWs = null, log = noo
     function onmessage (msg) {
       if (c.done) return
       if (msg.type === 'hello') {
-        const verdict = msg.role === 'seeder' ? seederCertForKey(msg.cert, hex(c.noise.remotePublicKey), association) : null
+        const seederKey = hex(c.noise.remotePublicKey)
+        const verdict = msg.role === 'seeder' ? seederCertForKey(msg.cert, seederKey, association, seederOpts()) : null
         if (!verdict || verdict.ok !== true) return finish()
+        c.seederCert = msg.cert
+        c.seederKey = seederKey
+        // A seeder without channel 3 only never opens it.
+        if (revokedSeeders !== null) {
+          try {
+            revokedSeeders.attach(c.noise)
+          } catch {
+            return finish()
+          }
+        }
         c.ready = true
         backoff = BACKOFF_MIN_MS
         log({ event: 'pages-link', state: 'up' })

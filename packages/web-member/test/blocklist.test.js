@@ -21,14 +21,15 @@ const { createCert, createSeederCert, createModeratorCert, createIssuerCert, cre
 const { memberCertRecord, profileRecord, postRecord } = require('@varanda/core/lib/records')
 const { attachAdmission } = require('@varanda/core/lib/admission')
 const { createSnapshot, createHiddenList, compareSnapshots } = require('@varanda/core/lib/blocklist')
-const { attachBlocklist, PROTOCOL_HIDDEN } = require('@varanda/core/lib/blocklist-net')
+const { attachBlocklist, PROTOCOL_HIDDEN, PROTOCOL_REVOKED_SEEDERS } = require('@varanda/core/lib/blocklist-net')
+const { createRevokedSeeders } = require('@varanda/core/lib/seeder-revocations')
 const { tagHidden } = require('@varanda/core/lib/deletion')
 const { createBrowserNode } = require('../lib/node')
 const { trackPresent } = require('../lib/sync')
 const { memoryNodeStorage } = require('../lib/node-storage')
 const { memoryStorage } = require('../lib/storage')
 const { wsStream } = require('../lib/ws-stream')
-const { readBlocklist, writeBlocklist, readHiddenList, putGroupCert, readGroupCerts } = require('../lib/node-store')
+const { readBlocklist, writeBlocklist, readHiddenList, readRevokedSeeders, writeRevokedSeeders, putGroupCert, readGroupCerts } = require('../lib/node-store')
 
 const OFFLINE_URL = 'ws://127.0.0.1:9/seeder'
 
@@ -76,7 +77,11 @@ function certified (assoc, text) {
 // (blocklist-net.js sendIntervalMs) while its have still goes out at once.
 // `hidden: false`: a seeder from before the hidden-posts list (#225), with
 // no channel 2. Otherwise it holds `hiddenList` there as it holds `snapshot`.
-async function fakeSeeder (t, { signer, cores = [], blocklistMinIntervalMs = 0, hidden = true }) {
+// `revoked: false`: a seeder with no channel 3. Otherwise it holds
+// `revokedList` (the association's revoked seeders) there, pushed on the open
+// links with seeder.pushRevoked, and records every channel 3 have the member
+// sends in its connection's `haves`.
+async function fakeSeeder (t, { signer, cores = [], blocklistMinIntervalMs = 0, hidden = true, revoked = true }) {
   const keyPair = crypto.keyPair()
   const cert = createSeederCert({ seeder: hex(keyPair.publicKey) }, signer)
   const wss = new WebSocketServer({ host: '127.0.0.1', port: 0 })
@@ -87,11 +92,20 @@ async function fakeSeeder (t, { signer, cores = [], blocklistMinIntervalMs = 0, 
   }, { force: true })
   const seeder = {
     url: 'ws://127.0.0.1:' + wss.address().port + '/seeder',
+    publicKey: hex(keyPair.publicKey),
     snapshot: null,
     hiddenList: null,
+    revokedList: null,
     announced: [],
     connections: 0,
     links: [], // { handle, peer } per connection
+    // One per connection: { openedAt, closedAt, haves } (haves: the seq of
+    // each channel 3 have the member sent).
+    sessions: [],
+    pushRevoked (list) {
+      seeder.revokedList = list
+      for (const { revokedHandle } of seeder.links) if (revokedHandle) revokedHandle.announce()
+    },
     // Holds `snap` and sends it on every open link; `reject` = a key the
     // seeder drops on adoption ('rejected' broadcast, seeder.js _drop).
     push (snap, { reject = null } = {}) {
@@ -107,6 +121,9 @@ async function fakeSeeder (t, { signer, cores = [], blocklistMinIntervalMs = 0, 
     noise.on('error', () => {})
     noise.once('connect', () => {
       seeder.connections++
+      const session = { openedAt: Date.now(), closedAt: null, haves: [] }
+      seeder.sessions.push(session)
+      noise.once('close', () => { session.closedAt = Date.now() })
       Hypercore.createProtocolStream(noise)
       const handle = attachBlocklist(noise, {
         current: () => seeder.snapshot,
@@ -123,6 +140,15 @@ async function fakeSeeder (t, { signer, cores = [], blocklistMinIntervalMs = 0, 
           minIntervalMs: blocklistMinIntervalMs
         })
       }
+      const revokedHandle = revoked
+        ? attachBlocklist(noise, {
+          protocol: PROTOCOL_REVOKED_SEEDERS,
+          current: () => seeder.revokedList,
+          offer: async () => ({ adopted: false, reason: 'same' }),
+          onhave: (have) => session.haves.push(have.seq),
+          minIntervalMs: blocklistMinIntervalMs
+        })
+        : null
       for (const core of cores) core.replicate(noise)
       const peer = attachAdmission(noise, {
         role: 'seeder',
@@ -136,7 +162,7 @@ async function fakeSeeder (t, { signer, cores = [], blocklistMinIntervalMs = 0, 
           peer.send({ type: 'admitted', key: msg.key, length: held ? held.length : (peer.remoteHave.get(msg.key) || 0) })
         }
       })
-      const link = { handle, peer }
+      const link = { handle, peer, revokedHandle }
       seeder.links.push(link)
       noise.once('close', () => { seeder.links = seeder.links.filter((x) => x !== link) })
     })
@@ -844,4 +870,164 @@ test('trackPresent: a replica that starts with a hidden post held clears it befo
   await follow.ready
   t.absent(await replica.has(2), 'a follow\'s tracker clears it in its initial scan')
   t.is(follow.present(), 4)
+})
+
+// kv revokedSeeders is the browser copy of the association's revoked-seeders
+// list. It uses the signed-list wrapper, so a missing key and a value that
+// is not { v: 1, snapshot: object } both read as absent.
+test('writeRevokedSeeders then readRevokedSeeders returns the wrapper; an absent key reads as the hidden list does; an odd shape reads as absent', async (t) => {
+  const storage = memoryNodeStorage()
+  t.alike(await readRevokedSeeders(storage), await readHiddenList(storage), 'an absent key reads as the hidden list does')
+  t.is(await readRevokedSeeders(storage), null)
+
+  const list = { seq: 2, revoked: ['ab'.repeat(32)] }
+  await writeRevokedSeeders(storage, list)
+  t.alike(await readRevokedSeeders(storage), { v: 1, snapshot: list }, 'the wrapper holds the list')
+
+  for (const bad of [[], { v: 2, snapshot: {} }, { v: 1 }, { v: 1, snapshot: [] }, { v: 1, snapshot: null }, 'nope']) {
+    await storage.writeJson('revokedSeeders', bad)
+    await storage.writeJson('hiddenList', bad)
+    const got = await readRevokedSeeders(storage)
+    t.alike(got, await readHiddenList(storage), 'an odd shape is treated as the signed-list read')
+    t.is(got, null, 'an odd shape reads as absent')
+  }
+})
+
+function randomKey () {
+  return hex(crypto.keyPair().publicKey)
+}
+
+function snapshotOf (data) {
+  return data === null ? null : data.snapshot
+}
+
+test('the revoked-seeders list received on channel 3 is stored under kv revokedSeeders; a forged one is not', async (t) => {
+  t.timeout(90000)
+  const assoc = association()
+  const other = association()
+  const seeder = await fakeSeeder(t, { signer: assoc.kp })
+  const list = createRevokedSeeders({ seq: 1, revokedSeeders: [randomKey()] }, assoc.kp)
+  seeder.revokedList = list
+  const { web, storage } = await webNode(t, assoc, seeder.url)
+  let stopped = await onceRun(web)
+  t.is(stopped.reason, 'done', 'the once run waits for the list and ends')
+  t.is(stopped.result.ok, true)
+  t.alike(snapshotOf(await readRevokedSeeders(storage)), list, 'the list was stored')
+
+  // A newer seq signed by another association changes nothing, and the
+  // once run still ends (the refused list settles the goal).
+  seeder.revokedList = createRevokedSeeders({ seq: 5, revokedSeeders: [seeder.publicKey] }, other.kp)
+  stopped = await onceRun(web)
+  t.is(stopped.reason, 'done')
+  t.is(stopped.result.ok, true)
+  t.alike(snapshotOf(await readRevokedSeeders(storage)), list, 'the forged list was not stored')
+})
+
+test('a seeder with no channel 3 neither fails nor hangs a once run', async (t) => {
+  t.timeout(90000)
+  const assoc = association()
+  const seeder = await fakeSeeder(t, { signer: assoc.kp, revoked: false })
+  const { web, storage } = await webNode(t, assoc, seeder.url)
+  const stopped = await onceRun(web)
+  t.is(stopped.reason, 'done')
+  t.is(stopped.result.ok, true)
+  t.is(await readRevokedSeeders(storage), null, 'nothing stored')
+})
+
+test('a list naming the verified seeder closes its open link after the have reaches it; the reconnect is refused', async (t) => {
+  t.timeout(90000)
+  const assoc = association()
+  const seeder = await fakeSeeder(t, { signer: assoc.kp })
+  const me = await webNode(t, assoc, seeder.url, { syncOptions: { blocklistMinIntervalMs: 0 } })
+  await me.web.request('sync.start', { once: false })
+  await until(t, 'the verified link', () => seeder.announced.includes(me.key))
+  t.is(seeder.sessions.length, 1)
+
+  const list = createRevokedSeeders({ seq: 1, revokedSeeders: [seeder.publicKey] }, assoc.kp)
+  seeder.pushRevoked(list)
+  await until(t, 'the revoked link closed', () => seeder.sessions[0].closedAt !== null)
+  t.alike(snapshotOf(await readRevokedSeeders(me.storage)), list, 'the list was stored')
+  t.ok(seeder.sessions[0].haves.includes(1), 'the have of the adopted list reached the seeder before the close')
+  t.ok(warningsOf(me.web).includes('aviso: o semeador foi revogado pela associação (' + seeder.publicKey.slice(0, 8) + ')'))
+  const lines = me.web.events.filter((e) => e.name === 'sync.event').map((e) => e.data.line)
+  t.ok(lines.includes('peer seeder ' + seeder.publicKey.slice(0, 8) + ' não verificado'), 'the verdict is withdrawn')
+
+  await until(t, 'a reconnect', () => seeder.sessions.length >= 2)
+  await new Promise((resolve) => setTimeout(resolve, 300))
+  t.is(seeder.announced.filter((k) => k === me.key).length, 1, 'never announced on the refused reconnect')
+  await me.web.request('sync.stop')
+})
+
+test('a seeder refused only as revoked-seeder gets a list-only window: nothing else runs, the connect timer closes it, a newer list un-revokes it', async (t) => {
+  t.timeout(120000)
+  const assoc = association()
+  const mod = moderator(assoc.kp)
+  const target = await diary(t, certified(assoc, 'servido'))
+  const A = hex(target.key)
+  const seeder = await fakeSeeder(t, { signer: assoc.kp, cores: [target] })
+  seeder.snapshot = snapshot(mod, { seq: 1, blocked: [randomKey()] })
+  seeder.hiddenList = createHiddenList({ seq: 1, hiddenPosts: [{ author: randomKey(), seq: 1 }] }, mod.keyPair, mod.cert)
+  const revokedList = createRevokedSeeders({ seq: 1, revokedSeeders: [seeder.publicKey] }, assoc.kp)
+  seeder.revokedList = revokedList
+  const storage = memoryNodeStorage()
+  await writeRevokedSeeders(storage, revokedList)
+  const connectTimeoutMs = 4000
+  const me = await webNode(t, assoc, seeder.url, { storage, syncOptions: { connectTimeoutMs, blocklistMinIntervalMs: 0 } })
+  await me.web.request('follow.add', { key: A })
+
+  // No newer list: the window runs channel 3 only and the connect timer
+  // closes it.
+  let stopped = await onceRun(me.web, connectTimeoutMs + 2000)
+  t.is(stopped.reason, 'timeout')
+  t.is(stopped.result.ok, false)
+  t.alike(stopped.result.errors, ['sem pares'])
+  t.ok(stopped.result.errorsSoft.includes('semeador não verificado'))
+  t.alike(stopped.result.downloaded, {}, 'no diary replicated')
+  t.absent(await storage.hasCore('replica/' + A), 'nothing stored')
+  t.is(await readBlocklist(storage), null, 'no blocklist applied')
+  t.is(await readHiddenList(storage), null, 'no hidden list applied')
+  t.is(seeder.announced.length, 0, 'never announced')
+  const lines = me.web.events.filter((e) => e.name === 'sync.event').map((e) => e.data.line)
+  t.ok(lines.includes('peer seeder ' + seeder.publicKey.slice(0, 8) + ' não verificado'))
+  t.ok(seeder.sessions.length >= 2, 'the first link closed before the run ended')
+  const held = seeder.sessions[0]
+  t.ok(held.closedAt !== null && held.closedAt - held.openedAt > connectTimeoutMs / 2, 'held open until the connect timer (' + (held.closedAt - held.openedAt) + ' ms)')
+
+  // The seeder now relays a higher seq that no longer names it: adopted in
+  // the window, which closes, and the next link verifies.
+  const unrevoke = createRevokedSeeders({ seq: 2, revokedSeeders: [] }, assoc.kp)
+  seeder.revokedList = unrevoke
+  const from = seeder.sessions.length
+  stopped = await onceRun(me.web, 20000)
+  if (stopped.reason !== 'done') t.comment(JSON.stringify(stopped))
+  t.is(stopped.reason, 'done')
+  t.is(stopped.result.ok, true)
+  t.alike(snapshotOf(await readRevokedSeeders(storage)), unrevoke, 'the un-revoking list was stored')
+  const window = seeder.sessions[from]
+  t.ok(window.closedAt !== null && window.closedAt - window.openedAt < connectTimeoutMs / 2, 'the adoption closed the window inside the connect timer (' + (window.closedAt - window.openedAt) + ' ms)')
+  t.ok(window.haves.includes(2), 'the have of the adopted list reached the seeder before the close')
+  t.ok(seeder.sessions.length > from + 1, 'reconnected')
+  t.is(stopped.result.downloaded[A], 3, 'the next link verified and served the follow')
+  t.ok(seeder.announced.includes(me.key), 'announced on the verified link')
+  t.alike(snapshotOf(await readBlocklist(storage)), seeder.snapshot, 'the blocklist applies from the verified link')
+})
+
+test('a higher-seq list that still names the seeder is adopted in the list-only window, which stays open until the connect timer', async (t) => {
+  t.timeout(90000)
+  const assoc = association()
+  const seeder = await fakeSeeder(t, { signer: assoc.kp })
+  const storage = memoryNodeStorage()
+  await writeRevokedSeeders(storage, createRevokedSeeders({ seq: 1, revokedSeeders: [seeder.publicKey] }, assoc.kp))
+  const still = createRevokedSeeders({ seq: 2, revokedSeeders: [seeder.publicKey, randomKey()] }, assoc.kp)
+  seeder.revokedList = still
+  const connectTimeoutMs = 4000
+  const me = await webNode(t, assoc, seeder.url, { storage, syncOptions: { connectTimeoutMs, blocklistMinIntervalMs: 0 } })
+
+  const stopped = await onceRun(me.web, connectTimeoutMs + 2000)
+  t.is(stopped.reason, 'timeout')
+  t.alike(snapshotOf(await readRevokedSeeders(storage)), still, 'the higher seq was stored')
+  const held = seeder.sessions[0]
+  t.ok(held.haves.includes(2), 'adopted on the window')
+  t.ok(held.closedAt !== null && held.closedAt - held.openedAt > connectTimeoutMs / 2, 'held open until the connect timer (' + (held.closedAt - held.openedAt) + ' ms)')
+  t.is(seeder.announced.length, 0, 'never announced')
 })

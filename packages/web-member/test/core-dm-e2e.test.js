@@ -27,6 +27,8 @@ const { createCoreDm, seederUrlOf, scanDmKey, BAD_ORIGIN, TEXT_ONLY, DM_OFF, DM_
 const { KEY_MISMATCH, USE_PAGE_DRAFT } = require('../lib/dm')
 const { hex, seederHost, memberNode, push, png, rejection } = require('./helpers/dm-e2e')
 const { signed } = require('./helpers/page-dm')
+const { dial } = require('../lib/dm-link')
+const { createRevokedSeeders } = require('@varanda/core/lib/seeder-revocations')
 
 const AT = '2026-11-03T12:00:00.000Z'
 const RNONCE = 'r'.repeat(43)
@@ -292,6 +294,32 @@ test('core dm: close does not wait out an in-flight dm-key peek the seeder canno
   const took = Date.now() - started
   t.ok(took < 5000, 'the peek ended ' + took + ' ms after close, well under closeDrainMs')
   t.is(err && err.message, NO_SEEDER, 'the peek answers unknown')
+})
+
+test('core dm: revoked-seeders.json in the data dir naming the seeder refuses the peek link', async (t) => {
+  t.timeout(TEST_TIMEOUT_MS)
+  const { bootstrap } = await testnet(t)
+  const kp = generateAssociationKeyPair()
+  const assoc = { kp, hex: hex(kp.publicKey) }
+  const host = await seederHost(t, bootstrap, assoc)
+  const accountOrigin = 'http://' + new URL(host.url).host
+  const probe = await dial({ seederUrl: host.url, createSocket: socketTo, association: assoc.hex, deadlineMs: 10000, attach: noop })
+  const seederKey = hex(probe.noise.remotePublicKey)
+  probe.noise.destroy()
+  // A diary the seeder serves with no dm-key: a complete scan answers none.
+  const O = await memberNode(t, assoc, host, { enable: false })
+  await push(t, O, host)
+  const lookup = (dataDir) => {
+    const dm = createCoreDm({ dataDir, association: assoc.hex, accountOrigin, createSocket: socketTo, ops: lookupOps('ef'.repeat(32)) })
+    t.teardown(() => dm.close(), { force: true })
+    return dm.handlers['dm.lookup']({ member: O.key })
+  }
+  t.alike(await lookup(tmpDir(t, 'varanda-core-dm-rv-')), { box: null, gen: null }, 'control: no list, the seeder is read')
+  // No revokedSeeders option anywhere: core-dm reads the file itself.
+  const dataDir = tmpDir(t, 'varanda-core-dm-rv-')
+  coreStore.writeRevokedSeeders(dataDir, createRevokedSeeders({ seq: 1, revokedSeeders: [seederKey] }, kp))
+  const refused = await rejection(lookup(dataDir))
+  t.is(refused && refused.message, NO_SEEDER, 'a revoked seeder is never read: unknown, not none')
 })
 
 test('core dm: a dm call queued while suspended refuses after close, never entering the engine', async (t) => {

@@ -226,8 +226,9 @@ function createPageFeeder ({ storage, association, seederUrl, createSocket, fetc
 
   // The link of ./peek.js openLink: resolves once the seeder's hello
   // verified and its inventory arrived; rejects Error(NO_SEEDER), or
-  // UsageError(SEEDER_BUSY) on a 1013 close.
-  function openLink (run) {
+  // UsageError(SEEDER_BUSY) on a 1013 close. revokedSeeders: the Set of
+  // this read's moderation read.
+  function openLink (run, revokedSeeders) {
     return new Promise((resolve, reject) => {
       let socket
       try {
@@ -279,9 +280,12 @@ function createPageFeeder ({ storage, association, seederUrl, createSocket, fetc
             have: [],
             onmessage: (msg, peer) => {
               if (msg.type !== 'hello') return
+              // A short read under a deadline: the certificate's expiry and
+              // the stored revoked-seeders list are checked at this hello
+              // only, with no re-check timer and no channel 3.
               link.verified = msg.role === 'seeder' &&
                 peer.peerKey !== null &&
-                seederCertForKey(peer.remoteCert, peer.peerKey, association).ok
+                seederCertForKey(peer.remoteCert, peer.peerKey, association, { revokedSeeders }).ok
               if (!link.verified) {
                 warn('aviso: o endereço configurado não respondeu como um semeador verificado (' + key8(peer.peerKey) + ')')
                 finish(new Error(NO_SEEDER))
@@ -511,7 +515,7 @@ function createPageFeeder ({ storage, association, seederUrl, createSocket, fetc
     run.deadline = Date.now() + L.deadlineMs
     const mod = await readerModeration(storage, association)
     checkAborted(run)
-    await openLink(run)
+    await openLink(run, mod.revokedSeeders)
     checkAborted(run)
     const logs = []
     let incomplete = false

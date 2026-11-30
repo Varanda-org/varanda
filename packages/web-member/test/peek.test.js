@@ -24,6 +24,7 @@ const { createCert, createSeederCert, createModeratorCert, createIssuerCert, cre
 const { memberCertRecord, profileRecord, profileRecords, postRecord, postThumbsRecord, postAltRecord, likeRecord, repostRecord, deleteRecord } = require('@varanda/core/lib/records')
 const { attachAdmission } = require('@varanda/core/lib/admission')
 const { createSnapshot } = require('@varanda/core/lib/blocklist')
+const { createRevokedSeeders } = require('@varanda/core/lib/seeder-revocations')
 const { PEEK_MAX_ROUNDS } = require('@varanda/core/lib/peek')
 const { createBrowserNode } = require('../lib/node')
 const { createMember } = require('../lib/member')
@@ -31,12 +32,13 @@ const { connectSeeder } = require('../lib/seeder-link')
 const { memoryNodeStorage } = require('../lib/node-storage')
 const { memoryStorage } = require('../lib/storage')
 const { wsStream } = require('../lib/ws-stream')
-const { writeBlocklist, writeFollows, replicaExists } = require('../lib/node-store')
+const { writeBlocklist, writeFollows, writeRevokedSeeders, replicaExists } = require('../lib/node-store')
 const { PEEK_CORE_PAGE_SIZE, createPeeker } = require('../lib/peek')
 
 const NO_SEEDER = 'sem conexão com o semeador'
 const BUSY = 'espiadinha já em andamento'
 const HOUR = 3600000
+const DAY = 24 * HOUR
 
 function hex (buf) {
   return b4a.toString(buf, 'hex')
@@ -95,9 +97,10 @@ function author (assoc, name, ats) {
 // while its have entry goes out at once (a slow diary). `uploads` records
 // every block served ({ connection, key, seq }) and `announced` the
 // connections that sent an announce (the sync link; a peek link never does).
-async function fakeSeeder (t, { signer, cores = [], lengthOf = (core) => core.length, ghosts = [], coresOf = () => cores, delayOf = () => 0 }) {
+// certOpts: extra createSeederCert fields ({ date, expires } signs a v2).
+async function fakeSeeder (t, { signer, cores = [], lengthOf = (core) => core.length, ghosts = [], coresOf = () => cores, delayOf = () => 0, certOpts = {} }) {
   const keyPair = crypto.keyPair()
-  const cert = createSeederCert({ seeder: hex(keyPair.publicKey) }, signer)
+  const cert = createSeederCert({ seeder: hex(keyPair.publicKey), ...certOpts }, signer)
   const wss = new WebSocketServer({ host: '127.0.0.1', port: 0 })
   await new Promise((resolve) => wss.once('listening', resolve))
   const seeder = {
@@ -451,6 +454,55 @@ test('(4) no seeder, or an endpoint that is not a verified seeder', async (t) =>
   t.is(D.peers.length, 0)
   t.ok(warningsOf(web).some((l) => l.startsWith('aviso: o endereço configurado não respondeu como um semeador verificado')), 'warned')
   t.alike(internal, [])
+})
+
+test('revoked seeders: the stored association-signed list refuses the seeder at the next hello; no list or a foreign one changes nothing', async (t) => {
+  t.timeout(90000)
+  const assoc = association()
+  const other = association()
+  const now = Date.now()
+  const A = await diary(t, author(assoc, 'A', [now - 1000]))
+  const seeder = await fakeSeeder(t, { signer: assoc.kp, cores: [A] })
+  const { web, storage, internal } = await webNode(t, assoc, seeder.url)
+  const refused = (l) => l.startsWith('aviso: o endereço configurado não respondeu como um semeador verificado')
+
+  const plain = await web.request('peek.read', {})
+  t.alike(plain.items.map((i) => i.author), [hex(A.key)], 'no list stored: the v1 seeder is accepted')
+
+  await writeRevokedSeeders(storage, createRevokedSeeders({ seq: 1, revokedSeeders: [seeder.publicKey] }, other.kp))
+  const foreign = await web.request('peek.read', {})
+  t.alike(foreign.items.map((i) => i.author), [hex(A.key)], 'a list signed by another key is ignored')
+  t.absent(warningsOf(web).some(refused), 'no refusal yet')
+
+  await writeRevokedSeeders(storage, createRevokedSeeders({ seq: 2, revokedSeeders: [seeder.publicKey] }, assoc.kp))
+  const connections = seeder.connections
+  const err = await errorOf(web.request('peek.read', {}))
+  t.is(err && err.code, 'USAGE')
+  t.is(err && err.message, NO_SEEDER, 'the revoked seeder is refused')
+  t.is(seeder.connections, connections + 1, 'it was dialled once')
+  t.ok(warningsOf(web).some(refused), 'warned')
+  t.alike(internal, [])
+})
+
+test('an expired v2 seeder certificate is refused at the hello; an unexpired one is accepted', async (t) => {
+  t.timeout(90000)
+  const assoc = association()
+  const now = Date.now()
+  const A = await diary(t, author(assoc, 'A', [now - 1000]))
+
+  const expired = await fakeSeeder(t, { signer: assoc.kp, cores: [A], certOpts: { date: iso(now - 10 * DAY), expires: iso(now - DAY) } })
+  const late = await webNode(t, assoc, expired.url)
+  const err = await errorOf(late.web.request('peek.read', {}))
+  t.is(err && err.code, 'USAGE')
+  t.is(err && err.message, NO_SEEDER, 'expired: refused')
+  t.is(expired.connections, 1)
+  t.alike(late.internal, [])
+
+  const valid = await fakeSeeder(t, { signer: assoc.kp, cores: [A], certOpts: { date: iso(now - DAY), expires: iso(now + 30 * DAY) } })
+  const fresh = await webNode(t, assoc, valid.url)
+  const page = await fresh.web.request('peek.read', {})
+  t.alike(page.items.map((i) => i.author), [hex(A.key)], 'unexpired v2: accepted')
+  t.alike(fresh.internal, [])
 })
 
 test('(5) a running continuous sync is not preempted and nothing is stored', async (t) => {

@@ -33,13 +33,20 @@
 // The link: an ephemeral Noise key per connection (never the diary key); no
 // core is replicated before the seeder's hello verified (role 'seeder' and
 // seederCertForKey on its Noise key, as lib/sync.js and ./seeder-link.js
-// do); an endpoint that fails that check is dropped. Nothing here logs or
-// returns the seeder URL. Whenever the own diary is announced on a link
-// whose verified seeder opened admission with CAP_PEER_PROOF, the link also
-// sends one `prove` (@varanda/core lib/peer-proof.js, issue #32): the diary
-// key's signature over this link's Noise public key, made by `signProof`
-// (the session's in-memory key pair). A locked identity sends none; the
-// next link proves. A `prove` received here is ignored.
+// do); an endpoint that fails that check is dropped. The check also applies
+// the certificate's expiry (seederNow) and the association's revoked seeder
+// keys (kv revokedSeeders, 'varanda/blocklist/3'), and runs again on the
+// verified link every seederRecheckMs and on each list adoption: a lapse
+// closes the link and the reconnect is judged by its own hello. A seeder
+// refused only as 'revoked-seeder' keeps a list-only window: channel 3
+// alone runs until the connect timer closes the link, so a newer list it
+// relays can un-revoke it. Nothing here logs or returns the seeder URL.
+// Whenever the own diary is announced on a link whose verified seeder
+// opened admission with CAP_PEER_PROOF, the link also sends one `prove`
+// (@varanda/core lib/peer-proof.js, issue #32): the diary key's signature
+// over this link's Noise public key, made by `signProof` (the session's
+// in-memory key pair). A locked identity sends none; the next link proves.
+// A `prove` received here is ignored.
 //
 // The own diary is opened read-only here (no key pair: ./node-store.js) and
 // DOWNLOADED from the verified seeder as a replica is, so a device that
@@ -351,10 +358,11 @@ const { pickAlt, postAltOf } = require('@varanda/core/lib/post-alt')
 const { postThumbsOf } = require('@varanda/core/lib/feed')
 const { decodeBlock, genesisReason, validateRecord, validRecordCopy, MAX_LOG_BLOCKS, MAX_LOG_BYTES } = require('@varanda/core/lib/records')
 const { warmBlock0 } = require('./warm-sigs')
-const { certForKey, seederCertForKey, verifyUsernameRecord } = require('@varanda/core/lib/cert')
+const { certForKey, seederCertForKey, verifyUsernameRecord, SEEDER_RECHECK_MS } = require('@varanda/core/lib/cert')
 const { attachAdmission, MAX_INVENTORY, CAP_PEER_PROOF, CAP_HEADER_STUBS } = require('@varanda/core/lib/admission')
 const { createBlocklistState, verifyHiddenList, compareSnapshots, parseHiddenRef } = require('@varanda/core/lib/blocklist')
-const { attachBlocklist, PROTOCOL_HIDDEN } = require('@varanda/core/lib/blocklist-net')
+const { attachBlocklist, PROTOCOL_HIDDEN, PROTOCOL_REVOKED_SEEDERS } = require('@varanda/core/lib/blocklist-net')
+const { createRevokedSeedersState, verifyRevokedSeeders, compareRevokedSeeders } = require('@varanda/core/lib/seeder-revocations')
 const { attachGroups, GROUPS_LIMIT_MAX } = require('@varanda/core/lib/groups-net')
 const { validateGroupHeader, validateWriterHeader, validateGroupRecord, groupJoinHistory, groupConfirmHistory, groupCutHistory, groupJoins, buildCommunity, diaryGroupKeys, diaryWriterCut, diaryWalkRecords, walkRecordsCut, slotWalk, MAX_GROUP_WRITERS, MAX_GROUP_WRITERS_PER_DIARY, MAX_FROZEN_WRITERS_PER_DIARY, MAX_WRITER_RELEASES_PER_DIARY, MAX_GROUPS_PER_COMMUNITY } = require('@varanda/core/lib/group')
 const {
@@ -1620,6 +1628,10 @@ async function syncRun ({
   groupsChangedMs = GROUPS_CHANGED_MS,
   socketCloseMs = SOCKET_CLOSE_MS,
   blocklistMinIntervalMs, // test-only: blocklist-net.js minIntervalMs
+  // The clock the seeder certificate's expiry is judged by, and how often
+  // the verified link's certificate is checked again (expiry, revocation).
+  seederNow = Date.now,
+  seederRecheckMs = SEEDER_RECHECK_MS,
   newestBlocks = NEWEST_BLOCKS, // followed diaries: trackPresent `newest`
   tailBlocks = TAIL_MAX, // followed diaries: trackPresent `tailMax`
   headStallMs = HEAD_STALL_MS,
@@ -1680,12 +1692,34 @@ async function syncRun ({
     },
     saveHidden: (list) => store.writeHiddenList(storage, list)
   })
+  // The association's revoked seeder keys (kv revokedSeeders): a seeder
+  // named there never verifies. An absent list revokes nothing; a storage
+  // failure refuses the run, as for the blocklist.
+  const seederRevocations = createRevokedSeedersState({
+    association,
+    load: async () => {
+      const data = await store.readRevokedSeeders(storage)
+      if (data === null) return null
+      if (!verifyRevokedSeeders(data.snapshot, association).ok) {
+        log('aviso: lista de semeadores revogados inválida ignorada')
+        return null
+      }
+      return data.snapshot
+    },
+    save: (list) => store.writeRevokedSeeders(storage, list)
+  })
   startup.step('lista de bloqueio')
   try {
     await blocklist.ready()
   } catch {
     log('erro: falha ao ler a lista de bloqueio')
     throw new Error('falha ao ler a lista de bloqueio')
+  }
+  try {
+    await seederRevocations.ready()
+  } catch {
+    log('erro: falha ao ler a lista de semeadores revogados')
+    throw new Error('falha ao ler a lista de semeadores revogados')
   }
   // Every diary session of this storage, the run's and the reads' (./
   // node-store.js openDiary, openReplica), passes the holes of the posts
@@ -1702,6 +1736,7 @@ async function syncRun ({
   let lastOwnSynced = -1 // length last reported as own-synced on this link
   let lastOwnBehind = null // 'length/theirs' last reported as own-behind
   let deadlineTimer = null
+  let seederRecheckTimer = null
   let ending = false // finish() started: no new work, waiting for purges
   let ended = false // result built
   let deadlineHit = false
@@ -1873,6 +1908,48 @@ async function syncRun ({
     return link !== null && link.verified && link.peer !== null ? link : null
   }
 
+  // What a seeder certificate is judged by: the run's clock and the live
+  // revoked set (one Set, updated in place on each adoption).
+  function seederCertOpts () {
+    return { now: seederNow(), revokedSeeders: seederRevocations.revoked() }
+  }
+
+  // The verified link's certificate, judged again (expiry, revocation). A
+  // lapse withdraws at once (peeks included): the link closes one tick
+  // later, so the have of an adoption that caused it reaches the seeder
+  // first, and the reconnect is judged by its own hello. The close is
+  // scheduled before the lapse is reported, so a throwing log cannot keep
+  // the link open.
+  function recheckLink () {
+    if (ending) return
+    const l = seederLink()
+    if (l === null) return
+    const verdict = seederCertForKey(l.seederCert, l.seederKey, association, seederCertOpts())
+    if (verdict.ok) return
+    l.verified = false
+    withdrawPeek(l)
+    later(() => l.noise.destroy(), 0)
+    emit({ event: 'peer', role: l.peer.remoteRole, peerKey: l.seederKey, verified: false })
+    softError('semeador não verificado')
+    log(verdict.reason === 'revoked-seeder'
+      ? 'aviso: o semeador foi revogado pela associação (' + key8(l.seederKey) + ')'
+      : 'aviso: o certificado do semeador venceu (' + key8(l.seederKey) + ')')
+  }
+
+  // Re-armed before the check, and a throw in it stays here: the chain
+  // outlives any one check while the run is live, or a later lapse would
+  // never be seen.
+  function armSeederRecheck () {
+    seederRecheckTimer = later(() => {
+      seederRecheckTimer = null
+      if (ending) return
+      armSeederRecheck()
+      try {
+        recheckLink()
+      } catch {}
+    }, seederRecheckMs)
+  }
+
   // Length the verified seeder advertises for key (undefined when it does not).
   function theirs (key) {
     const l = seederLink()
@@ -1931,8 +2008,15 @@ async function syncRun ({
       timer: null,
       // The moderation channels on this link (moderationLists): the
       // snapshot on 'varanda/blocklist/1', the hidden posts on
-      // 'varanda/blocklist/2'.
+      // 'varanda/blocklist/2', the revoked seeders on 'varanda/blocklist/3'.
       lists: moderationLists(),
+      // The seeder's certificate and Noise key as its hello carried them,
+      // judged again by recheckLink.
+      seederCert: null,
+      seederKey: null,
+      // The hello was refused only as 'revoked-seeder': channel 3 alone runs
+      // until the connect timer closes the link (the list-only window).
+      listOnly: false,
       groups: null, // the 'varanda/groups/1' member handle on this link
       groupsUnsupported: false, // the seeder does not speak it
       groupsBroken: false, // the channel failed for good: no more pages on this link
@@ -1944,13 +2028,21 @@ async function syncRun ({
       pageTimer: null,
       verifiedGate: null, // resolves at onVerified, rejects on an unverified close
       passVerified: noop,
-      failVerified: noop
+      failVerified: noop,
+      listGate: null, // channel 3: verifiedGate, or the list-only window opening
+      passList: noop,
+      failList: noop
     }
     l.verifiedGate = new Promise((resolve, reject) => {
       l.passVerified = resolve
       l.failVerified = reject
     })
     l.verifiedGate.catch(noop)
+    l.listGate = new Promise((resolve, reject) => {
+      l.passList = resolve
+      l.failList = reject
+    })
+    l.listGate.catch(noop)
     link = l
     l.timer = later(() => {
       l.timer = null
@@ -2039,6 +2131,7 @@ async function syncRun ({
     l.pageTimer = null
     // A link that closes unverified never adopts what it sent.
     l.failVerified(new Error('link fechado'))
+    l.failList(new Error('link fechado'))
     withdrawPeek(l)
     // Quarantine fetches and peeks on this link end now (their get() rejects).
     for (const q of l.quarantine) q.close().catch(noop)
@@ -2100,6 +2193,7 @@ async function syncRun ({
     // Snapshots held since the channel opened may now be offered, and our
     // have goes out again so the seeder sends anything newer (C2).
     l.passVerified()
+    l.passList()
     for (const ml of l.lists) if (ml.handle !== null) ml.handle.announce()
     if (l.groupsUnsupported) reportOwnGroups(l, null)
     pageGroups(l)
@@ -2154,14 +2248,29 @@ async function syncRun ({
     if (ending || link !== l) return
     switch (msg.type) {
       case 'hello': {
-        l.verified = msg.role === 'seeder' &&
-          peer.peerKey !== null &&
-          seederCertForKey(peer.remoteCert, peer.peerKey, association).ok
+        const verdict = msg.role === 'seeder' && peer.peerKey !== null
+          ? seederCertForKey(peer.remoteCert, peer.peerKey, association, seederCertOpts())
+          : null
+        if (verdict !== null) {
+          l.seederCert = peer.remoteCert
+          l.seederKey = peer.peerKey
+        }
+        l.verified = verdict !== null && verdict.ok
         emit({ event: 'peer', role: peer.remoteRole, peerKey: peer.peerKey, verified: l.verified })
         if (!l.verified) {
           // Only a verified seeder may hold our diary or serve a follow.
           softError('semeador não verificado')
           log('aviso: o endereço configurado não respondeu como um semeador verificado (' + key8(peer.peerKey) + ')')
+          if (verdict !== null && verdict.reason === 'revoked-seeder') {
+            // A certificate the association really signed for this key: it
+            // may carry the list that un-revokes it, so only channel 3 runs,
+            // and the connect timer still closes the link.
+            l.listOnly = true
+            l.passList()
+            const ml = l.lists.find((x) => x.listOnly)
+            if (ml.handle !== null) ml.handle.announce()
+            return
+          }
           l.noise.destroy()
           return
         }
@@ -2360,9 +2469,9 @@ async function syncRun ({
     if (cert && !ownRefused() && seederLink() !== null && !seederHolds()) {
       unmet.push(ownHex + ':' + diary.length + '/' + (theirs(ownHex) || 0))
     }
-    // G3: the verified seeder's snapshot and hidden-posts list are known and
-    // not newer than ours (or one it sent was refused), or it does not
-    // speak that channel.
+    // G3: the verified seeder's snapshot, hidden-posts list and revoked
+    // seeders are known and not newer than ours (or one it sent was refused),
+    // or it does not speak that channel.
     if (l !== null) for (const ml of l.lists) if (!listSettled(ml)) unmet.push(ml.goal)
     // Groups (see the header): own pushes only for a once run, the settled
     // report counts them with the media.
@@ -2428,6 +2537,8 @@ async function syncRun ({
     flushGroupsChanged()
     ending = true
     stopNow()
+    clearLater(seederRecheckTimer)
+    seederRecheckTimer = null
     if (link !== null) withdrawPeek(link)
     discardRegate()
     discardGroupRegate()
@@ -3409,15 +3520,18 @@ async function syncRun ({
     return false
   }
 
-  // One link's moderation channels, the same rules on both: the snapshot
-  // (channel 1) and the hidden-posts list (channel 2). Per channel: its
-  // handle, whether the seeder does not speak it (pre-B2 for the snapshot,
-  // older for the hidden posts), the offers from this link in flight and the
-  // ordering key of the newest offer from this link that resolved.
+  // One link's moderation channels, the same rules on all: the snapshot
+  // (channel 1), the hidden-posts list (channel 2) and the revoked seeders
+  // (channel 3, ordered by seq alone). Per channel: its handle, whether the
+  // seeder does not speak it (pre-B2 for the snapshot, older for the others),
+  // the offers from this link in flight and the ordering key of the newest
+  // offer from this link that resolved.
   function moderationLists () {
     return [
-      { protocol: undefined, goal: 'blocklist', current: blocklist.current, offer: blocklist.offer, adopted: onAdopted, failed: 'aviso: falha ao gravar a lista de bloqueio', handle: null, unsupported: false, offers: 0, offeredHave: null },
-      { protocol: PROTOCOL_HIDDEN, goal: 'hidden-posts', current: blocklist.currentHidden, offer: blocklist.offerHidden, adopted: onHiddenAdopted, failed: 'aviso: falha ao gravar a lista de publicações ocultas', handle: null, unsupported: false, offers: 0, offeredHave: null }
+      { protocol: undefined, goal: 'blocklist', current: blocklist.current, offer: blocklist.offer, adopted: onAdopted, compare: compareSnapshots, listOnly: false, failed: 'aviso: falha ao gravar a lista de bloqueio', handle: null, unsupported: false, offers: 0, offeredHave: null },
+      { protocol: PROTOCOL_HIDDEN, goal: 'hidden-posts', current: blocklist.currentHidden, offer: blocklist.offerHidden, adopted: onHiddenAdopted, compare: compareSnapshots, listOnly: false, failed: 'aviso: falha ao gravar a lista de publicações ocultas', handle: null, unsupported: false, offers: 0, offeredHave: null },
+      // listOnly: also offered in the list-only window (listGate).
+      { protocol: PROTOCOL_REVOKED_SEEDERS, goal: 'revoked-seeders', current: seederRevocations.current, offer: seederRevocations.offer, adopted: onSeedersAdopted, compare: compareRevokedSeeders, listOnly: true, failed: 'aviso: falha ao gravar a lista de semeadores revogados', handle: null, unsupported: false, offers: 0, offeredHave: null }
     ]
   }
 
@@ -3427,7 +3541,7 @@ async function syncRun ({
         protocol: ml.protocol,
         current: ml.current,
         offer: (doc) => offerFromLink(l, ml, doc),
-        compare: compareSnapshots,
+        compare: ml.compare,
         ...(blocklistMinIntervalMs === undefined ? {} : { minIntervalMs: blocklistMinIntervalMs }),
         onhave: () => evaluate(),
         log: (ev) => {
@@ -3447,19 +3561,24 @@ async function syncRun ({
     if (ml.handle === null || ml.offers > 0) return false
     const remote = ml.handle.remoteHave
     if (remote === null) return false
-    if (compareSnapshots(ml.current(), remote) >= 0) return true
+    if (ml.compare(ml.current(), remote) >= 0) return true
     // The seeder's newest was offered and refused (forged, stale): nothing
     // newer to wait for from this link.
-    return ml.offeredHave !== null && compareSnapshots(ml.offeredHave, remote) >= 0
+    return ml.offeredHave !== null && ml.compare(ml.offeredHave, remote) >= 0
   }
 
   // Lists from the link wait for the hello to verify: an endpoint that is
-  // not a certified seeder never changes what this node enforces. A
-  // rejection is a local failure to blocklist-net.js (it retries while the
-  // connection lives), never a bad message from the peer.
+  // not a certified seeder never changes what this node enforces. The
+  // revoked-seeders list also passes in the list-only window: it is signed
+  // by the association itself, whoever relays it. A rejection is a local
+  // failure to blocklist-net.js (it retries while the connection lives),
+  // never a bad message from the peer.
   async function offerFromLink (l, ml, doc) {
-    await l.verifiedGate
+    await (ml.listOnly ? l.listGate : l.verifiedGate)
     if (ending || link !== l) throw new Error('fora da sincronização')
+    // A gate passed earlier does not hold a link whose verdict was withdrawn
+    // since (a lapse in the same tick): only channel 3 in a list-only window.
+    if (!l.verified && !(ml.listOnly && l.listOnly)) throw new Error('semeador não verificado')
     ml.offers++
     // The save and the enforcement of what it adopted are ONE tracked unit:
     // a list saved while the run is ending (timeout, cancel) is still
@@ -3474,7 +3593,7 @@ async function syncRun ({
         error = err
         return
       }
-      if (r.adopted) ml.adopted(r)
+      if (r.adopted) ml.adopted(r, l)
     })()
     track(unit, noop, noop)
     await unit
@@ -3486,8 +3605,8 @@ async function syncRun ({
     }
     // Settles G3 only for what this offer covered: a newer list the seeder
     // advertises later keeps the run open until it is offered too.
-    const offered = { moderatorDate: doc && doc.moderatorDate, seq: doc && doc.seq }
-    if (ml.offeredHave === null || compareSnapshots(offered, ml.offeredHave) > 0) {
+    const offered = { moderatorDate: doc && (ml.protocol === PROTOCOL_REVOKED_SEEDERS ? doc.date : doc.moderatorDate), seq: doc && doc.seq }
+    if (ml.offeredHave === null || ml.compare(offered, ml.offeredHave) > 0) {
       ml.offeredHave = offered
     }
     evaluate()
@@ -3505,6 +3624,15 @@ async function syncRun ({
       sweepRevoked()
       track(sweepRevokedGroups(), noop, noop)
     }
+  }
+
+  // A revoked-seeders list was adopted (and saved) from link l. The current
+  // link is judged again; a list-only link the list no longer revokes closes
+  // (one tick later, after the have) so the reconnect verifies.
+  function onSeedersAdopted (r, l) {
+    recheckLink()
+    if (ending || !l.listOnly || link !== l) return
+    if (!seederRevocations.revoked().has(l.seederKey)) later(() => l.noise.destroy(), 0)
   }
 
   // A hidden-posts list was adopted (and saved): the diaries it touches
@@ -6703,6 +6831,7 @@ async function syncRun ({
       lendSettled = true
       settledDone(true)
       startup.step('conexão')
+      armSeederRecheck()
       connect()
     }
 

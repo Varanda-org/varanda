@@ -7,6 +7,8 @@ const fs = require('node:fs')
 const http = require('node:http')
 const path = require('node:path')
 const b4a = require('b4a')
+const Hypercore = require('hypercore')
+const NoiseSecretStream = require('@hyperswarm/secret-stream')
 const crypto = require('hypercore-crypto')
 const { WebSocketServer, WebSocket, createWebSocketStream } = require('ws')
 const { testnet, tmpDir, localSwarmOptions } = require('./helpers/net')
@@ -15,12 +17,15 @@ const { Seeder } = require('@varanda/core/lib/seeder')
 const { createCert, createSeederCert, createIssuerCert, createIssuedCert, createModeratorCert, generateAssociationKeyPair } = require('@varanda/core/lib/cert')
 const { postRecord, deleteRecord, profileRecord } = require('@varanda/core/lib/records')
 const { createSnapshot } = require('@varanda/core/lib/blocklist')
+const { createRevokedSeeders } = require('@varanda/core/lib/seeder-revocations')
+const { attachAdmission } = require('@varanda/core/lib/admission')
 const { signRoster, signMoved, signClose, issuerCountersign } = require('@varanda/core/lib/page')
 const { createMember } = require('../lib/member')
 const { memoryStorage } = require('../lib/storage')
 const { connectSeeder } = require('../lib/seeder-link')
 const { createBrowserNode } = require('../lib/node')
 const { memoryNodeStorage } = require('../lib/node-storage')
+const { wsStream } = require('../lib/ws-stream')
 const store = require('../lib/node-store')
 
 const AT = '2026-11-03T12:00:00.000Z'
@@ -350,9 +355,9 @@ async function closedPage (t, { assoc, stack, leaked }) {
   })
 }
 
-function pageFeedNode (t, assoc, stack) {
+function pageFeedNode (t, assoc, stack, storage = memoryNodeStorage()) {
   const node = createBrowserNode({
-    storage: memoryNodeStorage(),
+    storage,
     association: assoc.hex,
     seederUrl: stack.url,
     createSocket: (u) => {
@@ -535,4 +540,76 @@ test('page.feed: a leaked key deleting the roster and the close cannot lift the 
   t.absent(r.items.some((i) => /vazado/.test(i.text)), 'nothing after the close shows')
   t.is(r.incomplete, false, 'the pointed close verified')
   t.alike(stack.requests, [P.key])
+})
+
+// A seeder stand-in: role 'seeder' with a certificate of the given fields,
+// an empty inventory, serving nothing.
+async function bareSeeder (t, signer, certOpts) {
+  const keyPair = crypto.keyPair()
+  const cert = createSeederCert({ seeder: hex(keyPair.publicKey), ...certOpts }, signer)
+  const wss = new WebSocketServer({ host: '127.0.0.1', port: 0 })
+  await new Promise((resolve) => wss.once('listening', resolve))
+  t.teardown(() => {
+    for (const s of wss.clients) s.terminate()
+    return new Promise((resolve) => wss.close(() => resolve()))
+  }, { force: true })
+  wss.on('connection', (ws) => {
+    const noise = new NoiseSecretStream(false, wsStream(ws), { keyPair })
+    noise.on('error', () => {})
+    noise.once('connect', () => {
+      Hypercore.createProtocolStream(noise)
+      attachAdmission(noise, { role: 'seeder', cert, have: [] })
+    })
+  })
+  return { url: 'ws://127.0.0.1:' + wss.address().port + '/seeder' }
+}
+
+test('page.feed: the stored association-signed revoked-seeders list refuses the seeder at the next hello; no list or a foreign one changes nothing', async (t) => {
+  t.timeout(120000)
+  const { bootstrap } = await testnet(t)
+  const kp = generateAssociationKeyPair()
+  const assoc = { kp, hex: hex(kp.publicKey) }
+  const other = generateAssociationKeyPair()
+  const stack = await seederStack(t, bootstrap, assoc)
+  const A = await served(t, { assoc, stack, records: [postRecord({ text: 'a1', at: iso(1) })] })
+  const storage = memoryNodeStorage()
+  const node = pageFeedNode(t, assoc, stack, storage)
+  await node.setKeyPair(crypto.keyPair())
+  const web = await connectClient(node, { timeoutMs: 60000 })
+  const page = hex(crypto.keyPair().publicKey)
+  const read = () => web.request('page.feed', { page, keys: [A.key], limit: FEED_LIMIT_MAX })
+
+  t.alike((await read()).items.map((i) => i.text), ['a1'], 'no list stored: the v1 seeder is accepted')
+
+  await store.writeRevokedSeeders(storage, createRevokedSeeders({ seq: 1, revokedSeeders: [stack.publicKey] }, other))
+  t.alike((await read()).items.map((i) => i.text), ['a1'], 'a list signed by another key is ignored')
+
+  await store.writeRevokedSeeders(storage, createRevokedSeeders({ seq: 2, revokedSeeders: [stack.publicKey] }, assoc.kp))
+  const err = await errorOf(read())
+  t.alike([err && err.code, err && err.message], ['USAGE', 'sem conexão com o semeador'], 'the revoked seeder is refused')
+})
+
+test('page.feed: an expired v2 seeder certificate is refused at the hello; an unexpired one is accepted', async (t) => {
+  t.timeout(60000)
+  const kp = generateAssociationKeyPair()
+  const assoc = { kp, hex: hex(kp.publicKey) }
+  const now = Date.now()
+  const day = 24 * 3600000
+  const page = hex(crypto.keyPair().publicKey)
+  const keys = [hex(crypto.keyPair().publicKey)]
+
+  const expired = await bareSeeder(t, assoc.kp, { date: new Date(now - 10 * day).toISOString(), expires: new Date(now - day).toISOString() })
+  const late = pageFeedNode(t, assoc, expired)
+  await late.setKeyPair(crypto.keyPair())
+  const lateWeb = await connectClient(late, { timeoutMs: 60000 })
+  const err = await errorOf(lateWeb.request('page.feed', { page, keys, limit: 5 }))
+  t.alike([err && err.code, err && err.message], ['USAGE', 'sem conexão com o semeador'], 'expired: refused')
+
+  const valid = await bareSeeder(t, assoc.kp, { date: new Date(now - day).toISOString(), expires: new Date(now + 30 * day).toISOString() })
+  const fresh = pageFeedNode(t, assoc, valid)
+  await fresh.setKeyPair(crypto.keyPair())
+  const freshWeb = await connectClient(fresh, { timeoutMs: 60000 })
+  const r = await freshWeb.request('page.feed', { page, keys, limit: 5 })
+  t.alike(r.items, [], 'unexpired v2: accepted')
+  t.is(r.incomplete, true, 'the key it does not serve')
 })

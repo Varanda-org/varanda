@@ -18,13 +18,19 @@
 // Right after the announce, a seeder that opened admission with
 // CAP_PEER_PROOF gets one `prove` (@varanda/core lib/peer-proof.js): the
 // diary key's signature over this link's own Noise public key.
+// The hello is checked with revokedSeeders and the certificate's expiry
+// (seederCertNow). Unlike the short DM-family dials, this link has no
+// lifetime deadline (the admission timer stops at admission), so while it
+// is open a timer re-runs seederCertForKey on the certificate and key taken
+// at the hello every seederCertCheckMs and closes the link once it no longer
+// passes: a seeder revoked or expired later is dropped, never re-admitted.
 const Hypercore = require('hypercore')
 const NoiseSecretStream = require('@hyperswarm/secret-stream')
 const crypto = require('hypercore-crypto')
 const b4a = require('b4a')
 const { attachAdmission, CAP_PEER_PROOF } = require('@varanda/core/lib/admission')
 const { signPeerProof } = require('@varanda/core/lib/peer-proof')
-const { seederCertForKey } = require('@varanda/core/lib/cert')
+const { seederCertForKey, SEEDER_RECHECK_MS } = require('@varanda/core/lib/cert')
 const { guardedWsStream } = require('./ws-stream')
 
 function noop () {}
@@ -33,7 +39,22 @@ function hex (buf) {
   return b4a.toString(buf, 'hex')
 }
 
-function connectSeeder ({ member, socket, association, seederPublicKey = null, onEvent = noop, timeoutMs = 20000, admitTimeoutMs = timeoutMs }) {
+// Why a re-check withdrew the verdict, in the words the caller's error shows.
+const LAPSED = {
+  'revoked-seeder': 'semeador revogado',
+  expired: 'certificado do semeador vencido'
+}
+
+function later (fn, ms) {
+  const timer = setTimeout(fn, ms)
+  if (timer.unref) timer.unref()
+  return timer
+}
+
+// revokedSeeders: a Set or a zero-argument function returning one
+// synchronously, read at the hello and at every re-check (a getter sees
+// lists adopted later); a getter that returns anything else fails the check.
+function connectSeeder ({ member, socket, association, seederPublicKey = null, onEvent = noop, timeoutMs = 20000, admitTimeoutMs = timeoutMs, revokedSeeders = null, seederCertNow = Date.now, seederCertCheckMs = SEEDER_RECHECK_MS }) {
   const core = member.core
   const key = member.key
   const { stream: duplex } = guardedWsStream(socket)
@@ -57,6 +78,9 @@ function connectSeeder ({ member, socket, association, seederPublicKey = null, o
   }, admitTimeoutMs)
   if (admitTimer.unref) admitTimer.unref()
 
+  // The certificate and Noise key the hello verified, and the re-check timer.
+  let snapshot = null
+  let recheckTimer = null
   let replicating = false // the diary is attached only after a verified hello
   let served = -1 // highest length the seeder reported having for our key
   const waiters = new Set()
@@ -81,6 +105,8 @@ function connectSeeder ({ member, socket, association, seederPublicKey = null, o
 
   function fail (err) {
     clearTimeout(admitTimer)
+    clearTimeout(recheckTimer)
+    recheckTimer = null
     if (!settled) {
       settled = true
       rejectAdmitted(err)
@@ -120,10 +146,51 @@ function connectSeeder ({ member, socket, association, seederPublicKey = null, o
     onEvent({ event: 'connected', peerKey: remote })
   }
 
+  // -> the verdict reason (null when ok). A throwing getter or clock is a
+  // failed check: never trusted.
+  function certReason (cert, noiseHex) {
+    try {
+      let revoked = revokedSeeders
+      if (typeof revokedSeeders === 'function') {
+        revoked = revokedSeeders()
+        // A getter's answer that is not a Set (nothing, a Promise) is a
+        // failed read, never "none revoked"; a Promise's rejection is caught
+        // here so it never goes unhandled.
+        if (revoked !== null && typeof revoked === 'object' && typeof revoked.then === 'function') {
+          Promise.resolve(revoked).catch(noop)
+          return 'malformed'
+        }
+        if (!(revoked instanceof Set)) return 'malformed'
+      }
+      const r = seederCertForKey(cert, noiseHex, association, { now: seederCertNow(), revokedSeeders: revoked })
+      return r.ok ? null : r.reason
+    } catch {
+      return 'malformed'
+    }
+  }
+
+  function armRecheck () {
+    clearTimeout(recheckTimer)
+    recheckTimer = later(recheck, seederCertCheckMs)
+  }
+
+  // Only withdraws: the verdict and the link, never a new admission here.
+  function recheck () {
+    recheckTimer = null
+    if (noise.destroyed || snapshot === null) return
+    const reason = certReason(snapshot.cert, snapshot.noiseHex)
+    if (reason === null) {
+      armRecheck()
+      return
+    }
+    link.verified = false
+    fail(new Error(LAPSED[reason] || 'semeador não verificado'))
+  }
+
   function onMessage (msg, peer) {
     if (msg.type === 'hello') {
-      const verified = msg.role === 'seeder' &&
-        seederCertForKey(msg.cert, hex(noise.remotePublicKey), association).ok
+      const noiseHex = hex(noise.remotePublicKey)
+      const verified = msg.role === 'seeder' && certReason(msg.cert, noiseHex) === null
       link.hello = msg
       link.verified = verified
       onEvent({ event: 'peer', role: msg.role, peerKey: peer.peerKey, verified })
@@ -131,6 +198,9 @@ function connectSeeder ({ member, socket, association, seederPublicKey = null, o
         fail(new Error('semeador não verificado'))
         return
       }
+      // A copy: the hello object is the caller's to look at.
+      snapshot = { cert: { ...msg.cert }, noiseHex }
+      armRecheck()
       // Verified: only now is the diary attached to the shared muxer.
       try {
         if (!replicating) {

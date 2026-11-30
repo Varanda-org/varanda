@@ -36,12 +36,25 @@
 // the list yet: publishing stops at once with { delivered: false,
 // unsupported: true }.
 //
-// Conflict: a verified seeder whose have has the same (moderatorDate, seq)
-// but another sig holds a DIFFERENT snapshot under the same ordering key
-// (the operator restored an old backup of the moderation dir and signed a
-// new change at a seq already used). The seeder keeps its own ('stale' for
-// ours) and the publisher never even sends ours (equal keys), so publishing
-// stops at once with { delivered: false, conflict: true }.
+// The association-signed list of revoked seeders (#68) goes the same way
+// on 'varanda/blocklist/3' (`protocol: PROTOCOL_REVOKED_SEEDERS`, `snapshot`
+// being the list, `compare` seeder-revocations.js compareRevokedSeeders):
+// its order is seq alone, so delivery and conflict are decided on seq and
+// sig. The seeder's hello is still verified with NO revoked set: this dial
+// is how a list, an un-revoke included, reaches a seeder whose own key is
+// revoked. Its certificate must still be unexpired by this machine's clock.
+//
+// Conflict: a verified seeder whose have has the same ordering key
+// (moderatorDate and seq, or seq alone on channel 3) but another sig holds
+// a DIFFERENT document under that key (the operator restored an old backup
+// and signed a new change at a seq already used). The seeder keeps its own
+// ('stale' for ours) and the publisher never even sends ours (equal keys),
+// so publishing stops at once with { delivered: false, conflict: true }.
+//
+// Newer (only with `stopOnNewer`, for channel 3): a verified seeder whose
+// have orders after ours will never adopt it, so publishing stops at once
+// with { delivered: false, newer: true, newerSeq }. Channels 1 and 2 keep
+// waiting until timeoutMs, as before.
 const fs = require('node:fs')
 const os = require('node:os')
 const path = require('node:path')
@@ -89,16 +102,18 @@ function endGracefully (socket) {
   })
 }
 
-// Resolves { delivered, conflict, unsupported, peers }: delivered is true as
+// Resolves { delivered, conflict, unsupported, peers } (plus newer and
+// newerSeq with stopOnNewer): delivered is true as
 // soon as the verified seeder holds the snapshot, false after timeoutMs
 // without that or at once on a conflict or an unknown channel (conflict or
 // unsupported true, see the header). `peers`
 // counts connections from the seeder's key. Never prints or returns a peer
 // address. Everything it opened is closed and the temp dir removed before it
 // resolves.
-async function publish ({ snapshot, protocol, association, seeder, bootstrap, host, timeoutMs = DEFAULT_TIMEOUT_MS, log = noop } = {}) {
+async function publish ({ snapshot, protocol, compare = compareSnapshots, association, seeder, bootstrap, host, timeoutMs = DEFAULT_TIMEOUT_MS, stopOnNewer = false, log = noop } = {}) {
   if (!snapshot || typeof snapshot !== 'object') throw new TypeError('snapshot required')
   if (typeof seeder !== 'string' || !HEX64_RE.test(seeder)) throw new TypeError('seeder key required')
+  if (typeof compare !== 'function') throw new TypeError('compare must be a function')
   const seederKey = b4a.from(seeder, 'hex')
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'varanda-mod-'))
   let store = null
@@ -109,6 +124,8 @@ async function publish ({ snapshot, protocol, association, seeder, bootstrap, ho
   let deliveredOn = null
   let conflict = false
   let unsupported = false
+  let newer = false
+  let newerSeq = null
   const ownSig = typeof snapshot.signature === 'string' ? snapshot.signature.slice(0, SIG_HEX_LENGTH) : ''
   let resolveDone
   const done = new Promise((resolve) => { resolveDone = resolve })
@@ -131,8 +148,9 @@ async function publish ({ snapshot, protocol, association, seeder, bootstrap, ho
       let holds = false
       let differs = false
       let refused = false
+      let ahead = null
       const check = () => {
-        if (!verified || deliveredOn !== null || conflict || unsupported) return
+        if (!verified || deliveredOn !== null || conflict || unsupported || newer) return
         if (holds) {
           deliveredOn = socket
           resolveDone(true)
@@ -141,6 +159,10 @@ async function publish ({ snapshot, protocol, association, seeder, bootstrap, ho
           resolveDone(false)
         } else if (refused) {
           unsupported = true
+          resolveDone(false)
+        } else if (ahead !== null) {
+          newer = true
+          newerSeq = ahead
           resolveDone(false)
         }
       }
@@ -152,12 +174,13 @@ async function publish ({ snapshot, protocol, association, seeder, bootstrap, ho
           protocol,
           current: () => snapshot,
           offer: refuseOffer,
-          compare: compareSnapshots,
+          compare,
           log,
           onhave: (have) => {
-            const sameKey = compareSnapshots(have, snapshot) === 0
+            const sameKey = compare(have, snapshot) === 0
             holds = sameKey && have.sig === ownSig
             differs = sameKey && have.sig !== ownSig
+            if (stopOnNewer) ahead = compare(have, snapshot) > 0 ? have.seq : null
             check()
           }
         })
@@ -176,6 +199,8 @@ async function publish ({ snapshot, protocol, association, seeder, bootstrap, ho
           log,
           onmessage: (msg, peer) => {
             if (msg.type !== 'hello') return
+            // No revoked set (see the header): a revoked seeder must still
+            // be able to receive the list that un-revokes it.
             verified = msg.role === 'seeder' &&
               peer.peerKey === seeder &&
               seederCertForKey(peer.remoteCert, peer.peerKey, association).ok
@@ -196,6 +221,7 @@ async function publish ({ snapshot, protocol, association, seeder, bootstrap, ho
     if (redial.unref) redial.unref()
     const delivered = await done
     if (delivered) await endGracefully(deliveredOn)
+    if (stopOnNewer) return { delivered, conflict, unsupported, newer, newerSeq, peers }
     return { delivered, conflict, unsupported, peers }
   } finally {
     if (timer) clearTimeout(timer)

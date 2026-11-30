@@ -20,6 +20,7 @@ const { memberCertRecord, profileRecord, profileRecords, postRecord, followRecor
 const { attachAdmission } = require('@varanda/core/lib/admission')
 const { attachNotices, PROTOCOL } = require('@varanda/core/lib/notices-net')
 const { createSnapshot } = require('@varanda/core/lib/blocklist')
+const { createRevokedSeeders } = require('@varanda/core/lib/seeder-revocations')
 const { createBrowserNode } = require('../lib/node')
 const { createNoticer } = require('../lib/notices')
 const { signNoticeProof } = require('@varanda/core/lib/notices')
@@ -28,7 +29,7 @@ const { connectSeeder } = require('../lib/seeder-link')
 const { memoryNodeStorage } = require('../lib/node-storage')
 const { memoryStorage } = require('../lib/storage')
 const { wsStream } = require('../lib/ws-stream')
-const { writeBlocklist, writeFollows, replicaExists, LOCKED } = require('../lib/node-store')
+const { writeBlocklist, writeFollows, writeRevokedSeeders, replicaExists, LOCKED } = require('../lib/node-store')
 // The stand-in that also speaks 'varanda/notices/2' and 'varanda/notices/3'.
 const { noticesSeeder: kindedSeeder } = require('./helpers/notices')
 
@@ -36,6 +37,7 @@ const BUSY = 'avisos já em andamento'
 const NO_SEEDER = 'sem conexão com o semeador'
 const UNSUPPORTED = 'aviso: o semeador ainda não envia avisos'
 const HOUR = 3600000
+const DAY = 24 * HOUR
 
 function hex (buf) {
   return b4a.toString(buf, 'hex')
@@ -88,14 +90,16 @@ function certOf (assoc) {
 // key the connection proved. hang(connectionIndex) -> true leaves that
 // connection's pages unanswered. mute: a bare channel on the protocol that
 // never challenges and drops the link 100 ms after its open (the member is
-// left waiting for `proved`).
-async function noticesSeeder (t, { signer, state, notices = true, hang = () => false, mute = false }) {
+// left waiting for `proved`). certOpts: extra createSeederCert fields
+// ({ date, expires } signs a v2).
+async function noticesSeeder (t, { signer, state, notices = true, hang = () => false, mute = false, certOpts = {} }) {
   const keyPair = crypto.keyPair()
-  const cert = createSeederCert({ seeder: hex(keyPair.publicKey) }, signer)
+  const cert = createSeederCert({ seeder: hex(keyPair.publicKey), ...certOpts }, signer)
   const wss = new WebSocketServer({ host: '127.0.0.1', port: 0 })
   await new Promise((resolve) => wss.once('listening', resolve))
   const seeder = {
     url: 'ws://127.0.0.1:' + wss.address().port + '/seeder',
+    publicKey: hex(keyPair.publicKey),
     connections: 0,
     pages: [],
     async close () {
@@ -598,6 +602,118 @@ test('a locked node gets USAGE identidade bloqueada', async (t) => {
   t.is(err && err.message, LOCKED)
   t.is(seeder.pages.length, 0, 'no page was asked without a proof')
   t.alike(internal, [])
+})
+
+test('revoked seeders: the stored association-signed list refuses the seeder at the next hello; no list or a foreign one changes nothing', async (t) => {
+  t.timeout(90000)
+  const assoc = association()
+  const other = association()
+  const now = Date.now()
+  const state = { cores: [], page: () => ({ items: [], next: null, incomplete: false }) }
+  const seeder = await noticesSeeder(t, { signer: assoc.kp, state })
+  const { web, storage, key: me, internal } = await webNode(t, assoc, seeder.url)
+  const f = followRecord({ key: me, on: true, at: iso(now - HOUR) })
+  const d = await diary(t, [certOf(assoc), () => f])
+  state.cores.push(d)
+  state.page = () => ({ items: [{ key: hex(d.key), seq: 1, at: f.at }], next: null, incomplete: false })
+  const refused = (l) => l.startsWith('aviso: o endereço configurado não respondeu como um semeador verificado')
+
+  t.alike(keysOf(await web.request('notices.list', {})), [hex(d.key)], 'no list stored: the v1 seeder is accepted')
+
+  await writeRevokedSeeders(storage, createRevokedSeeders({ seq: 1, revokedSeeders: [seeder.publicKey] }, other.kp))
+  t.alike(keysOf(await web.request('notices.list', {})), [hex(d.key)], 'a list signed by another key is ignored')
+  t.absent(warningsOf(web).some(refused), 'no refusal yet')
+
+  await writeRevokedSeeders(storage, createRevokedSeeders({ seq: 2, revokedSeeders: [seeder.publicKey] }, assoc.kp))
+  const connections = seeder.connections
+  const pages = seeder.pages.length
+  const err = await errorOf(web.request('notices.list', {}))
+  t.is(err && err.code, 'USAGE')
+  t.is(err && err.message, NO_SEEDER, 'the revoked seeder is refused')
+  t.is(seeder.connections, connections + 1, 'it was dialled once')
+  t.is(seeder.pages.length, pages, 'no page was asked of it')
+  t.ok(warningsOf(web).some(refused), 'warned')
+  t.alike(internal, [])
+})
+
+// Two follower rows served one page each: the first page ends with a cursor
+// and parks its link for the chained one.
+async function chainedRead (t, seederOpts = {}, notices = {}) {
+  const assoc = association()
+  const now = Date.now()
+  const state = { cores: [], page: () => ({ items: [], next: null, incomplete: false }) }
+  const seeder = await noticesSeeder(t, { signer: assoc.kp, state, ...seederOpts })
+  const node = await webNode(t, assoc, seeder.url, { notices: { lingerMs: 30000, ...notices } })
+  const rows = []
+  for (let i = 0; i < 2; i++) {
+    const f = followRecord({ key: node.key, on: true, at: iso(now - (i + 1) * HOUR) })
+    const d = await diary(t, [certOf(assoc), () => f])
+    state.cores.push(d)
+    rows.push({ key: hex(d.key), seq: 1, at: f.at })
+  }
+  state.page = (target, after) => {
+    const from = after === null ? 0 : rows.findIndex((r) => r.key === after.key) + 1
+    return { items: rows.slice(from), next: null, incomplete: false }
+  }
+  const p1 = await node.web.request('notices.list', { limit: 1 })
+  t.alike(keysOf(p1), [rows[0].key], 'the first page')
+  t.ok(p1.next, 'with a cursor')
+  return { assoc, seeder, rows, p1, ...node }
+}
+
+test('a chained page re-judges the parked link: a seeder the stored list now revokes serves no rows', async (t) => {
+  t.timeout(90000)
+  const control = await chainedRead(t)
+  const connections = control.seeder.connections
+  const p2 = await control.web.request('notices.list', { limit: 1, after: control.p1.next })
+  t.alike(keysOf(p2), [control.rows[1].key], 'control: the chained page')
+  t.is(control.seeder.connections, connections, 'control: on the parked link')
+
+  const { assoc, seeder, storage, web, p1, internal } = await chainedRead(t)
+  await writeRevokedSeeders(storage, createRevokedSeeders({ seq: 1, revokedSeeders: [seeder.publicKey] }, assoc.kp))
+  const pages = seeder.pages.length
+  const err = await errorOf(web.request('notices.list', { limit: 1, after: p1.next }))
+  t.is(err && err.code, 'USAGE')
+  t.is(err && err.message, NO_SEEDER, 'the revoked seeder is refused')
+  t.is(seeder.pages.length, pages, 'no page was asked of it')
+  t.alike(internal, [])
+})
+
+test('a chained page re-judges the parked link: a v2 certificate past expires plus the skew serves no rows', async (t) => {
+  t.timeout(90000)
+  const now = Date.now()
+  let certNow = now
+  const expires = now + DAY
+  const { seeder, web, p1, internal } = await chainedRead(t, { certOpts: { date: iso(now - DAY), expires: iso(expires) } }, { certNow: () => certNow })
+  certNow = expires + 2 * DAY
+  const pages = seeder.pages.length
+  const err = await errorOf(web.request('notices.list', { limit: 1, after: p1.next }))
+  t.is(err && err.code, 'USAGE')
+  t.is(err && err.message, NO_SEEDER, 'the expired seeder is refused')
+  t.is(seeder.pages.length, pages, 'no page was asked of it')
+  t.alike(internal, [])
+})
+
+test('an expired v2 seeder certificate is refused at the hello; an unexpired one is accepted', async (t) => {
+  t.timeout(90000)
+  const assoc = association()
+  const now = Date.now()
+  const state = { cores: [], page: () => ({ items: [], next: null, incomplete: false }) }
+
+  const expired = await noticesSeeder(t, { signer: assoc.kp, state, certOpts: { date: iso(now - 10 * DAY), expires: iso(now - DAY) } })
+  const late = await webNode(t, assoc, expired.url)
+  const err = await errorOf(late.web.request('notices.list', {}))
+  t.is(err && err.code, 'USAGE')
+  t.is(err && err.message, NO_SEEDER, 'expired: refused')
+  t.is(expired.pages.length, 0, 'no page was asked')
+  t.alike(late.internal, [])
+
+  const valid = await noticesSeeder(t, { signer: assoc.kp, state, certOpts: { date: iso(now - DAY), expires: iso(now + 30 * DAY) } })
+  const fresh = await webNode(t, assoc, valid.url)
+  const r = await fresh.web.request('notices.list', {})
+  t.alike([r.notices, r.supported, r.incomplete], [[], true, false], 'unexpired v2: accepted')
+  t.is(valid.pages.length, 1)
+  t.alike(fresh.internal, [])
 })
 
 test('a seeder that does not speak the channel: supported false, one warning', async (t) => {
