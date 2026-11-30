@@ -23,6 +23,8 @@ const OPS = Object.freeze(['pull', 'ack'])
 // Duplicated from blocklist.js (SNAPSHOT_KEYS, exact order) so this module
 // does not pull in cert.js.
 const SNAPSHOT_KEYS = Object.freeze(['v', 'seq', 'date', 'blocked', 'revokedIssuers', 'moderator', 'moderatorDate', 'moderatorSignature', 'signature'])
+// Duplicated from blocklist.js (HIDDEN_KEYS, exact order) for the same reason.
+const HIDDEN_LIST_KEYS = Object.freeze(['v', 'seq', 'date', 'hiddenPosts', 'moderator', 'moderatorDate', 'moderatorSignature', 'signature'])
 // Same rule as account-link.js and the RPC (packages/rpc/lib/methods.js):
 // a base64url nonce of at least 32 bytes of entropy.
 const NONCE_RE = /^[A-Za-z0-9_-]{43,128}$/
@@ -32,9 +34,10 @@ const LOOPBACK_ORIGIN_RE = /^http:\/\/127\.0\.0\.1(?::[0-9]{1,5})?$/
 const CHANGE_ID_RE = /^[A-Za-z0-9_-]{1,64}$/
 // At most MAX_BLOCKED (blocklist.js), so one ack never names more changes
 // than one snapshot can hold, and at least MAX_PENDING (apps/cli
-// account/moderation-store.js), the most changes one pull hands out. Not
-// raised with MAX_BLOCKED: it also sizes the ack body (account/mod-routes.js
-// ACK_BODY_MAX).
+// account/moderation-store.js), the most changes one pull hands out. One
+// ack names at most 1000 block-side ids plus 512 hide-side ids, still under
+// this limit. Not raised with MAX_BLOCKED: it also sizes the ack body
+// (account/mod-routes.js ACK_BODY_MAX).
 const MAX_CHANGE_IDS = 4096
 const HEX64 = /^[0-9a-f]{64}$/
 const HEX128 = /^[0-9a-f]{128}$/
@@ -69,6 +72,25 @@ function canonicalSnapshot (snapshot) {
   return out
 }
 
+// -> a plain object with exactly HIDDEN_LIST_KEYS in that order, copied from
+// `list` (hiddenPosts copied as a fresh array). TypeError when a key is
+// missing or extra. It does not verify anything else: blocklist.js
+// verifyHiddenList does.
+function canonicalHiddenList (list) {
+  if (!isPlainObject(list)) throw new TypeError('invalid hidden list')
+  const keys = Object.keys(list)
+  if (keys.length !== HIDDEN_LIST_KEYS.length) throw new TypeError('invalid hidden list keys')
+  for (const k of HIDDEN_LIST_KEYS) {
+    if (!Object.prototype.hasOwnProperty.call(list, k)) throw new TypeError('invalid hidden list keys')
+  }
+  if (!Array.isArray(list.hiddenPosts)) throw new TypeError('invalid hidden list posts')
+  const out = {}
+  for (const k of HIDDEN_LIST_KEYS) {
+    out[k] = k === 'hiddenPosts' ? list[k].slice() : list[k]
+  }
+  return out
+}
+
 function checkChangeIds (changeIds) {
   if (!Array.isArray(changeIds) || changeIds.length > MAX_CHANGE_IDS) throw new TypeError('invalid changeIds')
   for (const id of changeIds) {
@@ -78,17 +100,24 @@ function checkChangeIds (changeIds) {
 
 // -> the exact body bytes a request carries. 'pull': the two bytes '{}'.
 // 'ack': compact JSON of { changeIds (sorted), snapshot (canonical key
-// order) }, never the pretty-printed bytes store.js writeJsonAtomic writes,
-// so the server can rebuild the same bytes from what it parsed.
+// order) }, plus hiddenList (canonical key order) last when the ack also
+// carries the signed hidden-posts list, never the pretty-printed bytes
+// store.js writeJsonAtomic writes, so the server can rebuild the same bytes
+// from what it parsed. An ack without a hidden list keeps the exact bytes it
+// had before hiddenList existed; a hiddenList key holding null or undefined
+// is refused rather than dropped, so the two shapes never share bytes.
 function canonicalBody (op, data) {
   if (op === 'pull') return b4a.from(PULL_BODY, 'utf8')
   if (op !== 'ack') throw new TypeError('invalid mod-request op')
   if (!isPlainObject(data)) throw new TypeError('invalid ack body')
   const keys = Object.keys(data).sort()
-  if (keys.length !== 2 || keys[0] !== 'changeIds' || keys[1] !== 'snapshot') throw new TypeError('invalid ack body')
+  const withHidden = keys.length === 3 && keys[0] === 'changeIds' && keys[1] === 'hiddenList' && keys[2] === 'snapshot'
+  if (!withHidden && (keys.length !== 2 || keys[0] !== 'changeIds' || keys[1] !== 'snapshot')) throw new TypeError('invalid ack body')
   checkChangeIds(data.changeIds)
   const changeIds = data.changeIds.slice().sort()
-  return b4a.from(JSON.stringify({ changeIds, snapshot: canonicalSnapshot(data.snapshot) }), 'utf8')
+  const body = { changeIds, snapshot: canonicalSnapshot(data.snapshot) }
+  if (withHidden) body.hiddenList = canonicalHiddenList(data.hiddenList)
+  return b4a.from(JSON.stringify(body), 'utf8')
 }
 
 // -> null when the fields are a valid statement, else a short reason.
@@ -144,6 +173,7 @@ module.exports = {
   PREFIX,
   OPS,
   SNAPSHOT_KEYS,
+  HIDDEN_LIST_KEYS,
   NONCE_RE,
   ORIGIN_RE,
   LOOPBACK_ORIGIN_RE,
@@ -151,6 +181,7 @@ module.exports = {
   MAX_CHANGE_IDS,
   isOrigin,
   canonicalSnapshot,
+  canonicalHiddenList,
   canonicalBody,
   modRequestPayload,
   signModRequest,

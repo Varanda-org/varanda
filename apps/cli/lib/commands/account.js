@@ -20,6 +20,7 @@ const { parseAndroidCerts } = require('../account/webauthn')
 const { openInvitesStore } = require('../account/invites-store')
 const { pairInvites } = require('../account/invites-pair')
 const { createListingReader } = require('../account/feira-read')
+const { createPostReader } = require('../account/ai/read-post')
 const { openInviteDrops, startInviteDropLoop } = require('../account/invite-drops')
 const { openPushStore } = require('../account/push-store')
 const { openPushCapsStore } = require('../account/push-caps-store')
@@ -782,7 +783,6 @@ function readAgeSinceEnv (env, didit) {
 // off never loads them.
 async function openTriage ({ config, dataDir, association, moderation, log }) {
   const { createEmbedder } = require('../account/ai/embedder')
-  const { createPostReader } = require('../account/ai/read-post')
   const { openExemplarStore } = require('../account/ai/exemplar-store')
   const { openLedger } = require('../account/ai/ledger')
   const { createWorker } = require('../account/ai/worker')
@@ -1215,7 +1215,15 @@ async function serve (flags, env) {
       const listingReader = groupToken === null
         ? null
         : createListingReader({ baseUrl: seederHttp, token: groupToken, association, revokedIssuers: () => revokedIssuerSet(moderation.pending().published.snapshot) })
-      const server = createAccountServer({ association, origin, store, issuer, log, moderation, googleMod, modEmails, statsEmails, usage, triage: triage === null ? null : triage.worker, triageForget: triage === null ? createTriageForget({ dataDir: flags.dataDir, moderation }) : null, groupCheck, terms, recovery, passkeys, deletionRequests, androidCertSha256, invites, feiraInvites, listingReader, drops, invitesMode: drops !== null ? 'sorteio' : 'semanal', push, seen: seenStore, didit, ages, ageDailyLimit: diditConfig === null ? undefined : diditConfig.dailyLimit, phoneClient, phones, phoneDailyLimit: phoneConfig === null ? undefined : phoneConfig.dailyLimit, phoneReview: phoneConfig === null ? [] : phoneConfig.review, ageSince, ageCheck, ageDirectoryFloor, gif, audius, preview, maxConnections, ratePerSecond, burst, pages: pagesWriter === null ? null : { keys: pageKeys, writer: pagesWriter, pagesStore, dir: flags.dataDir, guard: held, ...pageClientsOf(pageClients) } })
+      // The panel's 'Ocultar' reads the reported post from the seeder, AI on
+      // or off. Like the diary block check (groupCheck), the reader needs
+      // VARANDA_TRIAGE_TOKEN and VARANDA_SEEDER_HTTP; without them every
+      // 'Ocultar' answers publicacao-nao-confirmada and the operator's
+      // `mod hide` stays the fallback.
+      const postReader = groupToken === null
+        ? null
+        : createPostReader({ baseUrl: seederHttp, token: groupToken, association, revokedIssuers: () => revokedIssuerSet(moderation.pending().published.snapshot) })
+      const server = createAccountServer({ association, origin, store, issuer, log, moderation, googleMod, modEmails, statsEmails, usage, triage: triage === null ? null : triage.worker, triageForget: triage === null ? createTriageForget({ dataDir: flags.dataDir, moderation }) : null, groupCheck, terms, recovery, passkeys, deletionRequests, androidCertSha256, invites, feiraInvites, listingReader, postReader, drops, invitesMode: drops !== null ? 'sorteio' : 'semanal', push, seen: seenStore, didit, ages, ageDailyLimit: diditConfig === null ? undefined : diditConfig.dailyLimit, phoneClient, phones, phoneDailyLimit: phoneConfig === null ? undefined : phoneConfig.dailyLimit, phoneReview: phoneConfig === null ? [] : phoneConfig.review, ageSince, ageCheck, ageDirectoryFloor, gif, audius, preview, maxConnections, ratePerSecond, burst, pages: pagesWriter === null ? null : { keys: pageKeys, writer: pagesWriter, pagesStore, dir: flags.dataDir, guard: held, ...pageClientsOf(pageClients) } })
       try {
         listener = await server.listen({ host, port })
       } catch (err) {

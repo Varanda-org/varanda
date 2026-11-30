@@ -1,0 +1,22 @@
+# Ocultar uma publicação pelo painel (issue #225)
+
+A decisão "ocultar" do painel, que o operador assina com `mod apply`. Só uma denúncia de publicação do diário, só uma pessoa, e só depois que o semeador mostra uma publicação válida naquela posição (uma edição incerta ainda conta; um bloco ausente ou que não é publicação não conta). A conta continua. Ocultações e desocultações só são assinadas numa execução do `mod apply` no terminal: só o servidor de conta confirma que o número é uma publicação, e um número listado que não guarda publicação nunca é baixado pelos nós. O `mod apply --yes` segura toda ocultação e desocultação, confirma as decisões que não mudam nada e nunca deixa uma publicação retida segurar bloqueio nem exclusão de conta. A triagem com IA não oculta e não aprende essa decisão. O `moderation.json` continua na versão 3: com uma denúncia `ocultar` ou uma fila `hides`, um binário anterior do serviço de conta recusa o arquivo e não o regrava.
+
+O pull assinado continua `{}`. O pedido HTTP pode levar `hides: true`, campo não assinado. Sem ele a resposta fica `{ changes, published: { snapshot } }` e nenhuma ocultação é marcada como enviada. Com ele a resposta acrescenta `hides: [{ id, op, post, at, actor }]`, `op` `hide` ou `unhide`, `actor` sempre `pessoa`. O ack é o JSON compacto de `{ changeIds, snapshot }` ou, quando um id de ocultação entra, `{ changeIds, snapshot, hiddenList }` nessa ordem de chaves. O servidor confere a assinatura da lista, o moderador e a presença ou a ausência de cada ref, não compara com uma lista anterior (não guarda cópia) e só a chave da moderação assina. O `mod apply` publica a lista em `varanda/blocklist/2` antes de confirmar. Um programa do operador mais antigo que o servidor, e um mais novo com um servidor mais antigo, continuam aplicando os bloqueios, e as ocultações esperam.
+
+## Comandos
+
+Da raiz, um arquivo por vez:
+
+- `node packages/core/test/mod-request.test.js`: o corpo assinado do pull continua `{}`; o ack sem lista oculta guarda os bytes de antes; o ack com lista traz `changeIds`, `snapshot` (9 chaves) e `hiddenList` (8 chaves) nessa ordem.
+- `node apps/cli/test/moderation-store.test.js`: `ocultar` enfileira um hide sem mexer em bloqueio; a IA, o titular e o que não é publicação de diário são recusados; cancelar uma linha já enviada acrescenta a operação inversa; a versão do arquivo continua 3 e um formato que o binário anterior não escreveria não é regravado.
+- `node apps/cli/test/panel.test.js`: o botão "Ocultar publicação" só numa denúncia de publicação do diário, entre Bloquear e Descartar; não há Desocultar.
+- `node apps/cli/test/ai-worker.test.js`: uma decisão humana `ocultar` não ensina a triagem e não faz o trabalho falhar.
+- `node apps/cli/test/mod.test.js`: `mod hide` e `mod unhide`, a primeira lista com `--new-list`, e a publicação no canal `varanda/blocklist/2`; `applyHidden` grava as ocultações do painel com `source` `painel`, edições vazias ainda assinam de novo (`seq` + 1, sem linha de auditoria), a 513ª referência é recusada sem gravar nada, e `hideSources` separa o que veio do painel do que veio da operação.
+- `node apps/cli/test/account-mod.test.js`: o painel só oculta com o semeador confirmando a publicação (edição incerta conta; o resto responde `publicacao-nao-confirmada`); o pull só entrega ocultações quando o pedido pede; o ack leva a lista.
+- `node apps/cli/test/mod-apply.test.js`: as quatro linhas de revisão, o `--yes` (assina o bloqueio de pessoa e segura a ocultação, a desocultação e o bloqueio da IA, com `ocultações aguardando revisão no terminal: <n>` e `desocultações aguardando revisão no terminal: <n>`, sem confirmar os ids retidos nem assinar a lista de novo; 101 ocultações ficam retidas sem erro e os bloqueios seguem; uma ocultação e a desocultação que a cancela confirmam os dois ids sem mudar o `seq`; sem `hidden-posts.json`, toda publicação fica retida e o bloqueio sai), a execução no terminal ainda assina as ocultações, `--new-list` começa só a lista de publicações ocultas num diretório que já tem lista de bloqueio, e a lista é publicada antes do ack.
+- `node apps/cli/test/moderation-e2e.test.js`: denúncia, decisão e `mod apply` de ponta a ponta, em loopback; o `--yes` segura a ocultação, o terminal com `--new-list` a assina, e o `--yes` confirma a ocultação cancelada sem lista nova.
+- `npm run lint`
+- `npm run demo`
+
+A suíte inteira roda na CI do GitHub.

@@ -1164,6 +1164,386 @@ test('old fixtures without the AI fields render unchanged', async (t) => {
   t.is(p.state.open.reports[0].verified, null)
 })
 
+// Hidden posts (#225): "Ocultar publicação" on a diary post report. The
+// pending rows come from api/blocked `hides`, never from the block net.
+const HIDE_Q = 'Ocultar esta publicação para todos? A conta continua ativa e as outras publicações dela continuam visíveis. Só vale quando a operação assinar e publicar a lista.'
+const HIDE_ERR = 'o semeador não confirmou agora que isto é uma publicação: nada foi ocultado'
+const HAT = '2026-10-22T03:00:00.000Z'
+const HCLAIM = '2026-10-22T04:00:00.000Z'
+const R3 = 'r3abcdefghijklmnopqrst'
+const R4 = 'r4abcdefghijklmnopqrst'
+const R5 = 'r5abcdefghijklmnopqrst'
+const R6 = 'r6abcdefghijklmnopqrst'
+const H1 = 'h1abcdefghijklmnopqrst'
+const H2 = 'h2abcdefghijklmnopqrst'
+
+function buttonLabels (node) {
+  return walk(node).filter((n) => n.tagName === 'BUTTON').map((n) => n.textContent)
+}
+
+function hideChange (fields = {}) {
+  return {
+    id: H1,
+    op: 'hide',
+    member: A,
+    seq: 4,
+    username: 'ana',
+    at: HAT,
+    reportIds: [],
+    claimedAt: null,
+    ...fields
+  }
+}
+
+function blockedBody ({ hides, pending = [], blocked = [] } = {}) {
+  const body = {
+    published: { seq: 3, at: '2026-10-20T10:00:00.000Z' },
+    blocked,
+    pending
+  }
+  if (hides !== undefined) body.hides = hides
+  return body
+}
+
+test('buildState reads hides apart from net and skips a bad row', async (t) => {
+  const s = panel.buildState({
+    me: ME,
+    blocked: blockedBody({
+      hides: [
+        hideChange({ username: 'ana', claimedAt: HCLAIM }),
+        hideChange({ id: 'bad id' }),
+        hideChange({ id: 'hblockabcdefghijklm', op: 'block', member: C }),
+        hideChange({ id: 'hbadkeyabcdefghijkl', member: 'not-a-key' }),
+        hideChange({ id: 'hbadseqabcdefghijkl', seq: '4' }),
+        hideChange({ id: 'hfloatabcdefghijklm', op: 'unhide', seq: 4.5 }),
+        null,
+        hideChange({ id: H2, op: 'unhide', seq: 9, username: null, at: 1, claimedAt: '' })
+      ]
+    })
+  })
+  t.alike(s.hides, [
+    { id: H1, op: 'hide', member: A, seq: 4, username: 'ana', at: HAT, claimed: true },
+    { id: H2, op: 'unhide', member: A, seq: 9, username: '', at: '', claimed: false }
+  ])
+  t.alike(s.pending, [])
+  t.is(s.net.size, 0, 'a hide is not a block change')
+  t.alike(panel.buildState({ me: ME, blocked: blockedBody() }).hides, [])
+  t.alike(panel.buildState({ me: ME, blocked: blockedBody({ hides: null }) }).hides, [])
+  t.alike(panel.buildState({ me: ME }).hides, [])
+})
+
+test('Ocultar publicação is only on a diary post, between Bloquear and Descartar', async (t) => {
+  const doc = fakeDocument()
+  const W = 'a1'.repeat(32)
+  const G = 'b2'.repeat(32)
+  const routes = signedIn([
+    report({ id: R1, kind: 'post', seq: 4 }),
+    report({ id: R2, writer: W, group: G, seq: 4 }),
+    report({ id: R3, kind: 'listing', seq: 4 }),
+    report({ id: R4, kind: 'account', seq: 2 }),
+    report({ id: R5, kind: 'dm', seq: 9, quote: 'secreto' }),
+    report({ id: R6, kind: 'post', seq: null })
+  ])
+  routes['GET /account/mod/api/reports/' + R2 + '/grupo'] = () => [200, { confirmed: true, name: null, creator: null, texto: 'lida' }]
+  const { fetch } = fakeFetch(routes)
+  const p = panel.createPanel(env(doc, fetch))
+  await p.start()
+  await p.settled()
+  const cards = cardsOf(doc)
+  t.alike(buttonLabels(cards[0]), ['Bloquear', 'Ocultar publicação', 'Descartar'])
+  t.absent(buttonLabels(cards[1]).includes('Ocultar publicação'), 'not on a group message')
+  t.ok(buttonLabels(cards[1]).includes('Bloquear conta'))
+  t.ok(buttonLabels(cards[1]).includes('Bloquear grupo'))
+  t.absent(buttonLabels(cards[2]).includes('Ocultar publicação'), 'not on a listing')
+  t.absent(buttonLabels(cards[3]).includes('Ocultar publicação'), 'not on an account')
+  t.absent(buttonLabels(cards[4]).includes('Ocultar publicação'), 'not on a private message')
+  t.absent(buttonLabels(cards[5]).includes('Ocultar publicação'), 'a post report needs a seq')
+  t.is(buttons(doc, 'Ocultar publicação').length, 1)
+  t.is(buttons(doc, 'Desocultar').length, 0)
+  const src = fs.readFileSync(APP, 'utf8')
+  t.absent(src.includes('Desocultar'), 'no unhide control')
+  t.absent(/decision:\s*'desocultar'/.test(src))
+})
+
+test('Ocultar publicação confirms, then POSTs ocultar and no block key', async (t) => {
+  const doc = fakeDocument()
+  const routes = signedIn([report({ id: R1 })])
+  let posted = null
+  routes['POST /account/mod/api/reports/' + R1 + '/decide'] = (opts) => {
+    posted = opts
+    return [200, { ok: true }]
+  }
+  const { fetch, calls } = fakeFetch(routes)
+  const asked = []
+  let allow = false
+  const p = panel.createPanel(env(doc, fetch, { confirm: (q) => { asked.push(q); return allow } }))
+  await p.start()
+  await p.settled()
+  t.is(panel.TEXT.hideQuestion, HIDE_Q)
+  buttons(doc, 'Ocultar publicação')[0].click()
+  await p.settled()
+  t.alike(asked, [HIDE_Q])
+  t.is(posted, null, 'a declined confirm sends nothing')
+  t.absent(calls.some((c) => c.opts.method === 'POST'))
+  allow = true
+  walk(doc.main).find((n) => n.tagName === 'TEXTAREA').value = 'não cabe'
+  buttons(doc, 'Ocultar publicação')[0].click()
+  await p.settled()
+  t.ok(posted, 'decide was called')
+  t.is(posted.method, 'POST')
+  t.is(posted.credentials, 'same-origin')
+  t.alike(JSON.parse(posted.body), { decision: 'ocultar', note: 'não cabe' })
+  t.absent(Object.prototype.hasOwnProperty.call(JSON.parse(posted.body), 'block'))
+  t.ok(doc.main.textContent.includes(panel.TEXT.decided))
+  t.absent(doc.main.textContent.includes(panel.TEXT.discarded))
+  t.alike(asked, [HIDE_Q, HIDE_Q])
+})
+
+test('a 409 publicacao-nao-confirmada shows the fixed line and never the token', async (t) => {
+  const doc = fakeDocument()
+  const routes = signedIn([report({ id: R1 })])
+  routes['GET /account/mod/api/reports/' + R1 + '/alvo'] = () => [200, { confirmed: false, reason: 'ausente' }]
+  routes['POST /account/mod/api/reports/' + R1 + '/decide'] = () => [409, { error: 'publicacao-nao-confirmada' }]
+  const { fetch } = fakeFetch(routes)
+  const p = panel.createPanel(env(doc, fetch))
+  await p.start()
+  t.absent(buttons(doc, 'Ocultar publicação')[0].disabled, 'it does not wait on the diary check')
+  await p.settled()
+  t.ok(buttons(doc, 'Bloquear')[0].disabled, 'Bloquear still waits')
+  t.absent(buttons(doc, 'Ocultar publicação')[0].disabled, 'Ocultar does not depend on targetOk')
+  walk(doc.main).find((n) => n.tagName === 'TEXTAREA').value = 'nota'
+  buttons(doc, 'Ocultar publicação')[0].click()
+  await p.settled()
+  t.ok(doc.main.textContent.includes(HIDE_ERR))
+  t.absent(doc.main.textContent.includes('publicacao-nao-confirmada'))
+  t.absent(doc.main.textContent.includes(panel.TEXT.decided), 'nothing was hidden')
+  t.absent(buttons(doc, 'Ocultar publicação')[0].disabled)
+  t.is(walk(doc.main).find((n) => n.tagName === 'TEXTAREA').value, 'nota', 'the note stays for a retry')
+})
+
+test('Pendentes lists a hide with the claimed mark and cancel, with no block change', async (t) => {
+  const doc = fakeDocument()
+  const routes = signedIn([], blockedBody({
+    hides: [
+      hideChange({ username: '<i>ana', claimedAt: HCLAIM, reportIds: ['<script>alert(1)</script>'] }),
+      hideChange({ id: H2, op: 'unhide', seq: 8, username: '', claimedAt: null }),
+      hideChange({ id: 'bad id' }),
+      hideChange({ id: 'hbadopabcdefghijklm', op: 'drop' })
+    ]
+  }))
+  const urls = {}
+  for (const id of [H1, H2]) {
+    const url = '/account/mod/api/pending/' + encodeURIComponent(id) + '/cancel'
+    urls[id] = url
+    routes['POST ' + url] = (opts) => { urls.posted = opts; urls.hit = url; return [200, { change: null }] }
+  }
+  const { fetch, calls } = fakeFetch(routes)
+  const asked = []
+  const p = panel.createPanel(env(doc, fetch, { confirm: (q) => { asked.push(q); return true } }))
+  await p.start()
+  await p.settled()
+  t.is(p.state.net.size, 0)
+  t.is(p.state.pending.length, 0)
+  t.is(p.state.hides.length, 2)
+  buttons(doc, 'Pendentes')[0].click()
+  t.ok(doc.main.textContent.includes(panel.TEXT.pendingBanner))
+  t.absent(doc.main.textContent.includes(panel.TEXT.noPending))
+  t.absent(doc.main.textContent.includes('efeito:'), 'not a block card')
+  t.absent(doc.main.textContent.includes('<script>'))
+  t.absent(doc.created.some((n) => n.tagName === 'SCRIPT' || n.tagName === 'I'))
+  const cards = cardsOf(doc)
+  t.is(cards.length, 2)
+  const claimed = cards[0]
+  t.is(walk(claimed).find((n) => n.tagName === 'H2').textContent, '@<i>ana')
+  t.ok(claimed.textContent.includes('publicação nº 4'))
+  const when = panel.formatDate(HAT)
+  t.ok(when.length > 0, 'the pending line shows the date')
+  const line = walk(claimed).find((n) => typeof n._text === 'string' && n._text.startsWith('ocultar publicação'))
+  t.ok(line)
+  t.is(line.children.length, 0, 'the line is one text node')
+  t.is(line._text, 'ocultar publicação · ' + when)
+  t.ok(claimed.textContent.includes(panel.TEXT.claimed))
+  t.absent(cards[1].textContent.includes(panel.TEXT.claimed))
+  t.ok(cards[1].textContent.includes('desocultar publicação'))
+  t.ok(cards[1].textContent.includes('publicação nº 8'))
+  t.is(walk(cards[1]).find((n) => n.tagName === 'H2').textContent, panel.shortKey(A))
+  t.is(buttons(doc, 'Desocultar').length, 0)
+  walk(claimed).find((n) => n.tagName === 'BUTTON' && n.textContent === 'cancelar').click()
+  await p.settled()
+  t.is(asked[0], 'Cancelar? ' + panel.TEXT.cancelClaimed + '.')
+  t.is(urls.hit, urls[H1])
+  t.ok(calls.some((c) => c.url === urls[H1] && c.opts.method === 'POST'))
+  t.alike(JSON.parse(urls.posted.body), {})
+  t.ok(doc.main.textContent.includes('Cancelamento registrado: ' + panel.TEXT.cancelClaimed + '.'))
+  const again = cardsOf(doc)
+  walk(again[1]).find((n) => n.tagName === 'BUTTON' && n.textContent === 'cancelar').click()
+  await p.settled()
+  t.is(asked[1], 'Cancelar esta mudança?')
+  t.is(urls.hit, urls[H2])
+  t.ok(doc.main.textContent.includes('Mudança cancelada.'))
+})
+
+test('a pending hide disables Ocultar on every open report of that post', async (t) => {
+  const doc = fakeDocument()
+  const routes = signedIn([
+    report({ id: R1, seq: 4 }),
+    report({ id: R2, seq: 4 }),
+    report({ id: R3, seq: 8 }),
+    report({ id: R4, seq: 4, reported: { member: C, username: 'carla', linked: true } }),
+    report({ id: R5, seq: 4, reported: { member: B, username: '', linked: true } })
+  ], blockedBody({
+    hides: [
+      hideChange({ id: 'h8aabcdefghijklmnop', op: 'hide', seq: 8 }),
+      hideChange({ id: 'h8babcdefghijklmnop', op: 'unhide', seq: 8 }),
+      hideChange({ claimedAt: HCLAIM, reportIds: [R1] }),
+      hideChange({ id: 'hbabcdefghijklmnopq', member: B, username: '' })
+    ]
+  }))
+  let posts = 0
+  routes['POST /account/mod/api/reports/' + R2 + '/decide'] = () => { posts++; return [200, { ok: true }] }
+  const { fetch, calls } = fakeFetch(routes)
+  const p = panel.createPanel(env(doc, fetch))
+  await p.start()
+  await p.settled()
+  const ocultar = (card) => walk(card).find((n) => n.tagName === 'BUTTON' && n.textContent === 'Ocultar publicação')
+  const cards = cardsOf(doc)
+  t.ok(ocultar(cards[0]).disabled, 'the reported post')
+  t.ok(ocultar(cards[1]).disabled, 'another open report of the same post')
+  t.absent(ocultar(cards[2]).disabled, 'the last row for this seq is unhide')
+  t.absent(ocultar(cards[3]).disabled, 'same seq, other member')
+  t.ok(ocultar(cards[4]).disabled, 'this member has a pending hide')
+  t.is(buttons(doc, 'Bloquear').filter((b) => b.disabled).length, 0, 'a hide does not disable Bloquear')
+  const before = calls.length
+  ocultar(cards[1]).click()
+  await p.settled()
+  t.is(posts, 0)
+  t.is(calls.length, before)
+})
+
+test('lotado on a hide names the pending queue; on a block it still names the blocklist', async (t) => {
+  const BLOCK_FULL = 'a lista de bloqueio está cheia'
+  const QUEUE_FULL = 'a fila de mudanças pendentes está cheia; avise a operação'
+  const doc = fakeDocument()
+  const routes = signedIn([report({ id: R1 })], blockedBody({
+    pending: [{ id: 'c1', op: 'block', member: C, username: '', by: 'x', at: HAT, reportIds: [], claimedAt: null }],
+    // Another post, so the pending hide does not disable Ocultar on R1.
+    hides: [hideChange({ seq: 9 })]
+  }))
+  routes['POST /account/mod/api/reports/' + R1 + '/decide'] = () => [409, { error: 'lotado' }]
+  routes['POST /account/mod/api/pending/c1/cancel'] = () => [409, { error: 'lotado' }]
+  routes['POST /account/mod/api/pending/' + H1 + '/cancel'] = () => [409, { error: 'lotado' }]
+  const { fetch } = fakeFetch(routes)
+  const p = panel.createPanel(env(doc, fetch))
+  await p.start()
+  await p.settled()
+
+  buttons(doc, 'Ocultar publicação')[0].click()
+  await p.settled()
+  t.ok(doc.main.textContent.includes(QUEUE_FULL), 'hide decide: neutral text')
+  t.absent(doc.main.textContent.includes(BLOCK_FULL))
+
+  buttons(doc, 'Bloquear')[0].click()
+  await p.settled()
+  t.ok(doc.main.textContent.includes(BLOCK_FULL), 'block decide: blocklist text')
+  t.absent(doc.main.textContent.includes(QUEUE_FULL))
+
+  buttons(doc, 'Pendentes')[0].click()
+  const hideCard = cardsOf(doc).find((c) => c.textContent.includes('ocultar publicação'))
+  walk(hideCard).find((n) => n.tagName === 'BUTTON' && n.textContent === 'cancelar').click()
+  await p.settled()
+  t.ok(doc.main.textContent.includes(QUEUE_FULL), 'hide cancel: neutral text')
+  t.absent(doc.main.textContent.includes(BLOCK_FULL))
+
+  const blockCard = cardsOf(doc).find((c) => c.textContent.includes('efeito:'))
+  walk(blockCard).find((n) => n.tagName === 'BUTTON' && n.textContent === 'cancelar').click()
+  await p.settled()
+  t.ok(doc.main.textContent.includes(BLOCK_FULL), 'block cancel: blocklist text')
+  t.absent(doc.main.textContent.includes(QUEUE_FULL))
+})
+
+test('Histórico shows ocultar as its own heading', async (t) => {
+  const doc = fakeDocument()
+  const routes = signedIn([])
+  routes['GET /account/mod/api/reports?estado=decidida'] = () => [200, {
+    reports: [
+      report({ id: R1, status: 'ocultar', actor: 'pessoa', decidedAt: HAT, note: 'fora' }),
+      report({ id: R2, status: 'sumiu', actor: 'pessoa', decidedAt: HAT })
+    ],
+    truncated: false
+  }]
+  const { fetch } = fakeFetch(routes)
+  await panel.createPanel(env(doc, fetch)).start()
+  buttons(doc, 'Histórico')[0].click()
+  const heads = cardsOf(doc).map((c) => walk(c).find((n) => n.tagName === 'H2').textContent)
+  t.alike(heads, ['ocultar', '?'])
+  t.is(buttons(doc, 'Ocultar publicação').length, 0)
+  t.is(buttons(doc, 'Desocultar').length, 0)
+})
+
+test('a fixture without hides renders the pending list as before', async (t) => {
+  const doc = fakeDocument()
+  const pending = [{ id: 'c1', op: 'block', member: A, username: '', at: HAT, reportIds: [], claimedAt: HCLAIM }]
+  const routes = signedIn([report({ id: R1 })], blockedBody({ pending }))
+  const { fetch } = fakeFetch(routes)
+  const p = panel.createPanel(env(doc, fetch))
+  await p.start()
+  await p.settled()
+  t.alike(p.state.hides, [])
+  t.is(p.state.net.get(A).blocked, true)
+  t.ok(buttons(doc, 'Bloquear')[0].disabled, 'the pending block still disables Bloquear')
+  t.absent(buttons(doc, 'Ocultar publicação')[0].disabled, 'no hide row, so Ocultar stays')
+  buttons(doc, 'Pendentes')[0].click()
+  t.ok(doc.main.textContent.includes(panel.TEXT.claimed))
+  t.ok(doc.main.textContent.includes('efeito: fica bloqueada'))
+  t.absent(doc.main.textContent.includes('ocultar publicação'))
+  t.absent(doc.main.textContent.includes('desocultar'))
+  t.absent(doc.main.textContent.includes(panel.TEXT.noPending))
+  t.is(cardsOf(doc).length, 1)
+  t.is(walk(doc.main).find((n) => n.tagName === 'H2').textContent, panel.shortKey(A) + ' · conta')
+
+  const empty = fakeDocument()
+  await panel.createPanel(env(empty, fakeFetch(signedIn([], blockedBody())).fetch)).start()
+  buttons(empty, 'Pendentes')[0].click()
+  t.ok(empty.main.textContent.includes(panel.TEXT.noPending))
+  t.absent(empty.main.textContent.includes('ocultar publicação'))
+})
+
+test('Ocultar publicação is disabled while the decide POST is in flight', async (t) => {
+  const doc = fakeDocument()
+  const url = '/account/mod/api/reports/' + R1 + '/decide'
+  const routes = signedIn([report({ id: R1 })])
+  routes['POST ' + url] = () => [200, { ok: true }]
+  const f = heldFetch(routes, [url])
+  const p = panel.createPanel(env(doc, f.fetch))
+  await p.start()
+  await p.settled()
+  buttons(doc, 'Ocultar publicação')[0].click()
+  t.ok(buttons(doc, 'Ocultar publicação')[0].disabled)
+  f.release(url)
+  await p.settled()
+  t.absent(buttons(doc, 'Ocultar publicação')[0].disabled)
+  t.ok(doc.main.textContent.includes(panel.TEXT.decided))
+})
+
+test('an AI suggestion of ocultar is not echoed and sends nothing', async (t) => {
+  const doc = fakeDocument()
+  const ia = { sugestao: 'ocultar', semelhanca: 0.99, motivo: 'exato', modo: 'auto' }
+  const { fetch, calls } = fakeFetch(signedIn([report({ id: R1, ia })]))
+  await panel.createPanel(env(doc, fetch)).start()
+  t.ok(doc.main.textContent.includes('A IA não sugeriu nada'))
+  t.absent(doc.main.textContent.includes('ocultar'), 'the token is not a suggestion')
+  t.is(buttons(doc, 'Ocultar publicação').length, 1, 'only a person can hide')
+  t.absent(calls.some((c) => c.opts.method === 'POST'))
+})
+
+test('hide texts are pt-BR without an em dash', async (t) => {
+  const src = fs.readFileSync(APP, 'utf8')
+  for (const s of [panel.TEXT.hideQuestion, HIDE_ERR, 'Ocultar publicação', 'ocultar publicação', 'desocultar publicação']) {
+    t.absent(s.includes(String.fromCodePoint(0x2014)), 'no em dash: ' + s)
+    t.ok(src.includes(s), 'the panel source has the line')
+  }
+})
+
 // --- Estatísticas (api/stats, stats admins only) ---
 
 const STATS_URL = '/account/mod/api/stats'

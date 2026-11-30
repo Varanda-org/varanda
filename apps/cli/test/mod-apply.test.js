@@ -15,9 +15,9 @@ const { spawnSync } = require('node:child_process')
 const assoc = require('@varanda/core/lib/assoc')
 const { lockDataDir } = require('@varanda/core/lib/store')
 const { loadKeyPairFile } = require('@varanda/core/lib/cert')
-const { verifySnapshot, createSnapshot, MAX_BLOCKED } = require('@varanda/core/lib/blocklist')
+const { verifySnapshot, createSnapshot, createHiddenList, verifyHiddenList, MAX_BLOCKED, MAX_HIDDEN_POSTS } = require('@varanda/core/lib/blocklist')
 const { verifyModRequest, canonicalBody } = require('@varanda/core/lib/mod-request')
-const { apply, checkServer, MAX_UNATTENDED_BLOCKS, PULL_BODY_CAP, REQUEST_TIMEOUT_MS, TRANSFER_TIMEOUT_MS } = require('../lib/mod-apply')
+const { apply, checkServer, MAX_UNATTENDED_BLOCKS, MAX_HIDES, PULL_BODY_CAP, REQUEST_TIMEOUT_MS, TRANSFER_TIMEOUT_MS } = require('../lib/mod-apply')
 const { ACK_READ_MAX_MS } = require('../lib/account/mod-routes')
 const { testnet, tmpDir } = require('./helpers/net')
 
@@ -40,6 +40,12 @@ function cli (args) {
 
 function readList (modDir) {
   return JSON.parse(fs.readFileSync(path.join(modDir, 'blocklist.json'), 'utf8')).snapshot
+}
+
+function readHidden (modDir) {
+  const file = path.join(modDir, 'hidden-posts.json')
+  if (!fs.existsSync(file)) return null
+  return JSON.parse(fs.readFileSync(file, 'utf8')).list
 }
 
 function logLines (modDir) {
@@ -123,6 +129,7 @@ async function fakeServer (t) {
         // As the real service: the snapshot must be signed by the
         // certificate's moderator.
         if (entry.body.snapshot.moderator !== entry.body.cert.moderator) return send(400, { error: 'pedido-invalido' })
+        if ('hiddenList' in entry.body && entry.body.hiddenList.moderator !== entry.body.cert.moderator) return send(400, { error: 'pedido-invalido' })
         return send(200, { ok: true, seq: entry.body.snapshot.seq })
       }
       send(404, { error: 'nao-encontrado' })
@@ -135,13 +142,18 @@ async function fakeServer (t) {
   return state
 }
 
+// `delivered` may be a function of the protocol (undefined: the snapshot,
+// 'varanda/blocklist/2': the hidden-posts list). `sent` keeps [signature,
+// protocol] of every publish.
 function publisher (delivered = true) {
   const calls = []
-  const publish = async (snapshot) => {
+  const sent = []
+  const publish = async (snapshot, protocol) => {
     calls.push(snapshot)
-    return { delivered: typeof delivered === 'function' ? delivered() : delivered, conflict: false, peers: 1 }
+    sent.push([snapshot.signature, protocol])
+    return { delivered: typeof delivered === 'function' ? delivered(protocol) : delivered, conflict: false, peers: 1 }
   }
-  return { calls, publish }
+  return { calls, sent, publish }
 }
 
 // An interactive run by default, answering `answers` in turn ('s' once they
@@ -166,7 +178,9 @@ async function run (ctx, srv, publish, extra = {}, answers = []) {
 function verifySignatures (t, ctx, srv) {
   for (const req of srv.requests.filter((r) => r.method === 'POST')) {
     const op = req.path.endsWith('/pull') ? 'pull' : 'ack'
-    const body = op === 'pull' ? canonicalBody('pull') : canonicalBody('ack', { changeIds: req.body.changeIds, snapshot: req.body.snapshot })
+    const data = { changeIds: op === 'ack' ? req.body.changeIds : null, snapshot: op === 'ack' ? req.body.snapshot : null }
+    if (op === 'ack' && 'hiddenList' in req.body) data.hiddenList = req.body.hiddenList
+    const body = op === 'pull' ? canonicalBody('pull') : canonicalBody('ack', data)
     const fields = { origin: srv.origin, association: ctx.association, moderator: req.body.cert.moderator, nonce: req.body.nonce, op, body }
     t.is(req.body.cert.moderator, ctx.moderator)
     t.alike(verifyModRequest(fields, req.body.signature), { ok: true }, op + ' signature verifies for the origin')
@@ -1017,4 +1031,533 @@ test('an unblock of a key the operator blocked needs a second confirmation', asy
   t.is(refused.error && refused.error.message, 'nada assinado')
   t.alike(refused.asked, [CONFIRM])
   t.is(readList(ctx.modDir).seq, 3)
+})
+
+// The panel's 'ocultar' decisions (#225): pending hides beside the changes.
+const CH2 = 'varanda/blocklist/2'
+const CONFIRM_HIDE_OPERATOR = 'Desocultar também as publicações ocultas pela operação? [s/N] '
+const AT = '2026-10-24T10:00:01.000Z'
+const ref = (author, seq) => author + ':' + seq
+const hideRow = (id, post, op = 'hide') => ({ id, op, post, at: AT, actor: 'pessoa' })
+const blockRow = (id, member, actor = 'pessoa') => ({ id, op: 'block', member, at: AT, actor })
+const manyHides = (n, from = 1) => new Array(n).fill(0).map((_, i) => hideRow('h' + (from + i), ref(C, from + i)))
+const manyBlocks = (n) => new Array(n).fill(0).map((_, i) => blockRow('b' + i, (i + 1).toString(16).padStart(64, '0')))
+
+// A blocklist holding X (seq 1) and a hidden-posts list holding B:4 (seq 1),
+// both from the operator's own commands.
+function seedBoth (t, modDir) {
+  const first = seedList(t, modDir, X)
+  const hid = cli(['mod', 'hide', B, '4', '--new-list', '--no-publish', '--data', modDir])
+  t.is(hid.status, 0, hid.stderr)
+  return { first, hidden: readHidden(modDir) }
+}
+
+function snapshotOf (modDir) {
+  return {
+    list: fs.readFileSync(path.join(modDir, 'blocklist.json')),
+    hidden: fs.existsSync(path.join(modDir, 'hidden-posts.json')) ? fs.readFileSync(path.join(modDir, 'hidden-posts.json')) : null,
+    log: fs.readFileSync(path.join(modDir, 'moderation.jsonl'))
+  }
+}
+
+test('a hide-only pull signs the hidden-posts list, publishes the snapshot then the list, and acks with it', async (t) => {
+  await testnet(t)
+  const ctx = setup(t)
+  const { first, hidden } = seedBoth(t, ctx.modDir)
+  const srv = await fakeServer(t)
+  srv.pull = { changes: [], hides: [hideRow('h1', ref(A, 7))], published: { snapshot: first } }
+  const pub = publisher(true)
+  const res = await run(ctx, srv, pub.publish)
+  t.is(res.error, null, res.error && res.error.message)
+  t.alike(res.asked, [CONFIRM])
+  t.alike(res.lines, ['ocultar ' + ref(A, 7), 'aplicado: seq 1, 1 chaves bloqueadas, 2 publicações ocultas (lista seq 2)'])
+
+  const pulls = srv.byPath('/account/mod/api/pull')
+  t.is(pulls[0].body.hides, true, 'the pull asks for the hides')
+  t.alike(Object.keys(pulls[0].body).sort(), ['cert', 'hides', 'nonce', 'signature'])
+
+  const list = readHidden(ctx.modDir)
+  t.is(list.seq, hidden.seq + 1)
+  t.alike(list.hiddenPosts, [ref(A, 7), ref(B, 4)].sort())
+  t.alike(verifyHiddenList(list, ctx.association), { ok: true })
+  const last = logLines(ctx.modDir).pop()
+  t.alike([last.op, last.post, last.seq, last.source], ['hide', ref(A, 7), 2, 'painel'])
+  t.is(readList(ctx.modDir).signature, first.signature, 'no new snapshot')
+  t.alike(pub.sent, [[first.signature, undefined], [list.signature, CH2]], 'the snapshot first, then the list on channel 2')
+
+  const acks = srv.byPath('/account/mod/api/ack')
+  t.is(acks.length, 1)
+  t.alike(acks[0].body.changeIds, ['h1'])
+  t.is(acks[0].body.hiddenList.signature, list.signature)
+  t.is(acks[0].body.snapshot.signature, first.signature)
+  // pull over the two-byte body, ack over the three-key body.
+  verifySignatures(t, ctx, srv)
+  const fields = { origin: srv.origin, association: ctx.association, moderator: ctx.moderator, nonce: acks[0].body.nonce, op: 'ack' }
+  const twoKey = canonicalBody('ack', { changeIds: acks[0].body.changeIds, snapshot: acks[0].body.snapshot })
+  t.alike(verifyModRequest({ ...fields, body: twoKey }, acks[0].body.signature), { ok: false, reason: 'bad-signature' }, 'the signature binds the hidden list')
+
+  // --json reports the hidden list's seq.
+  srv.pull = { changes: [], hides: [hideRow('h1', ref(A, 7))], published: { snapshot: first } }
+  const json = await run(ctx, srv, pub.publish, { yes: true, json: true })
+  t.is(json.error, null, json.error && json.error.message)
+  const out = JSON.parse(json.lines[0])
+  t.is(out.hiddenSeq, 2)
+  t.alike(out.changeIds, ['h1'])
+})
+
+test('an answer without hides keeps the pull and ack bytes as before', async (t) => {
+  await testnet(t)
+  const ctx = setup(t)
+  const { first } = seedBoth(t, ctx.modDir)
+  const srv = await fakeServer(t)
+  const pub = publisher(true)
+  for (const pull of [{ changes: [blockRow('c1', A)], published: { snapshot: first } }, { changes: [blockRow('c2', C)], hides: [], published: { snapshot: null } }]) {
+    srv.pull = pull
+    const res = await run(ctx, srv, pub.publish)
+    t.is(res.error, null, res.error && res.error.message)
+    t.absent(res.lines[res.lines.length - 1].includes('ocultas'), 'the final line is unchanged')
+    const acks = srv.byPath('/account/mod/api/ack')
+    const body = acks[acks.length - 1].body
+    t.alike(Object.keys(body).sort(), ['cert', 'changeIds', 'nonce', 'signature', 'snapshot'], 'no hiddenList')
+    const fields = { origin: srv.origin, association: ctx.association, moderator: ctx.moderator, nonce: body.nonce, op: 'ack', body: canonicalBody('ack', { changeIds: body.changeIds, snapshot: body.snapshot }) }
+    t.alike(verifyModRequest(fields, body.signature), { ok: true }, 'signed over the two-key body')
+  }
+  t.is(readHidden(ctx.modDir).seq, 1, 'the hidden list is untouched')
+})
+
+test('a hide by the AI, by the account owner, or with an unknown key signs nothing', async (t) => {
+  await testnet(t)
+  const ctx = setup(t)
+  const { first } = seedBoth(t, ctx.modDir)
+  const srv = await fakeServer(t)
+  const pub = publisher(true)
+  const before = snapshotOf(ctx.modDir)
+  const good = hideRow('h1', ref(A, 7))
+  const bad = [
+    { ...good, actor: 'ia' },
+    { ...good, actor: 'titular' },
+    { ...good, by: 'x' },
+    (({ actor, ...rest }) => rest)(good),
+    { ...good, op: 'block' },
+    { ...good, post: A + ':07' },
+    { ...good, post: A.toUpperCase() + ':7' },
+    { ...good, post: A + ':0' },
+    { ...good, at: 'ontem' }
+  ]
+  for (const h of bad) {
+    srv.pull = { changes: [], hides: [h], published: { snapshot: first } }
+    for (const yes of [false, true]) {
+      const res = await run(ctx, srv, pub.publish, { yes })
+      t.is(res.error && res.error.message, 'resposta inválida do servidor', JSON.stringify(h))
+    }
+  }
+  // An id shared with a change, a repeated id, more hides than one list holds.
+  t.is(MAX_HIDES, MAX_HIDDEN_POSTS)
+  for (const pull of [
+    { changes: [blockRow('h1', A)], hides: [good], published: { snapshot: first } },
+    { changes: [], hides: [good, { ...good, post: ref(A, 8) }], published: { snapshot: first } },
+    { changes: [], hides: manyHides(MAX_HIDES + 1), published: { snapshot: first } },
+    { changes: [], hides: null, published: { snapshot: first } }
+  ]) {
+    srv.pull = pull
+    const res = await run(ctx, srv, pub.publish)
+    t.is(res.error && res.error.message, 'resposta inválida do servidor')
+  }
+  t.alike(snapshotOf(ctx.modDir), before, 'nothing signed or logged')
+  t.is(pub.calls.length, 0)
+  t.is(srv.byPath('/account/mod/api/ack').length, 0)
+})
+
+test('--yes signs a human block and holds a hide, an unhide and an AI block', async (t) => {
+  await testnet(t)
+  const ctx = setup(t)
+  const { hidden } = seedBoth(t, ctx.modDir)
+  const srv = await fakeServer(t)
+  const pub = publisher(true)
+  srv.pull = {
+    changes: [blockRow('c1', C), blockRow('c2', A, 'ia')],
+    hides: [hideRow('h1', ref(A, 7)), hideRow('h2', ref(B, 4), 'unhide')],
+    published: { snapshot: readList(ctx.modDir) }
+  }
+  const res = await run(ctx, srv, pub.publish, { yes: true })
+  t.is(res.error, null, res.error && res.error.message)
+  t.alike(res.asked, [])
+  t.alike(res.lines, [
+    'bloquear ' + C,
+    'bloquear ' + A + ' (ia)' + HELD_NOTE,
+    'ocultar ' + ref(A, 7),
+    'desocultar ' + ref(B, 4) + ' (oculta pela operação)',
+    'ocultações aguardando revisão no terminal: 1',
+    'desocultações aguardando revisão no terminal: 1',
+    'aplicado: seq 2, 2 chaves bloqueadas'
+  ])
+  const signed = readList(ctx.modDir)
+  t.alike(signed.blocked, [C, X].sort(), 'the human block is signed, the AI block is not')
+  t.ok(pub.sent.some(([sig, ch]) => sig === signed.signature && ch === undefined), 'the block is published')
+  t.is(readHidden(ctx.modDir).signature, hidden.signature, 'the hidden list is not re-signed')
+  t.is(readHidden(ctx.modDir).seq, hidden.seq)
+  const acks = srv.byPath('/account/mod/api/ack')
+  t.is(acks.length, 1)
+  t.alike(acks[0].body.changeIds, ['c1'], 'the hide, the unhide and the AI block stay pending')
+  t.absent('hiddenList' in acks[0].body)
+
+  // --json counts the held hide and unhide with the held AI block.
+  srv.pull = { changes: [blockRow('c2', A, 'ia')], hides: [hideRow('h1', ref(A, 7)), hideRow('h2', ref(B, 4), 'unhide')], published: { snapshot: signed } }
+  const json = await run(ctx, srv, pub.publish, { yes: true, json: true })
+  t.is(json.error, null, json.error && json.error.message)
+  const out = JSON.parse(json.lines[0])
+  t.is(out.outcome, 'nada')
+  t.is(out.held, 3)
+  t.absent('hiddenSeq' in out)
+  t.is(srv.byPath('/account/mod/api/ack').length, 1)
+  t.is(readHidden(ctx.modDir).signature, hidden.signature)
+})
+
+test('--yes holds 101 net hides with no error and still signs the blocks; held hides do not use the block cap', async (t) => {
+  await testnet(t)
+  const ctx = setup(t)
+  const { first, hidden } = seedBoth(t, ctx.modDir)
+  const srv = await fakeServer(t)
+  const pub = publisher(true)
+  srv.pull = { changes: [blockRow('c1', A)], hides: manyHides(101), published: { snapshot: first } }
+  const over = await run(ctx, srv, pub.publish, { yes: true })
+  t.is(over.error, null, over.error && over.error.message)
+  t.alike(over.lines.slice(-2), ['ocultações aguardando revisão no terminal: 101', 'aplicado: seq 2, 2 chaves bloqueadas'])
+  t.is(readHidden(ctx.modDir).signature, hidden.signature, 'no hide signed')
+  t.alike(readList(ctx.modDir).blocked, [A, X].sort(), 'the block is signed')
+  let acks = srv.byPath('/account/mod/api/ack')
+  t.alike(acks[0].body.changeIds, ['c1'], 'the hides stay pending')
+  t.absent('hiddenList' in acks[0].body)
+
+  // 100 human blocks pass beside 100 held hides.
+  srv.pull = { changes: manyBlocks(100), hides: manyHides(100), published: { snapshot: readList(ctx.modDir) } }
+  const cap = await run(ctx, srv, pub.publish, { yes: true })
+  t.is(cap.error, null, cap.error && cap.error.message)
+  t.is(readList(ctx.modDir).blocked.length, 102)
+  t.is(readHidden(ctx.modDir).signature, hidden.signature, 'still no hide signed')
+  acks = srv.byPath('/account/mod/api/ack')
+  t.is(acks[1].body.changeIds.length, 100)
+  t.absent('hiddenList' in acks[1].body)
+})
+
+test('at a terminal 101 net hides are signed after the confirmation', async (t) => {
+  await testnet(t)
+  const ctx = setup(t)
+  const { first } = seedBoth(t, ctx.modDir)
+  const srv = await fakeServer(t)
+  const pub = publisher(true)
+  srv.pull = { changes: [], hides: manyHides(101), published: { snapshot: first } }
+  const res = await run(ctx, srv, pub.publish)
+  t.is(res.error, null, res.error && res.error.message)
+  t.alike(res.asked, [CONFIRM])
+  t.is(readHidden(ctx.modDir).hiddenPosts.length, 102)
+  t.is(srv.byPath('/account/mod/api/ack')[0].body.changeIds.length, 101)
+})
+
+test('an unhide of a post the operator hid is marked and needs a second confirmation', async (t) => {
+  await testnet(t)
+  const ctx = setup(t)
+  const { first } = seedBoth(t, ctx.modDir)
+  const srv = await fakeServer(t)
+  const pub = publisher(true)
+  srv.pull = { changes: [], hides: [hideRow('h1', ref(C, 1))], published: { snapshot: first } }
+  t.is((await run(ctx, srv, pub.publish)).error, null)
+
+  srv.pull = { changes: [], hides: [hideRow('h2', ref(B, 4), 'unhide'), hideRow('h3', ref(C, 1), 'unhide')], published: { snapshot: first } }
+  const res = await run(ctx, srv, pub.publish, {}, ['s', 'n'])
+  t.is(res.error, null, res.error && res.error.message)
+  t.alike(res.asked, [CONFIRM, CONFIRM_HIDE_OPERATOR])
+  t.alike(res.lines, [
+    'desocultar ' + ref(B, 4) + ' (oculta pela operação)',
+    'desocultar ' + ref(C, 1),
+    'desocultações aguardando revisão no terminal: 1',
+    'aplicado: seq 1, 1 chaves bloqueadas, 1 publicações ocultas (lista seq 3)'
+  ])
+  t.alike(readHidden(ctx.modDir).hiddenPosts, [ref(B, 4)], 'the operator hide stays')
+  const acks = srv.byPath('/account/mod/api/ack')
+  t.alike(acks[acks.length - 1].body.changeIds, ['h3'], 'the unhide of B:4 is held')
+
+  // Accepted, the operator hide goes too.
+  srv.pull = { changes: [], hides: [hideRow('h2', ref(B, 4), 'unhide')], published: { snapshot: first } }
+  const both = await run(ctx, srv, pub.publish, {}, ['s', 's'])
+  t.is(both.error, null, both.error && both.error.message)
+  t.alike(both.asked, [CONFIRM, CONFIRM_HIDE_OPERATOR])
+  t.alike(readHidden(ctx.modDir).hiddenPosts, [])
+})
+
+test('a dir with no hidden-posts list refuses hides without --new-list and starts one with it, keeping the blocklist', async (t) => {
+  await testnet(t)
+  const ctx = setup(t)
+  const first = seedList(t, ctx.modDir, X)
+  const srv = await fakeServer(t)
+  const pub = publisher(true)
+  srv.pull = { changes: [], hides: [hideRow('h1', ref(A, 7))], published: { snapshot: first } }
+  const before = snapshotOf(ctx.modDir)
+  const refused = await run(ctx, srv, pub.publish)
+  t.ok(refused.error && refused.error.message.startsWith('este diretório não tem lista de publicações ocultas'), refused.error && refused.error.message)
+  t.alike(snapshotOf(ctx.modDir), before, 'nothing signed')
+  t.is(pub.calls.length, 0)
+  t.is(srv.byPath('/account/mod/api/ack').length, 0, 'nothing acked')
+
+  const res = await run(ctx, srv, pub.publish, { newList: true })
+  t.is(res.error, null, res.error && res.error.message)
+  const list = readHidden(ctx.modDir)
+  t.is(list.seq, 1)
+  t.alike(list.hiddenPosts, [ref(A, 7)])
+  t.is(readList(ctx.modDir).signature, first.signature, 'the blocklist is kept')
+  t.alike(pub.sent, [[first.signature, undefined], [list.signature, CH2]])
+  t.is(srv.byPath('/account/mod/api/ack')[0].body.hiddenList.signature, list.signature)
+})
+
+test('--yes with no hidden-posts list holds every post, a net-zero pair included, and still signs a human block', async (t) => {
+  await testnet(t)
+  const ctx = setup(t)
+  const first = seedList(t, ctx.modDir, X)
+  const srv = await fakeServer(t)
+  const pub = publisher(true)
+  srv.pull = { changes: [blockRow('c1', A)], hides: [hideRow('h1', ref(C, 1)), hideRow('h2', ref(A, 7)), hideRow('h3', ref(A, 7), 'unhide')], published: { snapshot: first } }
+
+  // No hidden-posts list and no --new-list: a terminal stops, signing nothing.
+  const before = snapshotOf(ctx.modDir)
+  const terminal = await run(ctx, srv, pub.publish)
+  t.ok(terminal.error && terminal.error.message.startsWith('este diretório não tem lista de publicações ocultas'))
+  t.alike(snapshotOf(ctx.modDir), before)
+  t.is(srv.byPath('/account/mod/api/ack').length, 0)
+
+  const res = await run(ctx, srv, pub.publish, { yes: true })
+  t.is(res.error, null, res.error && res.error.message)
+  t.alike(res.lines, ['bloquear ' + A, 'ocultar ' + ref(C, 1), 'não estava oculta ' + ref(A, 7), 'ocultações aguardando revisão no terminal: 2', 'aplicado: seq 2, 2 chaves bloqueadas'])
+  t.is(readHidden(ctx.modDir), null)
+  t.alike(pub.sent, [[readList(ctx.modDir).signature, undefined]])
+  const acks = srv.byPath('/account/mod/api/ack')
+  t.alike(acks[0].body.changeIds, ['c1'], 'every hide row stays pending')
+  t.absent('hiddenList' in acks[0].body)
+
+  // --new-list does not let --yes start a hidden-posts list, not even for a
+  // row that changes nothing: a first list only comes from a terminal.
+  srv.pull = { changes: [], hides: [hideRow('h4', ref(B, 2), 'unhide')], published: { snapshot: readList(ctx.modDir) } }
+  const fresh = await run(ctx, srv, pub.publish, { yes: true, newList: true })
+  t.is(fresh.error, null, fresh.error && fresh.error.message)
+  t.alike(fresh.lines, ['não estava oculta ' + ref(B, 2), 'ocultações aguardando revisão no terminal: 1', 'nada a aplicar'])
+  t.is(readHidden(ctx.modDir), null, 'no hidden-posts list started')
+  t.is(srv.byPath('/account/mod/api/ack').length, 1, 'nothing more acked')
+})
+
+test('--new-list with both lists is refused before the pull; with a blocklist and only blocks pending it is unused', async (t) => {
+  await testnet(t)
+  const ctx = setup(t)
+  const first = seedList(t, ctx.modDir, X)
+  const srv = await fakeServer(t)
+  const pub = publisher(true)
+  srv.pull = { changes: [blockRow('c1', A)], hides: [], published: { snapshot: first } }
+  const res = await run(ctx, srv, pub.publish, { newList: true })
+  t.is(res.error, null, res.error && res.error.message)
+  t.alike(res.lines, ['bloquear ' + A, 'aplicado: seq 2, 2 chaves bloqueadas'])
+  t.is(readHidden(ctx.modDir), null, 'no hidden-posts list started')
+  t.is(srv.byPath('/account/mod/api/ack').length, 1)
+
+  t.is(cli(['mod', 'hide', B, '4', '--new-list', '--no-publish', '--data', ctx.modDir]).status, 0)
+  const requests = srv.requests.length
+  const both = await run(ctx, srv, pub.publish, { newList: true })
+  t.is(both.error && both.error.message, 'este diretório já tem uma lista')
+  t.is(srv.requests.length, requests, 'refused before any request')
+})
+
+test('a dir with no list at all needs --new-list for a hide, then signs both first lists', async (t) => {
+  await testnet(t)
+  const ctx = setup(t)
+  const srv = await fakeServer(t)
+  const pub = publisher(true)
+  srv.pull = { changes: [], hides: [hideRow('h1', ref(A, 7))], published: { snapshot: null } }
+  const refused = await run(ctx, srv, pub.publish)
+  t.ok(refused.error && refused.error.message.startsWith('este diretório não tem lista anterior'), refused.error && refused.error.message)
+  t.absent(fs.existsSync(path.join(ctx.modDir, 'hidden-posts.json')), 'nothing written')
+  t.absent(fs.existsSync(path.join(ctx.modDir, 'blocklist.json')))
+  const yes = await run(ctx, srv, pub.publish, { yes: true })
+  t.is(yes.error, null, yes.error && yes.error.message)
+  t.alike(yes.lines, ['ocultar ' + ref(A, 7), 'ocultações aguardando revisão no terminal: 1', 'nada a aplicar'])
+  t.is(srv.byPath('/account/mod/api/ack').length, 0)
+
+  const res = await run(ctx, srv, pub.publish, { newList: true })
+  t.is(res.error, null, res.error && res.error.message)
+  t.is(readList(ctx.modDir).seq, 1)
+  t.alike(readHidden(ctx.modDir).hiddenPosts, [ref(A, 7)])
+  t.alike(res.lines, ['ocultar ' + ref(A, 7), 'aplicado: seq 1, 0 chaves bloqueadas, 1 publicações ocultas (lista seq 1)'])
+  t.alike(srv.byPath('/account/mod/api/ack')[0].body.changeIds, ['h1'])
+})
+
+test('a full hidden-posts list fails before any write; --yes holds the hide and signs the block', async (t) => {
+  await testnet(t)
+  const ctx = setup(t)
+  const first = seedList(t, ctx.modDir, X)
+  const kp = loadKeyPairFile(path.join(ctx.modDir, 'moderator.json'))
+  const cert = JSON.parse(fs.readFileSync(path.join(ctx.modDir, 'moderator-cert.json'), 'utf8'))
+  const refs = new Array(MAX_HIDDEN_POSTS).fill(0).map((_, i) => ref(B, i + 1))
+  const full = createHiddenList({ seq: 1, hiddenPosts: refs }, kp, cert)
+  fs.writeFileSync(path.join(ctx.modDir, 'hidden-posts.json'), JSON.stringify({ v: 1, list: full }), { mode: 0o600 })
+  const srv = await fakeServer(t)
+  const pub = publisher(true)
+  srv.pull = { changes: [blockRow('c1', A)], hides: [hideRow('h1', ref(A, 7))], published: { snapshot: first } }
+  const before = snapshotOf(ctx.modDir)
+  const terminal = await run(ctx, srv, pub.publish)
+  t.is(terminal.error && terminal.error.message, 'lista cheia (máximo ' + MAX_HIDDEN_POSTS + ')')
+  t.alike(snapshotOf(ctx.modDir), before, 'nothing written')
+  t.is(pub.calls.length, 0)
+  t.is(srv.byPath('/account/mod/api/ack').length, 0)
+
+  const res = await run(ctx, srv, pub.publish, { yes: true })
+  t.is(res.error, null, res.error && res.error.message)
+  t.alike(res.lines.slice(-2), ['ocultações aguardando revisão no terminal: 1', 'aplicado: seq 2, 2 chaves bloqueadas'])
+  t.is(readHidden(ctx.modDir).signature, full.signature)
+  t.alike(srv.byPath('/account/mod/api/ack')[0].body.changeIds, ['c1'])
+})
+
+test('a failed channel 2 publish sends no ack; the next run acks the same list', async (t) => {
+  await testnet(t)
+  const ctx = setup(t)
+  const { first } = seedBoth(t, ctx.modDir)
+  const srv = await fakeServer(t)
+  let hiddenDelivered = false
+  const pub = publisher((protocol) => protocol === undefined || hiddenDelivered)
+  srv.pull = { changes: [], hides: [hideRow('h1', ref(A, 7))], published: { snapshot: first } }
+  const failed = await run(ctx, srv, pub.publish)
+  t.ok(failed.error, 'the run fails')
+  t.is(srv.byPath('/account/mod/api/ack').length, 0, 'no ack')
+  const list = readHidden(ctx.modDir)
+  t.is(list.seq, 2)
+
+  hiddenDelivered = true
+  const res = await run(ctx, srv, pub.publish)
+  t.is(res.error, null, res.error && res.error.message)
+  t.alike(res.asked, [], 'nothing left to confirm')
+  t.alike(res.lines, ['já estava oculta ' + ref(A, 7), 'aplicado: seq 1, 1 chaves bloqueadas, 2 publicações ocultas (lista seq 2)'])
+  t.is(readHidden(ctx.modDir).signature, list.signature, 'no seq bump')
+  t.alike(pub.sent.slice(2), [[first.signature, undefined], [list.signature, CH2]])
+  const acks = srv.byPath('/account/mod/api/ack')
+  t.is(acks.length, 1)
+  t.is(acks[0].body.hiddenList.signature, list.signature)
+})
+
+test('under --yes a hide and its compensating unhide sign no edit and ack both ids', async (t) => {
+  await testnet(t)
+  const ctx = setup(t)
+  const { first, hidden } = seedBoth(t, ctx.modDir)
+  const srv = await fakeServer(t)
+  const pub = publisher(true)
+  srv.pull = { changes: [], hides: [hideRow('h1', ref(A, 7)), hideRow('h2', ref(A, 7), 'unhide')], published: { snapshot: first } }
+  const res = await run(ctx, srv, pub.publish, { yes: true })
+  t.is(res.error, null, res.error && res.error.message)
+  t.alike(res.lines, ['não estava oculta ' + ref(A, 7), 'aplicado: seq 1, 1 chaves bloqueadas, 1 publicações ocultas (lista seq 1)'])
+  t.is(readHidden(ctx.modDir).signature, hidden.signature, 'no new list')
+  const acks = srv.byPath('/account/mod/api/ack')
+  t.alike(acks[0].body.changeIds, ['h1', 'h2'])
+  t.is(acks[0].body.hiddenList.signature, hidden.signature)
+})
+
+test('after a rotation the old moderator hidden-posts list is re-signed before the ack', async (t) => {
+  await testnet(t)
+  const old = setup(t)
+  const { first } = seedBoth(t, old.modDir)
+  const ctx = addModerator(t, old, 'mod2')
+  for (const f of ['blocklist.json', 'hidden-posts.json']) fs.copyFileSync(path.join(old.modDir, f), path.join(ctx.modDir, f))
+  const srv = await fakeServer(t)
+  const pub = publisher(true)
+  srv.pull = { changes: [], hides: [hideRow('h1', ref(B, 4))], published: { snapshot: first } }
+  const res = await run(ctx, srv, pub.publish)
+  t.is(res.error, null, res.error && res.error.message)
+  const list = readHidden(ctx.modDir)
+  const snapshot = readList(ctx.modDir)
+  t.is(list.moderator, ctx.moderator)
+  t.is(list.seq, 2)
+  t.alike(list.hiddenPosts, [ref(B, 4)])
+  t.is(snapshot.moderator, ctx.moderator, 'the snapshot is re-signed with it')
+  t.alike(res.lines, ['já estava oculta ' + ref(B, 4), 'confirmado: seq 2, 1 publicações ocultas (lista seq 2)'])
+  t.alike(pub.sent, [[snapshot.signature, undefined], [list.signature, CH2]])
+  const acks = srv.byPath('/account/mod/api/ack')
+  t.is(acks.length, 1)
+  t.is(acks[0].body.hiddenList.moderator, ctx.moderator)
+  t.is(acks[0].body.snapshot.signature, snapshot.signature)
+  verifySignatures(t, ctx, srv)
+})
+
+test('a renewed certificate of the same key re-signs both stored lists before acking a hide that needs no edit', async (t) => {
+  await testnet(t)
+  const ctx = setup(t)
+  const { first, hidden } = seedBoth(t, ctx.modDir)
+  const oldCert = JSON.parse(fs.readFileSync(path.join(ctx.modDir, 'moderator-cert.json'), 'utf8'))
+  const renewed = assoc.issueModeratorCertificate(ctx.assocDir, { moderator: ctx.moderator })
+  t.ok(Date.parse(renewed.date) > Date.parse(oldCert.date), 'the renewal is newer')
+  fs.writeFileSync(path.join(ctx.modDir, 'moderator-cert.json'), JSON.stringify(renewed), { mode: 0o600 })
+  t.is(first.moderatorDate, oldCert.date)
+  t.is(hidden.moderatorDate, oldCert.date)
+  const srv = await fakeServer(t)
+  const pub = publisher(true)
+  srv.pull = { changes: [], hides: [hideRow('h1', ref(B, 4))], published: { snapshot: first } }
+  const res = await run(ctx, srv, pub.publish, { yes: true })
+  t.is(res.error, null, res.error && res.error.message)
+  const list = readHidden(ctx.modDir)
+  const snapshot = readList(ctx.modDir)
+  t.is(list.moderatorDate, renewed.date, 'the hidden-posts list is re-signed under the renewal')
+  t.is(snapshot.moderatorDate, renewed.date, 'the blocklist is re-signed under the renewal')
+  t.alike(list.hiddenPosts, hidden.hiddenPosts, 'same posts')
+  t.alike(snapshot.blocked, first.blocked, 'same keys')
+  t.is(list.seq, hidden.seq + 1)
+  t.is(snapshot.seq, first.seq + 1)
+  t.alike(pub.sent, [[snapshot.signature, undefined], [list.signature, CH2]])
+  const acks = srv.byPath('/account/mod/api/ack')
+  t.is(acks.length, 1)
+  t.alike(acks[0].body.changeIds, ['h1'])
+  t.is(acks[0].body.snapshot.signature, snapshot.signature)
+  t.is(acks[0].body.hiddenList.signature, list.signature)
+})
+
+test('at a terminal a hide with no hidden-posts list fails before the question', async (t) => {
+  await testnet(t)
+  const ctx = setup(t)
+  const first = seedList(t, ctx.modDir, X)
+  const srv = await fakeServer(t)
+  const pub = publisher(true)
+  srv.pull = { changes: [blockRow('c1', A)], hides: [hideRow('h1', ref(A, 7))], published: { snapshot: first } }
+  const before = snapshotOf(ctx.modDir)
+  const res = await run(ctx, srv, pub.publish)
+  t.ok(res.error && res.error.message.startsWith('este diretório não tem lista de publicações ocultas'), res.error && res.error.message)
+  t.alike(res.asked, [], 'never asked')
+  t.alike(snapshotOf(ctx.modDir), before, 'nothing signed')
+  t.is(pub.calls.length, 0)
+  t.is(srv.byPath('/account/mod/api/ack').length, 0, 'nothing acked')
+})
+
+test('after a rotation whose publish failed, the next run publishes the stored re-signed lists before the ack', async (t) => {
+  await testnet(t)
+  const old = setup(t)
+  const { first } = seedBoth(t, old.modDir)
+  const ctx = addModerator(t, old, 'mod2')
+  for (const f of ['blocklist.json', 'hidden-posts.json']) fs.copyFileSync(path.join(old.modDir, f), path.join(ctx.modDir, f))
+  const srv = await fakeServer(t)
+  let delivered = false
+  const pub = publisher(() => delivered)
+  srv.pull = { changes: [], hides: [hideRow('h1', ref(A, 7))], published: { snapshot: first } }
+  const failed = await run(ctx, srv, pub.publish)
+  t.ok(failed.error, 'the publish failed')
+  t.is(srv.byPath('/account/mod/api/ack').length, 0)
+  const snapshot = readList(ctx.modDir)
+  const list = readHidden(ctx.modDir)
+  t.is(snapshot.moderator, ctx.moderator, 'the blocklist was re-signed on disk')
+  t.is(list.moderator, ctx.moderator)
+  t.alike(list.hiddenPosts, [ref(A, 7), ref(B, 4)].sort())
+
+  // The retry signs nothing new (applyHidden is not called again) and sends
+  // what is stored: the re-signed blocklist, then the list.
+  delivered = true
+  pub.sent.length = 0
+  const res = await run(ctx, srv, pub.publish)
+  t.is(res.error, null, res.error && res.error.message)
+  t.is(readList(ctx.modDir).signature, snapshot.signature, 'no new snapshot')
+  t.is(readHidden(ctx.modDir).signature, list.signature, 'no new list')
+  t.alike(pub.sent, [[snapshot.signature, undefined], [list.signature, CH2]])
+  const acks = srv.byPath('/account/mod/api/ack')
+  t.is(acks.length, 1)
+  t.is(acks[0].body.snapshot.signature, snapshot.signature)
+  t.is(acks[0].body.hiddenList.signature, list.signature)
+  t.alike(acks[0].body.changeIds, ['h1'])
 })

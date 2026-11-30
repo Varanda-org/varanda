@@ -13,10 +13,12 @@ const {
   PREFIX,
   OPS,
   SNAPSHOT_KEYS,
+  HIDDEN_LIST_KEYS,
   NONCE_RE,
   MAX_CHANGE_IDS,
   isOrigin,
   canonicalSnapshot,
+  canonicalHiddenList,
   canonicalBody,
   modRequestPayload,
   signModRequest,
@@ -46,6 +48,17 @@ const SNAPSHOT = {
   signature: 'ff'.repeat(64)
 }
 const CHANGE_IDS = ['c2', 'a1', 'b_3-x']
+// Shape only: canonicalHiddenList does not verify signatures.
+const HIDDEN_LIST = {
+  v: 1,
+  seq: 3,
+  date: 1760000000001,
+  hiddenPosts: ['aa'.repeat(32) + ':0000000000000004', 'bb'.repeat(32) + ':0000000000000012'],
+  moderator: MODERATOR,
+  moderatorDate: 1750000000000,
+  moderatorSignature: 'ee'.repeat(64),
+  signature: 'dd'.repeat(64)
+}
 
 function pullFields (extra = {}) {
   return { origin: ORIGIN, association: ASSOCIATION, moderator: MODERATOR, nonce: NONCE, op: 'pull', body: canonicalBody('pull'), ...extra }
@@ -60,6 +73,8 @@ test('constants', (t) => {
   t.alike([...OPS], ['pull', 'ack'])
   t.ok(Object.isFrozen(OPS))
   t.alike([...SNAPSHOT_KEYS], blocklist.SNAPSHOT_KEYS, 'same keys and order as blocklist.js')
+  t.alike([...HIDDEN_LIST_KEYS], blocklist.HIDDEN_KEYS, 'same hidden-list keys and order as blocklist.js')
+  t.ok(Object.isFrozen(HIDDEN_LIST_KEYS))
   t.is(MAX_CHANGE_IDS, 4096)
   t.ok(MAX_CHANGE_IDS <= blocklist.MAX_BLOCKED, 'one ack never names more changes than one snapshot holds')
   t.ok(NONCE_RE.test('A-_9'.repeat(32)))
@@ -131,6 +146,80 @@ test('the ack body is canonical: order of changeIds does not matter, content doe
   t.alike(verifyModRequest(ackFields({ body: pretty }), signature), { ok: false, reason: 'bad-signature' }, 'pretty body fails')
   const reparsed = JSON.parse(b4a.toString(pretty, 'utf8'))
   t.alike(canonicalBody('ack', reparsed), base, 'parsing then rebuilding gives the canonical bytes')
+})
+
+test('ack body with a hidden list: the two-key bytes are unchanged', (t) => {
+  // Literal bytes of the two-key ack as it was before hiddenList existed.
+  const twoKey = '{"changeIds":["a1","b_3-x","c2"],"snapshot":{"v":1,"seq":7,"date":1760000000000,"blocked":["' + 'aa'.repeat(32) + '","' + 'bb'.repeat(32) + '"],"revokedIssuers":[],"moderator":"' + MODERATOR + '","moderatorDate":1750000000000,"moderatorSignature":"' + 'ee'.repeat(64) + '","signature":"' + 'ff'.repeat(64) + '"}}'
+  const body = canonicalBody('ack', { changeIds: CHANGE_IDS, snapshot: SNAPSHOT })
+  t.is(b4a.toString(body, 'utf8'), twoKey)
+  t.is(b4a.toString(crypto.hash(body), 'hex'), '109d72a96451531fccdad63fe3fef1ad264387df4edc7640685ab7cc1dba964a')
+  t.is(b4a.toString(canonicalBody('pull'), 'utf8'), '{}', 'the pull body is still {}')
+})
+
+test('ack body with a hidden list: canonical order of the 3 keys and the 8 list keys', (t) => {
+  const expected = '{"changeIds":["a1","b_3-x","c2"],"snapshot":' + JSON.stringify(canonicalSnapshot(SNAPSHOT)) +
+    ',"hiddenList":{"v":1,"seq":3,"date":1760000000001,"hiddenPosts":["' + 'aa'.repeat(32) + ':0000000000000004","' + 'bb'.repeat(32) + ':0000000000000012"],"moderator":"' + MODERATOR + '","moderatorDate":1750000000000,"moderatorSignature":"' + 'ee'.repeat(64) + '","signature":"' + 'dd'.repeat(64) + '"}}'
+  const base = canonicalBody('ack', { changeIds: CHANGE_IDS, snapshot: SNAPSHOT, hiddenList: HIDDEN_LIST })
+  t.is(b4a.toString(base, 'utf8'), expected)
+  const parsed = JSON.parse(b4a.toString(base, 'utf8'))
+  t.alike(Object.keys(parsed), ['changeIds', 'snapshot', 'hiddenList'])
+  t.alike(Object.keys(parsed.hiddenList), [...HIDDEN_LIST_KEYS])
+
+  const shuffled = {}
+  for (const k of [...HIDDEN_LIST_KEYS].reverse()) shuffled[k] = HIDDEN_LIST[k]
+  const shuffledSnapshot = {}
+  for (const k of [...SNAPSHOT_KEYS].reverse()) shuffledSnapshot[k] = SNAPSHOT[k]
+  t.alike(canonicalBody('ack', { hiddenList: shuffled, snapshot: shuffledSnapshot, changeIds: ['b_3-x', 'c2', 'a1'] }), base, 'input key order does not matter')
+  t.alike(Object.keys(canonicalHiddenList(shuffled)), [...HIDDEN_LIST_KEYS])
+  t.alike(canonicalBody('ack', JSON.parse(b4a.toString(base, 'utf8'))), base, 'parsing then rebuilding gives the canonical bytes')
+  t.unlike(canonicalBody('ack', { changeIds: CHANGE_IDS, snapshot: SNAPSHOT, hiddenList: { ...HIDDEN_LIST, seq: 4 } }), base, 'changed list: other bytes')
+})
+
+test('ack body with a hidden list: shape checks', (t) => {
+  const c = canonicalHiddenList(HIDDEN_LIST)
+  t.alike(c, HIDDEN_LIST)
+  t.not(c.hiddenPosts, HIDDEN_LIST.hiddenPosts, 'hiddenPosts is a fresh array')
+
+  t.exception.all(() => canonicalHiddenList({ ...HIDDEN_LIST, extra: 1 }), /TypeError/, 'extra list key')
+  t.exception.all(() => canonicalBody('ack', { changeIds: CHANGE_IDS, snapshot: SNAPSHOT, hiddenList: { ...HIDDEN_LIST, extra: 1 } }), /TypeError/, 'ack with an extra list key')
+  for (const k of HIDDEN_LIST_KEYS) {
+    const h = { ...HIDDEN_LIST }
+    delete h[k]
+    t.exception.all(() => canonicalHiddenList(h), /TypeError/, 'missing ' + k)
+    t.exception.all(() => canonicalBody('ack', { changeIds: CHANGE_IDS, snapshot: SNAPSHOT, hiddenList: h }), /TypeError/, 'ack list without ' + k)
+  }
+  // Same key count as HIDDEN_LIST_KEYS, so only the per-key check catches it.
+  for (const k of HIDDEN_LIST_KEYS) {
+    const h = { ...HIDDEN_LIST, extra: 1 }
+    delete h[k]
+    t.exception.all(() => canonicalHiddenList(h), /TypeError/, k + ' swapped for an unknown key')
+    t.exception.all(() => canonicalBody('ack', { changeIds: CHANGE_IDS, snapshot: SNAPSHOT, hiddenList: h }), /TypeError/, 'ack list with ' + k + ' swapped for an unknown key')
+  }
+  const swapped = { ...HIDDEN_LIST, blocked: [] }
+  delete swapped.hiddenPosts
+  t.exception.all(() => canonicalHiddenList(swapped), /TypeError/, 'swapped key')
+  t.exception.all(() => canonicalHiddenList({ ...HIDDEN_LIST, hiddenPosts: 'x' }), /TypeError/, 'hiddenPosts not an array')
+  for (const bad of [null, undefined, [], 'x', 1, new Map(), SNAPSHOT]) {
+    t.exception.all(() => canonicalHiddenList(bad), /TypeError/, 'not a hidden list')
+  }
+
+  t.exception.all(() => canonicalBody('ack', { changeIds: CHANGE_IDS, snapshot: SNAPSHOT, hiddenList: null }), /TypeError/, 'hiddenList null')
+  t.exception.all(() => canonicalBody('ack', { changeIds: CHANGE_IDS, snapshot: SNAPSHOT, hiddenList: undefined }), /TypeError/, 'hiddenList undefined')
+  t.exception.all(() => canonicalBody('ack', { changeIds: CHANGE_IDS, snapshot: SNAPSHOT, hiddenList: HIDDEN_LIST, extra: 1 }), /TypeError/, 'forged fourth key')
+  t.exception.all(() => canonicalBody('ack', { changeIds: CHANGE_IDS, hiddenList: HIDDEN_LIST }), /TypeError/, 'hidden list without a snapshot')
+  t.exception.all(() => canonicalBody('ack', { snapshot: SNAPSHOT, hiddenList: HIDDEN_LIST }), /TypeError/, 'hidden list without changeIds')
+  t.exception.all(() => canonicalBody('ack', { changeIds: CHANGE_IDS, snapshot: SNAPSHOT, hiddenlist: HIDDEN_LIST }), /TypeError/, 'misspelled key')
+})
+
+test('ack body with a hidden list: a two-key signature does not cover the three-key body', (t) => {
+  const signature = signModRequest(ackFields(), MOD_KP)
+  t.alike(verifyModRequest(ackFields(), signature), { ok: true })
+  const threeKey = canonicalBody('ack', { changeIds: CHANGE_IDS, snapshot: SNAPSHOT, hiddenList: HIDDEN_LIST })
+  t.alike(verifyModRequest(ackFields({ body: threeKey }), signature), { ok: false, reason: 'bad-signature' })
+  const threeKeySig = signModRequest(ackFields({ body: threeKey }), MOD_KP)
+  t.alike(verifyModRequest(ackFields({ body: threeKey }), threeKeySig), { ok: true })
+  t.alike(verifyModRequest(ackFields(), threeKeySig), { ok: false, reason: 'bad-signature' }, 'and the reverse')
 })
 
 test('canonicalSnapshot: exact keys, copies the lists', (t) => {

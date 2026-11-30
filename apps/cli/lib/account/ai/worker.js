@@ -45,8 +45,9 @@
 //
 // Learning. onHumanDecision(row) and the reconcile (every scan walks the
 // cached reads: a row that vanished or was decided by the AI drops its read,
-// a row decided by a human is learned) add an exemplar ONLY from a read
-// captured before the decision (read.at < decidedAt), for a reason the AI may
+// a row decided by a human is learned) add an exemplar ONLY from a human
+// 'bloquear' or 'descartar' (never 'ocultar'), from a read captured before
+// the decision (read.at < decidedAt), for a reason the AI may
 // act on, without media, quote, truncation or short text, and with a vector.
 // readPost and embed are never called at decision time: the text may be gone
 // (the seeder purges a blocked diary) and would not be what the human saw.
@@ -638,6 +639,10 @@ function createWorker ({
   function learn (row, fresh) {
     if (disabled || row === null || typeof row !== 'object' || forgotten.has(row.target)) return false
     if (row.kind !== 'post' || isGroupRow(row) || row.status === 'aberta' || row.decidedBy === AI_ACTOR) return false
+    // Only block and dismiss decisions are precedents: a human 'ocultar'
+    // (hide one post) must never teach the triage, and the exemplar store
+    // would throw on it, failing the job.
+    if (row.status !== 'bloquear' && row.status !== 'descartar') return false
     if (!ACTIONABLE_REASONS.includes(row.reason)) return false
     const read = ledger.read(row.id)
     if (read === null) return false
