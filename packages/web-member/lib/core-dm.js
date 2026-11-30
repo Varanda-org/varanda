@@ -40,7 +40,8 @@ const { decodeBlock, validateRecord } = require('@varanda/core/lib/records')
 const { seederCertForKey, certForKey } = require('@varanda/core/lib/cert')
 const { attachAdmission } = require('@varanda/core/lib/admission')
 const { UsageError } = require('@varanda/core/lib/errors')
-const { readDmSeed, ensureDmSeed } = require('@varanda/core/lib/store')
+const { readDmSeed, ensureDmSeed, readRevokedSeeders } = require('@varanda/core/lib/store')
+const { revokedSeedersFrom } = require('@varanda/core/lib/seeder-revocations')
 const { newestDmKey } = require('@varanda/core/lib/member')
 const { createDmEngine, KEY_MISMATCH, USE_PAGE_DRAFT } = require('./dm')
 const { fileNodeStorage } = require('./file-storage')
@@ -159,6 +160,12 @@ function createCoreDm ({ dataDir, association, accountOrigin, createSocket, fetc
   const L = { peekDeadlineMs: PEEK_DEADLINE_MS, closeDrainMs: CLOSE_DRAIN_MS, engine: {}, ...(limits || {}) }
   const safeLog = (t) => { try { log(t) } catch {} }
   const storage = fileNodeStorage(joinDir(dataDir, 'private', 'dm'))
+  // The association's seeder revocations in <dataDir>/revoked-seeders.json
+  // (none: an empty set), read once per dial by the engine's links and the
+  // peek link. Each of them lives one deadline, so the check at the hello
+  // bounds it and none has a re-check timer. A read that throws refuses the
+  // dial.
+  const revokedSeeders = () => revokedSeedersFrom(readRevokedSeeders(dataDir), association)
   // In memory only while Conversas is unlocked; zeroed on close.
   let signer = null
   const engine = createDmEngine({
@@ -172,6 +179,7 @@ function createCoreDm ({ dataDir, association, accountOrigin, createSocket, fetc
     hkdf,
     identity: ops.readers,
     stampDiary: () => (signer === null ? null : signer.diary),
+    revokedSeeders,
     // Never the browser versions here: a lock in between refuses instead.
     innerDiary: () => {
       if (signer === null) throw new UsageError(DM_OFF)
@@ -309,6 +317,13 @@ function createCoreDm ({ dataDir, association, accountOrigin, createSocket, fetc
 
   function openLink (deadline) {
     return new Promise((resolve, reject) => {
+      let revoked
+      try {
+        revoked = revokedSeeders()
+      } catch {
+        reject(new Error(NO_SEEDER))
+        return
+      }
       let socket
       try {
         socket = createSocket(seederUrl)
@@ -353,7 +368,7 @@ function createCoreDm ({ dataDir, association, accountOrigin, createSocket, fetc
             have: [],
             onmessage: (msg, peer) => {
               if (msg.type !== 'hello') return
-              verified = msg.role === 'seeder' && peer.peerKey !== null && seederCertForKey(peer.remoteCert, peer.peerKey, association).ok
+              verified = msg.role === 'seeder' && peer.peerKey !== null && seederCertForKey(peer.remoteCert, peer.peerKey, association, { revokedSeeders: revoked }).ok
               if (!verified) finish(new Error(NO_SEEDER))
             },
             oninventory: () => { if (verified) finish(null) },

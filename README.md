@@ -77,7 +77,8 @@ varanda — protótipo de rede social P2P (fase 0)
 Uso: node bin/varanda.js <comando> [subcomando] [opções]
 Comandos:
   assoc init|show|certify    chave da associação de teste e certificados de membro
-  assoc certify-seeder       certifica a chave de um semeador (--seeder)
+  assoc certify-seeder       certifica a chave de um semeador (--seeder, --valid-days)
+  assoc revoke-seeder        revoga a chave de um semeador (--seeder, --undo desfaz)
   assoc certify-issuer       certifica a chave do emissor do serviço de conta (--issuer)
   assoc certify-moderator    certifica a chave da moderação (--moderator)
   id create|show             identidade (chave pública do diário)
@@ -115,6 +116,7 @@ Comandos:
   mod unrevoke-issuer        desfaz a revogação de um emissor (<chave>)
   mod hide|unhide <ch> <seq> oculta ou traz de volta uma publicação e publica a lista
   mod publish                reenvia a lista gravada ao semeador (--seeder)
+  mod publish --file <f>     publica a lista de semeadores revogados da associação
   mod apply                  revisa as decisões do painel, assina e publica (--server, --yes)
   group create               cria um grupo, numa comunidade (--community) ou sem comunidade (--name, --join open|approval, --private cifrado)
   group join|leave <chave>   entra no grupo (ou pede entrada) e sai dele (--community ou --standalone se o grupo ainda não chegou)
@@ -167,9 +169,10 @@ Opções dos comandos:
   --to --author --limit --before --once --timeout-ms --health-port --health-host --ws-port --ws-host
   --ws-origin --issuer --account-port --account-host --moderator --no-publish --new-list --server --yes
   --join --undo --private --community --standalone --force --no-dm --page --key --username --group --file --blob-bytes --release --waiting
-  --recipients --key-file --signing-key --signers --seq --save --account-origin
+  --recipients --key-file --signing-key --signers --seq --save --account-origin --valid-days
   --timeout-ms vai até 2147483647 ms. No assoc certify*, --out recusa arquivo existente e link simbólico.
   --blob-bytes: teto do conjunto de mídia das conversas no seed (bytes, padrão 4294967296).
+  --valid-days: validade do certificado do semeador em dias (1 a 400); sem ela o certificado sai no formato v1, sem validade.
 ```
 
 `--json` coloca um objeto JSON na última linha da saída padrão. Em `sync` e `seed`, cada evento é uma linha JSON e o resultado fecha a saída. Nenhum comando imprime chave secreta. `seed key` imprime só a chave pública Noise do semeador.
@@ -198,9 +201,11 @@ A associação guarda, por membro, só a chave pública, a faixa etária, o mét
 
 ### Certificado de semeador
 
-O certificado do semeador tem exatamente estas chaves: `v` (1), `seeder` (chave pública Noise, a mesma que `seed key` imprime), `date`, `association` e `signature`. O prefixo assinado é `varanda-seeder-v1`, diferente de `varanda-cert-v1`. Uma assinatura de membro não valida certificado de semeador, e uma assinatura de semeador não valida certificado de membro.
+O certificado do semeador tem dois formatos. O v1 tem exatamente estas chaves: `v` (1), `seeder` (chave pública Noise, a mesma que `seed key` imprime), `date`, `association` e `signature`, com o prefixo assinado `varanda-seeder-v1`, e não vence. O v2 tem `v` (2), `seeder`, `date`, `expires`, `association` e `signature`, com o prefixo `varanda-seeder-v2`: `expires` vem depois de `date`, no máximo 400 dias depois, e quem lê aceita o certificado até 10 minutos depois de `expires`, pelo próprio relógio. Os dois prefixos são diferentes de `varanda-cert-v1`. Uma assinatura de membro não valida certificado de semeador, e uma assinatura de semeador não valida certificado de membro.
 
-A associação registra em `seeders.jsonl` só a chave do semeador e a data. Sem assinatura e sem segredo.
+`assoc certify-seeder` emite v1, como sempre. Com `--valid-days <n>` (1 a 400; 90 é o recomendado) emite v2, com `expires` em `n` dias a partir de agora. Um certificado v1 continua valendo sem validade e só deixa de valer quando a chave do semeador é revogada (veja "Validade, renovação e revogação do certificado").
+
+A associação registra em `seeders.jsonl` só a chave do semeador, a data e, no v2, `expires`. Sem assinatura e sem segredo.
 
 ### Semeador e admissão
 
@@ -391,7 +396,9 @@ node bin/varanda.js seed --data data/seeder --association "$ASSOC" --bootstrap "
 
 Espere `seed ready`. Esse processo segura `data/seeder` até Ctrl-C, e então sai com código 0. Não rode outro comando com `--data data/seeder` enquanto ele estiver no ar.
 
-`seed` sem `seeder-key.json` sai 1 com `erro: chave do semeador não encontrada (use seed key)`. Sem `seeder-cert.json`: `erro: certificado do semeador não encontrado (use seed cert add)`. Certificado que não bate com a chave ou com a associação: `erro: certificado do semeador inválido (<motivo>)`. Esses três erros acontecem antes de qualquer rede.
+`seed` sem `seeder-key.json` sai 1 com `erro: chave do semeador não encontrada (use seed key)`. Sem `seeder-cert.json`: `erro: certificado do semeador não encontrado (use seed cert add)`. Certificado v2 vencido: `erro: certificado do semeador vencido (renove com assoc certify-seeder --valid-days e seed cert add)`. Certificado que não bate com a chave ou com a associação: `erro: certificado do semeador inválido (<motivo>)`. Esses erros acontecem antes de qualquer rede.
+
+Com `--valid-days`, `seed cert add` imprime `certificado do semeador gravado (válido até <data ISO>)`.
 
 ### 4. Alice e Bob
 
@@ -510,17 +517,20 @@ A mesma porta da entrada WebSocket serve `GET` ou `HEAD /blob/<id>/<índice>` (i
 
 ### Comandos de operação
 
-`seed status` mostra a associação, a chave pública do semeador, o estado do certificado, quantos diários estão em `admitted.json`, se há uma lista de bloqueio ilegível guardada de lado e nenhuma verificada, caso em que a partida segura admissões (linha `admissões: seguradas…`, só quando é o caso; não prevê a primeira partida depois de um arquivo rasgado sem cópia) e se algum processo segura o diretório. Não pega o lock, não abre o store e não grava nada: funciona com o semeador ligado ou parado, e sai com 0.
+`seed status` mostra a associação, a chave pública do semeador, o estado do certificado, a validade dele, a lista de semeadores revogados que o semeador guarda, quantos diários estão em `admitted.json`, se há uma lista de bloqueio ilegível guardada de lado e nenhuma verificada, caso em que a partida segura admissões (linha `admissões: seguradas…`, só quando é o caso; não prevê a primeira partida depois de um arquivo rasgado sem cópia) e se algum processo segura o diretório. Não pega o lock, não abre o store e não grava nada: funciona com o semeador ligado ou parado, e sai com 0.
 
 ```
 associação: <64 hex>
 chave do semeador: <64 hex>
 certificado: válido
+validade do certificado: até 2027-02-28T12:00:00.000Z
+semeadores revogados: nenhuma lista
 diários admitidos: 2
+lista de bloqueio: nenhuma
 estado: em execução
 ```
 
-Sem `seeder-key.json` a segunda linha é `chave do semeador: ausente (use seed key)`. Sem certificado: `certificado: ausente (use seed cert add)`; certificado que não confere: `certificado: inválido (<motivo>)`. O estado é `em execução` ou `parado`. Num diretório que não é de semeador: `erro: diretório não é de um semeador`. Com `--json`: `{ "association", "publicKey", "certificate", "admitted", "running" }`, com `certificate` igual a `ok`, `missing` ou o motivo.
+Sem `seeder-key.json` a segunda linha é `chave do semeador: ausente (use seed key)`. Sem certificado: `certificado: ausente (use seed cert add)`; certificado v2 vencido: `certificado: vencido em <data> (renove: assoc certify-seeder --valid-days e seed cert add)`; certificado que não confere: `certificado: inválido (<motivo>)`. A linha da validade só aparece com o certificado válido: `validade do certificado: sem validade (formato v1)` ou `validade do certificado: até <data>`, que ganha `(vence em <n> dias; renove com assoc certify-seeder --valid-days e seed cert add)` quando faltam 14 dias ou menos. A lista de semeadores revogados é `nenhuma lista` ou `seq <n> de <data>, <n> chaves`; quando a chave deste semeador está nela, vem a linha `atenção: a chave deste semeador foi revogada pela associação; os membros recusam este semeador`. O estado é `em execução` ou `parado`. Num diretório que não é de semeador: `erro: diretório não é de um semeador`. Com `--json`: `{ "association", "publicKey", "certificate", "certificateExpires", "admitted", "blocklist", "blocklistHeld", "revokedSeeders", "revoked", "running" }`, com `certificate` igual a `ok`, `missing`, `expired` ou o motivo, `certificateExpires` a data de vencimento (ou `null` para um v1), `revokedSeeders` igual a `{ "seq", "date", "count" }` ou `null`, e `revoked` verdadeiro quando a chave deste semeador está na lista.
 
 `seed list` mostra os diários admitidos, um por linha, na ordem de `admitted.json`: `<chave> <blocos> blocos <bytes> bytes`, e embaixo de cada diário, recuados, os núcleos de fotos vinculados a ele:
 
@@ -536,6 +546,41 @@ O tamanho é o assinado, o mesmo que a cota confere. Sem diários: `nenhum diár
 `seed list` e `seed drop` abrem o store e pegam o lock do diretório. Só funcionam com o semeador parado; com ele no ar saem com `erro: diretório de dados em uso` (código 1) e não mexem em nada. Pare o serviço, rode o comando e suba de novo.
 
 `seed drop` não é bloqueio. No próximo `sync` da autora o semeador confere o bloco 0 e admite o diário outra vez. Para manter um diário fora, bloqueie a conta (veja "Bloquear uma conta").
+
+### Validade, renovação e revogação do certificado
+
+Comandos rodados na máquina do operador, onde ficam o diretório da associação (`data/assoc` nos exemplos) e o da moderação (`data/mod`). Nenhum deles imprime chave secreta.
+
+**Ordem de implantação.** Primeiro atualize quem lê: os semeadores, o serviço `account` e os aparelhos (app e versão web). Só depois emita certificados v2. Um nó de versão anterior lê um certificado v2 como `malformed` e trata o semeador como não verificado, e nunca abre o canal da lista de semeadores revogados, então continua confiando num semeador revogado.
+
+**Emitir com validade.** `assoc certify-seeder --data data/assoc --seeder <hex64> --valid-days 90 --out data/certs/seeder.json` e, no diretório do semeador, `seed cert add --cert-file data/certs/seeder.json`. Sem `--valid-days` o certificado sai v1, sem validade.
+
+**Renovar sem reiniciar.** Antes do vencimento, emita outro certificado com `--valid-days` para a mesma chave e grave com `seed cert add` (funciona com o semeador ligado, sem pegar o lock). O semeador relê `seeder-cert.json` a cada 60 segundos e passa a usar o novo, registrando `{ event: 'seeder-cert', action: 'reloaded' }`. Renovar um certificado ainda válido não fecha nenhuma conexão: as novas já levam o certificado novo. Renovar um que já tinha vencido faz o semeador fechar todas as conexões abertas nessa passagem de 60 segundos, para que membros e outros semeadores se reconectem e recebam o certificado renovado. Um arquivo que não confere fica de lado com o aviso `seeder-cert-rejected`; um recusado só por estar vencido é conferido de novo a cada passagem (vale se o relógio voltar). A partir de 14 dias do fim, o semeador registra `seeder-cert-expiring` e `seed status` mostra quantos dias faltam. Vencido, um semeador já ligado continua servindo e registra `seeder-cert-expired`, mas os membros e os outros semeadores o recusam e fecham as conexões abertas com ele (motivo `seeder-cert-expired`); uma partida com o certificado vencido falha (`erro: certificado do semeador vencido (...)`). `/health` não muda em nenhum desses casos: confira com `seed status`.
+
+**Revogar.** `assoc revoke-seeder --data data/assoc --seeder <hex64>` assina, sem rede, a próxima lista de semeadores revogados e a grava em `data/assoc/revoked-seeders.json`, com uma linha em `data/assoc/revoked-seeders.jsonl`. O comando segura o lock do diretório da associação durante toda a mudança: um segundo processo ao mesmo tempo sai com `erro: diretório de dados em uso` (código 1). Imprime `semeador revogado: <chave>` (ou, sem mudança, `semeador já estava revogado: <chave>`) e, sempre que existe uma lista, mesmo sem mudança, `lista de semeadores revogados seq <n> gravada em <arquivo>` e `publique com: mod publish --file <arquivo>`: uma queda depois da gravação nunca esconde o passo de publicar, e rodar o mesmo comando de novo acrescenta a linha de auditoria que faltar. Depois publique, a partir do diretório da moderação:
+
+```sh
+node bin/varanda.js mod publish --data data/mod --file data/assoc/revoked-seeders.json
+```
+
+O semeador é o de `mod init --seeder` (ou `--seeder <chave>`). A lista é conferida contra a associação antes do envio e vai como foi assinada, sem a chave da moderação. Entregue, imprime `lista de semeadores revogados seq <n> publicada`; o semeador a repassa aos membros e aos outros semeadores, e quem a recebe fecha as conexões abertas com o semeador revogado (motivo `seeder-revoked`). Quando a lista revoga o próprio semeador de destino, o comando avisa na saída de erro, seja qual for o resultado, com `aviso: esta lista revoga o próprio semeador de destino; a confirmação dele não prova que ela chegue aos outros` e `publique também por um semeador que a lista não revoga (mod publish --file <arquivo> --seeder <chave>)`, e com `--json` acrescenta `"targetRevoked": true`: um semeador revogado e hostil pode forjar qualquer resultado (confirmar sem repassar, ou alegar uma lista mais nova), então publique a revogação também por um semeador que a lista não revoga. Um link simbólico, FIFO ou diretório no lugar do arquivo é recusado com `erro: não é um arquivo comum: <arquivo>`. Os erros saem com código 1:
+
+- semeador sem o canal: `erro: o semeador ainda não recebe a lista de semeadores revogados`, seguido de `atualize o semeador e rode mod publish --file de novo`;
+- o semeador já tem outra lista com o mesmo número: `erro: o semeador já tem outra lista de semeadores revogados com o mesmo número (seq <n>)`, seguido de `gere a próxima com assoc revoke-seeder (ela recebe um número maior) e publique essa`;
+- o semeador já tem uma lista mais nova (o comando para na hora, sem esperar o prazo): `erro: o semeador já tem uma lista de semeadores revogados mais nova (seq <m>, esta é seq <n>)`, seguido de `publique a lista mais recente ou gere a próxima com assoc revoke-seeder`;
+- sem entrega no prazo: `erro: não foi possível publicar a lista`, seguido de `rode mod publish --file de novo quando o semeador estiver no ar`.
+
+Com `--json`, a última linha é `{ "op": "publish", "published", "revokedSeeders" }`; uma falha acrescenta `reason` (`unsupported`, `conflict` ou `newer`, este com `seederSeq`), e o prazo esgotado não acrescenta campo. O envio nunca se repete sozinho. A lista tem no máximo 256 chaves e cada lista nova substitui a anterior inteira.
+
+O semeador revogado continua ligado, parte normalmente e continua repassando a lista; `seed status` mostra a linha `atenção: ...`. Desligá-lo é decisão do operador.
+
+**Desfazer uma revogação feita por engano.** `assoc revoke-seeder --data data/assoc --seeder <hex64> --undo` (imprime `revogação desfeita: <chave>`, ou `semeador não estava revogado: <chave>`) e publique a nova lista com o mesmo `mod publish --file`. A publicação aceita o semeador revogado como destino, então a lista pode ir para ele mesmo; um nó da CLI que ainda o recusa recebe a lista por qualquer outro semeador que a tenha. O serviço de conta e o nó do navegador têm os limites descritos abaixo.
+
+**Limite do serviço `account`.** O serviço de conta só recebe a lista pelos vínculos com um semeador que ele aceita. Uma revogação desfeita não chega a ele por um semeador que ele já recusa: pare o serviço, apague `revoked-seeders.json` e `revoked-seeders.json.prev` do volume `account-data` e reinicie; o próximo vínculo verificado entrega a lista atual. Se um desses arquivos existe mas não rende uma lista válida (rasgado sem cópia utilizável, formato errado ou assinatura que não confere para esta associação), as páginas ficam desligadas e o registro mostra `{ event: 'revoked-seeders', reason: 'ilegivel' }`. Só sem nenhum dos dois arquivos a lista começa vazia.
+
+**Pôr um semeador v1 sob validade.** Emitir um v2 para a mesma chave não aposenta o v1 dela, que continua valendo para sempre. Crie uma chave Noise nova num diretório de dados novo (`seed key --data <dir novo>`), emita para ela um certificado com `--valid-days`, ponha esse semeador no ar e só então revogue a chave antiga com `assoc revoke-seeder` e `mod publish --file`. O semeador novo recebe os diários de novo conforme os membros sincronizam.
+
+**Risco que fica.** O nó do navegador só fica sabendo de uma revogação pelo único semeador a que se liga, que pode ser justamente o revogado. Um certificado v1 nunca vence e continua sendo o padrão de `assoc certify-seeder`, então só a validade (opcional, com `--valid-days`) é um limite garantido.
 
 ### Saúde e métricas
 
@@ -864,6 +909,7 @@ O que fica no volume `account-data`:
 - `pages-store/`: os diários das páginas e as cópias das fotos.
 - `pages-groups/` e `pages-replicas/`: os núcleos de escritor das páginas em comunidades e grupos (só chaves públicas) e as cópias dos grupos que elas leem. Os segredos de escritor ficam em `page-keys.json`; a caixa dos grupos privados deriva dos segredos da Página guardados nos aparelhos administradores.
 - `page-invite-rosters.json` e `page-nonce-key.json`: convites pendentes e a chave que autentica os nonces, modo `0600`.
+- `revoked-seeders.json` (e a cópia `revoked-seeders.json.prev`): a lista de semeadores revogados que o serviço recebeu dos vínculos com o semeador, modo `0600`; ilegível, deixa as páginas desligadas (veja "Validade, renovação e revogação do certificado").
 
 Regras de operação:
 
@@ -1407,6 +1453,7 @@ Arquivos JSON de estado são gravados num arquivo temporário e renomeados por c
 - `config.json` — `{ "v": 1, "role": "member", "association": "<hex64>" }`, escrito por `id create`.
 - `follows.json` — `{ "v": 1, "follows": ["<hex64>"] }`, chaves únicas em ordem. Com o bloco 0 gravado, cada mudança também vira um registro `follow` no diário.
 - `blocklist.json` — `{ "v": 1, "snapshot": <lista assinada> }`, modo `0600`: a lista de bloqueio mais nova que este nó aceitou. Só chaves públicas. O arquivo `blocklist.json.prev` guarda a mesma lista: se o principal ficar ilegível, o nó lê a cópia e a repõe.
+- `revoked-seeders.json`: `{ "v": 1, "snapshot": <lista de semeadores revogados> }`, modo `0600`, com a cópia `revoked-seeders.json.prev` e as mesmas regras de `blocklist.json`: a lista mais nova que este nó aceitou. Um semeador com a chave nela não conta como verificado. Na versão web, a mesma lista fica na chave `revokedSeeders` do armazenamento do navegador.
 
 ### Semeador (`data/seeder`)
 
@@ -1414,7 +1461,8 @@ Arquivos JSON de estado são gravados num arquivo temporário e renomeados por c
 - `quarantine/` — busca do bloco 0 na admissão. Apagado em cada `seed` (depois do lock de `store/`) e de novo ao fechar. Não é estado.
 - `config.json` — `{ "v": 1, "role": "seeder", "association": "<hex64>" }`, escrito pelo primeiro de `seed key`, `seed cert add` e `seed`.
 - `seeder-key.json` — par Noise do semeador, modo `0600`: `v`, `publicKey` (hex64) e `secretKey`. Criado por `seed key`. O comando não imprime `secretKey`.
-- `seeder-cert.json` — certificado do semeador em JSON indentado, escrito por `seed cert add`.
+- `seeder-cert.json`: certificado do semeador (v1 ou v2) em JSON indentado, escrito por `seed cert add`. O semeador ligado relê o arquivo a cada 60 segundos.
+- `revoked-seeders.json`: a lista de semeadores revogados mais nova que o semeador aceitou, como no membro, com a cópia `revoked-seeders.json.prev`. Sem lista, nenhum semeador conta como revogado.
 - `blocklist.json` — como no membro: a lista de bloqueio mais nova aceita, com a cópia `blocklist.json.prev`. Um arquivo ilegível é guardado como `blocklist.json.ilegivel-<ms>` e a cópia o substitui; um arquivo ausente com cópia também é reposto. Sem cópia (ou com uma cópia que não verifica), o semeador não admite diários novos (`rejected` com `blocklist-pending`; quem ele já serve continua recebendo `admitted`) até receber uma lista verificada; a trava vale de novo a cada partida enquanto o `blocklist.json.ilegivel-<ms>` guardado estiver lá e nenhuma lista verificada também (`seed status` e `/health` mostram `blocklistHeld`). Se o arquivo não puder ser movido, a partida falha (`erro: lista de bloqueio ilegível`).
 - `admitted.json` — único arquivo de estado dos diários servidos: `{ "v": 1, "admitted": { "<hex64>": <certificado de membro> }, "media": { "<hex64 do núcleo>": { "diary": "<hex64>", "seq": <n> } } }`. Um arquivo antigo, sem `media`, continua valendo. A chave entra nesse arquivo antes do core abrir em `store/`. Uma chave em descarte permanece no arquivo até a limpeza do core terminar.
 - Marca `denialsLost` no `admitted.json`: se a memória de grupos removidos do semeador encher (`goneRoots` com 65536 raízes ou `revokedCreators` com 8192 criadores) e uma remoção não couber, o arquivo ganha `"denialsLost": true`: a partir daí, a cada partida, o semeador recusa toda raiz de grupo nova (`denials-full`) e registra o aviso uma vez. Nada apaga essa marca sozinho, porque o semeador não sabe quais grupos deixou de lembrar. Para reabrir a entrada de grupos, pare o semeador, confirme que nenhum grupo removido precisa continuar recusado e apague só a chave `denialsLost` do arquivo. Voltar para um build anterior também apaga a marca, na primeira escrita dele.
@@ -1423,7 +1471,9 @@ Arquivos JSON de estado são gravados num arquivo temporário e renomeados por c
 
 - `association.json` — par de chaves da associação, modo `0600`. `assoc show` imprime só a chave pública.
 - `members.jsonl` — uma linha JSON por certificado de membro, exatamente `member`, `ageBand`, `method` e `date`.
-- `seeders.jsonl` — uma linha JSON por certificado de semeador: `{"seeder":"<hex64>","date":"<ISO>"}`. Sem assinatura e sem segredo.
+- `seeders.jsonl`: uma linha JSON por certificado de semeador: `{"seeder":"<hex64>","date":"<ISO>"}`, mais `"expires":"<ISO>"` num certificado v2. Sem assinatura e sem segredo.
+- `revoked-seeders.json`: `{ "v": 1, "list": <lista de semeadores revogados> }`, modo `0600`, escrito por `assoc revoke-seeder`: a última lista assinada, a que `mod publish --file` envia.
+- `revoked-seeders.jsonl`: uma linha JSON por mudança da lista, modo `0600`: `{"op":"revoke","seeder":"<hex64>","seq":<n>,"date":"<ISO>"}` (`op` `revoke` ou `unrevoke`). Sem assinatura e sem segredo.
 - `issuers.jsonl` — uma linha JSON por certificado de emissor do serviço de conta: `{"issuer":"<hex64>","date":"<ISO>"}`. Sem assinatura e sem segredo.
 - `moderators.jsonl` — uma linha JSON por certificado da moderação: `{"moderator":"<hex64>","date":"<ISO>"}`. Sem assinatura e sem segredo.
 
@@ -1458,7 +1508,7 @@ Exemplo de linha em `members.jsonl` (a data real é a da emissão):
 
 O feed ordena por `(at, autor, seq)`. `--limit <n>` fica com as últimas `n` depois de tirar as publicações futuras. Para paginar para trás, `--before <cursor>` devolve só as publicações anteriores ao cursor, `{"at","author","seq"}` em JSON, o mesmo de `feed.read`. Quando a página vem cheia, `feed` imprime o próximo cursor na saída de erro (com `--json`, no campo `next`, que é `null` quando a página não vem cheia; se a última página tiver exatamente `n` itens, ela também traz o cursor e a seguinte volta vazia). Um cursor inválido é erro de uso. Item: autor, nome (ou nulo), @nome (ou nulo), `seq`, `at`, texto, `replyTo` e `media` (as descrições das fotos, ou nulo).
 
-Certificado do semeador (`seeder-cert.json`), também com exatamente estas chaves:
+Certificado do semeador (`seeder-cert.json`), também com exatamente estas chaves, no formato v1:
 
 ```json
 {
@@ -1469,6 +1519,21 @@ Certificado do semeador (`seeder-cert.json`), também com exatamente estas chave
   "signature": "<128 hex minúsculos>"
 }
 ```
+
+e no formato v2, com validade:
+
+```json
+{
+  "v": 2,
+  "seeder": "<hex64 da chave Noise>",
+  "date": "2026-01-01T00:00:00.000Z",
+  "expires": "2026-04-01T00:00:00.000Z",
+  "association": "<hex64>",
+  "signature": "<128 hex minúsculos>"
+}
+```
+
+Lista de semeadores revogados, assinada pela própria associação (sem a chave da moderação): exatamente `v` (1), `seq` (inteiro a partir de 1; a de `seq` maior substitui a anterior inteira), `date`, `revokedSeeders` (até 256 chaves hex64 minúsculas, em ordem e sem repetição), `association` e `signature`.
 
 ### Assinatura
 
@@ -1485,7 +1550,7 @@ varanda-cert-v1
 <association hex64>
 ```
 
-Certificado de semeador, quatro linhas:
+Certificado de semeador v1, quatro linhas:
 
 ```
 varanda-seeder-v1
@@ -1494,9 +1559,29 @@ varanda-seeder-v1
 <association hex64>
 ```
 
+Certificado de semeador v2, cinco linhas:
+
+```
+varanda-seeder-v2
+<seeder hex64>
+<data ISO>
+<expires ISO>
+<association hex64>
+```
+
+Lista de semeadores revogados, cinco linhas (as chaves separadas por vírgula, linha vazia quando não há nenhuma):
+
+```
+varanda-revoked-seeders-v1
+<seq decimal>
+<data ISO>
+<chave>,<chave>,...
+<association hex64>
+```
+
 A associação assina esses bytes com a chave secreta Ed25519 dela. A assinatura no JSON é esse resultado em 128 hex minúsculos.
 
-Diante da chave do diário, a verificação devolve o primeiro motivo nesta ordem: `malformed`, `member-mismatch`, `untrusted-association`, `bad-signature`. No semeador a ordem é `malformed`, `seeder-mismatch`, `untrusted-association`, `bad-signature`. `no-cert` é bloco 0 ausente. `not-in-log` é bloco 0 presente que não é um registro `member-cert` válido. `fork` é histórico reescrito. `timeout` é prazo da busca do bloco 0 esgotado, no semeador que responde a um `announce`.
+Diante da chave do diário, a verificação devolve o primeiro motivo nesta ordem: `malformed`, `member-mismatch`, `untrusted-association`, `bad-signature`. No semeador a ordem é `malformed` (ou `unsupported-cert-version`, para um `v` acima de 2), `seeder-mismatch`, `untrusted-association`, `bad-signature`, `revoked-seeder` (a chave está na lista de semeadores revogados), `expired` (certificado v2 mais de 10 minutos depois de `expires`, pelo relógio de quem lê). `no-cert` é bloco 0 ausente. `not-in-log` é bloco 0 presente que não é um registro `member-cert` válido. `fork` é histórico reescrito. `timeout` é prazo da busca do bloco 0 esgotado, no semeador que responde a um `announce`.
 
 ### Chave do diário
 
@@ -1541,7 +1626,7 @@ Fora desta fase:
 - Verificação de idade real. Hoje o operador de `assoc certify` afirma `--age-band`. Comentário `TODO(phase1): the real age-check vendor decides here; today the operator asserts the age band.` em `packages/core/lib/assoc.js`. O mesmo limite está em `docs/protocol.md` (certificados).
 - Notificações push quando um diário seguido cresce. Comentário `TODO(phase1): push notifications when a followed log grows.` em `packages/core/lib/sync.js` e em `docs/protocol.md` (sync). Esse caso, um aviso quando um diário seguido cresce, continua fora. Os seis eventos (seguir, resposta, citação, menção, curtida e republicação) já têm push na versão web hospedada, com adesão em Ajustes. Sem contagem nem lista de seguidores dentro de Avisos (a contagem e a lista públicas ficam nos perfis). O app nativo, o `varanda-serve` e a CLI não têm push.
 - Recuperação da chave do diário com chaves limiar FROST. Comentário `TODO(phase2): threshold-key (FROST) recovery of this key.` em `docs/protocol.md` (identidade). A chave fica no `store/` deste dispositivo.
-- Vincular uma identidade da CLI, para que `varanda report` denuncie numa implantação real (a denúncia pela CLI existe, mas só vale para uma conta já vinculada, e uma identidade da CLI ainda não pode ser vinculada). Conversas completas e perfis de quem a pessoa não segue só pela versão web hospedada (índice de engajamento do semeador e leitura sob demanda; `docs/protocol.md` seções 5 e 7). Prazos e retenção das denúncias seguem em aberto (issue #38). Certificado de membro e certificado de semeador não expiram e não são revogados individualmente; só a chave de emissor é revogada, pela lista.
+- Vincular uma identidade da CLI, para que `varanda report` denuncie numa implantação real (a denúncia pela CLI existe, mas só vale para uma conta já vinculada, e uma identidade da CLI ainda não pode ser vinculada). Conversas completas e perfis de quem a pessoa não segue só pela versão web hospedada (índice de engajamento do semeador e leitura sob demanda; `docs/protocol.md` seções 5 e 7). Prazos e retenção das denúncias seguem em aberto (issue #38). Certificado de membro não expira e não é revogado individualmente; só a chave de emissor é revogada, pela lista. O certificado de semeador v2 vence e a chave de um semeador é revogada pela lista de semeadores revogados, mas o v1 nunca vence e continua sendo o padrão de `assoc certify-seeder`, e o nó do navegador só fica sabendo de uma revogação pelo único semeador a que se liga.
 - A comparação de fotos, GIFs e vídeos curtos com listas de hashes de material ilegal (`docs/design.md`, Moderação). Fotos, GIFs e um vídeo curto já saem na web hospedada e no app instalado; o navegador só aceita um arquivo de vídeo que já cabe. Veja `docs/verification.md` seções 16, 181 e 183.
 - Empacotamento Pear e distribuição fora das lojas. O aplicativo Expo (`apps/app`) já roda o núcleo no Bare (iOS e Android), e a versão web roda o nó no próprio navegador (sincronizando pelo semeador) ou usa o `varanda-serve` na máquina local; ver [docs/app.md](docs/app.md), [docs/verification.md](docs/verification.md) e [docs/development.md](docs/development.md). O CLI continua sendo um programa Node sem etapa de compilação.
 - Relay de certificados em `sync --once` e na versão web. Um `sync` contínuo (`sync` sem `--once` e a sincronização contínua do app nativo e do `varanda-serve`) já anuncia aos semeadores verificados os diários que segue, e os semeadores anunciam uns aos outros os diários que servem, com ritmo e limites por conexão (`docs/protocol.md`, seção 5, "Relayed announces"). Um `sync --once` anuncia só o próprio diário, e o nó do navegador também, porque fala com um semeador só. O semeador de destino continua aplicando a própria lista de bloqueio, a revogação de emissores, a cota e o orçamento de armazenamento.

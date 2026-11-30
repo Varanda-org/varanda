@@ -30,6 +30,7 @@ const { createFcm } = require('../account/fcm')
 const { openSeenStore } = require('../account/seen-store')
 const { openPageKeys } = require('../account/page-keys')
 const { openPagesStore } = require('../account/pages-store')
+const { createAccountRevokedSeeders } = require('../account/revoked-seeders')
 const { openAgeStore } = require('../account/age-store')
 const { createReviewAccount } = require('../account/review-account')
 const { startAgeCheck, settleAgeCheck, directoryFloor, retryingFloor } = require('../account/age-check-state')
@@ -965,6 +966,8 @@ async function serve (flags, env) {
   let pageKeys = null
   let pagesWriter = null
   let pagesStore = null
+  // The ONE seeder revocation list every pages module judges a seeder by.
+  let revokedSeeders = null
   // The page clients (notices, delegates, Conversas, communities): closed
   // before the lock goes, failed when it is lost.
   let pageClients = []
@@ -1197,13 +1200,16 @@ async function serve (flags, env) {
       } catch (err) {
         if (err.code !== 'indisponivel') throw err
       }
-      if (pageKeys === null) log({ event: 'paginas', reason: 'indisponivel' })
+      if (pageKeys !== null) revokedSeeders = await openRevokedSeeders(flags.dataDir, association, held, log)
+      // The read above awaited: a lock lost or a signal meanwhile opens
+      // nothing more.
+      if (pageKeys === null || revokedSeeders === null || stopRequested || lost || !lock.owned()) log({ event: 'paginas', reason: 'indisponivel' })
       else {
-        pagesWriter = createPagesWriter({ dir: flags.dataDir, keys: pageKeys, association, seederWs: pagesConfig.seederWs, log, guard: held })
+        pagesWriter = createPagesWriter({ dir: flags.dataDir, keys: pageKeys, association, seederWs: pagesConfig.seederWs, log, guard: held, revokedSeeders })
         pagesStore = openPagesStore(flags.dataDir, { guard: held })
         log({ event: 'paginas', reason: pagesStore.available() ? 'ligada' : 'indisponivel' })
         await closeOrphanPages(store, pagesWriter, pagesStore, log)
-        pageClients = openPageClients({ dataDir: flags.dataDir, env, association, seederWs: pagesConfig.seederWs, moderation, keys: pageKeys, writer: pagesWriter, pagesStore, guard: held, log })
+        pageClients = openPageClients({ dataDir: flags.dataDir, env, association, seederWs: pagesConfig.seederWs, moderation, keys: pageKeys, writer: pagesWriter, pagesStore, revokedSeeders, guard: held, log })
       }
     }
     // A signal (or a lost lock) during the model load: do not open the port
@@ -1271,6 +1277,7 @@ async function serve (flags, env) {
     // The page links close before the lock goes: nothing is appended after it.
     await closePageClients(pageClients)
     if (pagesWriter !== null) await pagesWriter.close()
+    if (revokedSeeders !== null) revokedSeeders.close()
     // The worker ends its running job (bounded) before the lock goes: it
     // writes moderation.json, exemplars.json and the ledger.
     if (triage !== null) {
@@ -1339,7 +1346,7 @@ function storeUnavailable (log, stop) {
 // the service stays up. pages-groups needs no rebuild at start: it reads
 // each page's writer rows from pagesStore when the page is first used.
 // -> [{ name, client }].
-function openPageClients ({ dataDir, env, association, seederWs, moderation, keys, writer, pagesStore, guard, log }) {
+function openPageClients ({ dataDir, env, association, seederWs, moderation, keys, writer, pagesStore, revokedSeeders = null, guard, log }) {
   const blocklist = {
     has (key) {
       return moderation.isBlocked(key)
@@ -1351,10 +1358,10 @@ function openPageClients ({ dataDir, env, association, seederWs, moderation, key
   const { createPagesDm } = require('../account/pages-dm')
   const { createPagesGroups } = require('../account/pages-groups')
   const makers = [
-    ['pagesNotices', () => createPagesNotices({ keys, writer, seederWs, association, blocklist, revokedIssuers, env, log })],
-    ['pagesDelegate', () => createPagesDelegate({ seederWs, association, blocklist, revokedIssuers, log })],
+    ['pagesNotices', () => createPagesNotices({ keys, writer, seederWs, association, blocklist, revokedIssuers, revokedSeeders, env, log })],
+    ['pagesDelegate', () => createPagesDelegate({ seederWs, association, blocklist, revokedIssuers, revokedSeeders, log })],
     ['pagesDm', () => createPagesDm({ writer, pagesStore, keys, association, seederWs, dir: dataDir, env, blocklist, revokedIssuers, guard, log })],
-    ['pagesGroups', () => createPagesGroups({ dir: dataDir, writer, pagesStore, keys, association, blocklist, revokedIssuers, seederWs, guard, log })]
+    ['pagesGroups', () => createPagesGroups({ dir: dataDir, writer, pagesStore, keys, association, blocklist, revokedIssuers, seederWs, guard, log, revokedSeeders })]
   ]
   const out = []
   for (const [name, make] of makers) {
@@ -1367,6 +1374,22 @@ function openPageClients ({ dataDir, env, association, seederWs, moderation, key
     }
   }
   return out
+}
+
+// The seeder revocation list (revoked-seeders.json), loaded. null when it
+// cannot be read: the pages stay off rather than trust a seeder the
+// association may have revoked.
+async function openRevokedSeeders (dataDir, association, guard, log) {
+  let state = null
+  try {
+    state = createAccountRevokedSeeders({ dir: dataDir, association, guard, log })
+    await state.ready()
+    return state
+  } catch {
+    if (state !== null) state.close()
+    log({ event: 'revoked-seeders', reason: 'ilegivel' })
+    return null
+  }
 }
 
 // A directory page with neither a writer page nor an ACL row is a creation

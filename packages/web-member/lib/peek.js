@@ -503,7 +503,8 @@ function createPeeker ({ storage, association, seederUrl, createSocket, ownKey, 
   // inventory that page is answered incomplete; during the hello or the
   // inventory (this link not resolved yet) the read fails with
   // 'sem conexão com o semeador' instead. The warning is logged either way.
-  function openLink (run) {
+  // revokedSeeders: the Set of this read's moderation read.
+  function openLink (run, revokedSeeders) {
     const dialAt = clock()
     let helloAt = null
     return new Promise((resolve, reject) => {
@@ -585,9 +586,12 @@ function createPeeker ({ storage, association, seederUrl, createSocket, ownKey, 
             caps: CAP_NO_INVENTORY,
             onmessage: (msg, peer) => {
               if (msg.type !== 'hello') return
+              // A short read under a deadline: the certificate's expiry and
+              // the stored revoked-seeders list are checked at this hello
+              // only, with no re-check timer and no channel 3.
               link.verified = msg.role === 'seeder' &&
                 peer.peerKey !== null &&
-                seederCertForKey(peer.remoteCert, peer.peerKey, association).ok
+                seederCertForKey(peer.remoteCert, peer.peerKey, association, { revokedSeeders }).ok
               if (link.verified) helloAt = clock()
               if (!link.verified) {
                 warn('aviso: o endereço configurado não respondeu como um semeador verificado (' + key8(peer.peerKey) + ')')
@@ -704,7 +708,7 @@ function createPeeker ({ storage, association, seederUrl, createSocket, ownKey, 
   // and the read incomplete.
   async function buildSnapshot (run, ctx) {
     const { follows, mod, own } = ctx
-    const link = await openLink(run)
+    const link = await openLink(run, mod.revokedSeeders)
     checkAborted(run)
     if (!link.bounded) {
       const candidates = peekCandidates({ inventory: link.peer.remoteHave, follows, blocked: mod.blocked })
@@ -1240,7 +1244,7 @@ function createPeeker ({ storage, association, seederUrl, createSocket, ownKey, 
         // more candidates: ask the next page on this read's link (opened
         // when needed), paced by the discovery channel and bounded per read.
         if (run.link === null && !run.overBudget && !run.lost && !run.candidatesFailed) {
-          await openLink(run)
+          await openLink(run, mod.revokedSeeders)
           checkAborted(run)
         }
         if (!cut() && await loadCandidates(run, snap, ctx)) continue
@@ -1253,7 +1257,7 @@ function createPeeker ({ storage, association, seederUrl, createSocket, ownKey, 
       // opens a fresh one and reuses the cached blocks. A link destroyed by
       // the budget is not reopened: the page is cut.
       if (run.link === null && !run.overBudget && !run.lost) {
-        await openLink(run)
+        await openLink(run, mod.revokedSeeders)
         checkAborted(run)
       }
       if (cut()) {

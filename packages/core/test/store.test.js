@@ -284,6 +284,60 @@ test('hasUnreadableBlocklist is true only once a torn file was kept aside', asyn
   t.ok(store.hasUnreadableBlocklist(dir), 'the torn file is kept aside')
 })
 
+test('revoked seeders: write then read, mode 0600, torn aside, missing like the hidden list', async (t) => {
+  await testnet(t)
+  const empty = tmpDir(t)
+  const hiddenAbsent = []
+  const revokedAbsent = []
+  const on = (bucket) => (name, restored) => bucket.push({ name, restored })
+  t.alike(
+    store.readRevokedSeeders(empty, { onUnreadable: on(revokedAbsent) }),
+    store.readHiddenList(empty, { onUnreadable: on(hiddenAbsent) }),
+    'missing file reads as the hidden list'
+  )
+  t.alike(revokedAbsent, hiddenAbsent, 'missing file: same callback as the hidden list')
+
+  const dir = tmpDir(t)
+  const list = { v: 1, seq: 2, revoked: ['a'.repeat(64)] }
+  store.writeRevokedSeeders(dir, list)
+  t.alike(store.readRevokedSeeders(dir), { v: 1, snapshot: list })
+  t.is(store.REVOKED_SEEDERS_FILE, 'revoked-seeders.json')
+  const file = path.join(dir, store.REVOKED_SEEDERS_FILE)
+  t.alike(JSON.parse(fs.readFileSync(file, 'utf8')), { v: 1, snapshot: list })
+  t.is(fs.statSync(file).mode & 0o777, 0o600)
+  t.alike(JSON.parse(fs.readFileSync(file + '.prev', 'utf8')), { v: 1, snapshot: list }, 'the copy holds the same list')
+  t.is(fs.statSync(file + '.prev').mode & 0o777, 0o600, 'the copy is mode 0600')
+
+  store.writeHiddenList(dir, list)
+  fs.rmSync(file)
+  fs.rmSync(path.join(dir, 'hidden-posts.json'))
+  t.alike(store.readRevokedSeeders(dir), store.readHiddenList(dir), 'missing with a copy reads as the hidden list')
+  t.absent(fs.existsSync(file), 'missing, no callback: nothing is written')
+
+  const hiddenCalls = []
+  const revokedCalls = []
+  t.alike(
+    store.readRevokedSeeders(dir, { onUnreadable: on(revokedCalls) }),
+    store.readHiddenList(dir, { onUnreadable: on(hiddenCalls) }),
+    'missing with a callback reads as the hidden list'
+  )
+  t.alike(revokedCalls, [{ name: null, restored: true }])
+  t.alike(hiddenCalls, revokedCalls, 'missing with a callback: same report as the hidden list')
+
+  fs.writeFileSync(file, '{"v":1,"snapshot":{"seq":')
+  fs.chmodSync(file, 0o600)
+  const torn = []
+  const got = store.readRevokedSeeders(dir, {
+    onUnreadable: (name, restored) => torn.push({ name, restored })
+  })
+  t.alike(got, { v: 1, snapshot: list }, 'torn: the .prev copy is returned')
+  t.is(torn.length, 1)
+  t.ok(torn[0].restored, 'torn: the callback says the copy was used')
+  t.ok(/^revoked-seeders\.json\.ilegivel-\d+$/.test(torn[0].name), 'torn: moved aside with the ilegivel-<ms> suffix')
+  t.is(fs.readFileSync(path.join(dir, torn[0].name), 'utf8'), '{"v":1,"snapshot":{"seq":', 'torn: bytes kept')
+  t.alike(JSON.parse(fs.readFileSync(file, 'utf8')), { v: 1, snapshot: list }, 'torn: the copy is put back')
+})
+
 test('replicaStored is true only for a core the store holds', async (t) => {
   await testnet(t)
   const a = await open(t, tmpDir(t))
@@ -344,6 +398,28 @@ test('writeJsonAtomic: concurrent writers both succeed and one wins', async (t) 
   const last = store.readJson(file, null)
   t.ok(last && (last.writer === 'um' || last.writer === 'dois') && last.i === 199, JSON.stringify(last))
   t.alike(fs.readdirSync(dir), ['config.json'], 'no temp files left')
+})
+
+test('writeRevokedSeeders: beforeRename runs before both renames, and a throw keeps each file', async (t) => {
+  const dir = tmpDir(t)
+  const file = path.join(dir, store.REVOKED_SEEDERS_FILE)
+  store.writeRevokedSeeders(dir, { seq: 1 })
+  let calls = 0
+  store.writeRevokedSeeders(dir, { seq: 2 }, { beforeRename: () => { calls++ } })
+  t.is(calls, 2, 'once for the file, once for the copy')
+  t.alike(store.readRevokedSeeders(dir), { v: 1, snapshot: { seq: 2 } })
+
+  const before = fs.readFileSync(file)
+  const beforeCopy = fs.readFileSync(file + '.prev')
+  t.exception(() => store.writeRevokedSeeders(dir, { seq: 3 }, { beforeRename: () => { throw new Error('recusado') } }), /recusado/)
+  t.ok(b4a.equals(fs.readFileSync(file), before), 'the file is unchanged')
+  t.ok(b4a.equals(fs.readFileSync(file + '.prev'), beforeCopy), 'the copy is unchanged')
+
+  let n = 0
+  t.exception(() => store.writeRevokedSeeders(dir, { seq: 4 }, { beforeRename: () => { if (++n === 2) throw new Error('recusado') } }), /recusado/)
+  t.alike(JSON.parse(fs.readFileSync(file, 'utf8')).snapshot, { seq: 4 }, 'the file was renamed before the refusal')
+  t.ok(b4a.equals(fs.readFileSync(file + '.prev'), beforeCopy), 'the copy is not')
+  t.alike(fs.readdirSync(dir).sort(), [store.REVOKED_SEEDERS_FILE, store.REVOKED_SEEDERS_FILE + '.prev'], 'no temp file is left')
 })
 
 test('writeJsonAtomic: beforeRename runs once before the rename, and a throw keeps the target', async (t) => {

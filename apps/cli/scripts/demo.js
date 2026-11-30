@@ -232,7 +232,9 @@ async function main () {
   const SEEDER = (await ok(step, ['seed', 'key', '--data', seedDir, '--association', PUB])).json.publicKey
   check(step, /^[0-9a-f]{64}$/.test(SEEDER), 'chave do semeador inválida')
   const seederCert = path.join(certs, 'seeder.json')
-  await ok(step, ['assoc', 'certify-seeder', '--data', assocDir, '--seeder', SEEDER, '--out', seederCert])
+  await ok(step, ['assoc', 'certify-seeder', '--data', assocDir, '--seeder', SEEDER, '--valid-days', '90', '--out', seederCert])
+  const certJson = JSON.parse(fs.readFileSync(seederCert, 'utf8'))
+  check(step, certJson.v === 2 && typeof certJson.expires === 'string', 'certificado do semeador sem validade (v2)', JSON.stringify(certJson.v))
   const added = await ok(step, ['seed', 'cert', 'add', '--data', seedDir, '--cert-file', seederCert])
   check(step, added.json.seeder === SEEDER, 'certificado para outra chave', outputOf(added))
   say('semeador ' + short(SEEDER) + ' certificado pela associação')

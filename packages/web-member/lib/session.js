@@ -382,6 +382,7 @@ const { applyDecision, readRefs, splitRows } = require('@varanda/core/lib/testim
 const { markMomentSeen, momentSeenRefs } = require('@varanda/core/lib/moment-seen')
 const { createPeeker } = require('./peek')
 const { peekGroupRoot } = require('./root-peek')
+const { revokedSeedersFrom } = require('@varanda/core/lib/seeder-revocations')
 const { createNoticer } = require('./notices')
 const { createPageFeeder } = require('./page-feed')
 const { signPage, canonicalOp, opHash: pageOpHash, ACTIONS: PAGE_STATEMENTS } = require('@varanda/core/lib/page-proof')
@@ -1062,7 +1063,8 @@ function createBrowserSession ({
       peekGroupRoot: (key) => {
         if (closed) return Promise.reject(new Error('sessão encerrada'))
         if (rootPeek !== null) return rootPeek(key)
-        return peekGroupRoot({ seederUrl: cfg.seederUrl, createSocket, association: cfg.association, key, timeoutMs: peekTimeoutMs, log: (text) => warning(safe(text)) })
+        const revokedSeeders = async () => revokedSeedersFrom(await store.readRevokedSeeders(storage), cfg.association)
+        return peekGroupRoot({ seederUrl: cfg.seederUrl, createSocket, association: cfg.association, key, timeoutMs: peekTimeoutMs, log: (text) => warning(safe(text)), revokedSeeders })
       }
     }
   }

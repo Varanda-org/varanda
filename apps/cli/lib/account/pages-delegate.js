@@ -11,7 +11,8 @@
 // loopback seeder (/seeder), a NoiseSecretStream with a FRESH key, the
 // admission hello with role 'member', an EMPTY inventory and no announce,
 // the seeder's hello verified (role 'seeder', seederCertForKey on its Noise
-// key) before any core is replicated. The diary is replicated into a
+// key, against `revokedSeeders`, the account service's revocation list and
+// clock, when given) before any core is replicated. The diary is replicated into a
 // temporary Corestore under tmpRoot, removed when the read ends.
 //
 // verify({ actor, diary }) -> { ok: true, length } | { ok: false, reason },
@@ -94,7 +95,8 @@ function toSet (value) {
 // seederWs: the loopback seeder URL; blocklist: { has(key) } or null;
 // revokedIssuers: () => Set | Array of revoked issuer keys (or a Set);
 // limits: test overrides.
-function createPagesDelegate ({ seederWs, association, blocklist = null, revokedIssuers = null, tmpRoot = os.tmpdir(), log = noop, limits = {} } = {}) {
+function createPagesDelegate ({ seederWs, association, blocklist = null, revokedIssuers = null, revokedSeeders = null, tmpRoot = os.tmpdir(), log = noop, limits = {} } = {}) {
+  if (revokedSeeders !== null && (typeof revokedSeeders !== 'object' || typeof revokedSeeders.opts !== 'function')) throw new TypeError('revokedSeeders must be an account revoked-seeders state')
   if (typeof association !== 'string' || !KEY_RE.test(association)) throw new TypeError('association must be 64 lowercase hex characters')
   const url = parseSeederWs(seederWs)
   if (url === null) throw new TypeError('seederWs must be a loopback http or ws URL with a port')
@@ -180,7 +182,7 @@ function createPagesDelegate ({ seederWs, association, blocklist = null, revoked
               if (msg.type !== 'hello') return
               const verified = msg.role === 'seeder' &&
                 peer.peerKey !== null &&
-                seederCertForKey(peer.remoteCert, peer.peerKey, association).ok
+                seederCertForKey(peer.remoteCert, peer.peerKey, association, revokedSeeders === null ? undefined : revokedSeeders.opts()).ok
               if (!verified) {
                 note('semeador-nao-verificado')
                 finish(new Error('indisponivel'))

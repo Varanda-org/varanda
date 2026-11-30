@@ -1,7 +1,7 @@
 'use strict'
 
 const { refuseExisting, writeNew } = require('../write-new')
-const { initAssociation, showAssociation, issueCertificate, issueSeederCertificate, issueIssuerCertificate, issueModeratorCertificate } = require('@varanda/core/lib/assoc')
+const { initAssociation, showAssociation, issueCertificate, issueSeederCertificate, issueIssuerCertificate, issueModeratorCertificate, revokeSeeder } = require('@varanda/core/lib/assoc')
 
 function usage (message) {
   const err = new Error(message)
@@ -42,7 +42,7 @@ async function run (flags) {
     }
   } else if (sub === 'certify-seeder') {
     if (!flags.seeder) throw usage('informe --seeder <hex>')
-    const cert = issueSeederCertificate(dir, { seeder: flags.seeder })
+    const cert = issueSeederCertificate(dir, { seeder: flags.seeder, validDays: flags.validDays })
     if (flags.out) {
       writePretty(flags.out, cert)
       print(flags, { out: flags.out, cert }, 'certificado do semeador gravado em ' + flags.out)
@@ -67,8 +67,26 @@ async function run (flags) {
     } else {
       process.stdout.write(JSON.stringify(cert) + '\n')
     }
+  } else if (sub === 'revoke-seeder') {
+    if (!flags.seeder) throw usage('informe --seeder <hex>')
+    const undo = flags.undo === true
+    const { list, changed, file } = await revokeSeeder(dir, { seeder: flags.seeder, undo })
+    if (flags.json) {
+      process.stdout.write(JSON.stringify({ op: undo ? 'unrevoke' : 'revoke', seeder: flags.seeder, changed, list, file }) + '\n')
+      return
+    }
+    const said = undo
+      ? (changed ? 'revogação desfeita: ' : 'semeador não estava revogado: ')
+      : (changed ? 'semeador revogado: ' : 'semeador já estava revogado: ')
+    process.stdout.write(said + flags.seeder + '\n')
+    // Also when unchanged: a run that died after writing the list (or a
+    // failed publish) is retried by running the same command again.
+    if (list) {
+      process.stdout.write('lista de semeadores revogados seq ' + list.seq + ' gravada em ' + file + '\n')
+      process.stdout.write('publique com: mod publish --file ' + file + '\n')
+    }
   } else {
-    throw usage('node bin/varanda.js assoc init|show|certify|certify-seeder|certify-issuer|certify-moderator')
+    throw usage('node bin/varanda.js assoc init|show|certify|certify-seeder|certify-issuer|certify-moderator|revoke-seeder')
   }
 }
 

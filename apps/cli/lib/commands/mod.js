@@ -8,8 +8,9 @@ const { UsageError } = require('../cli')
 const { readConfig, writeConfig, writeJsonAtomic, lockDataDir } = require('@varanda/core/lib/store')
 const { loadKeyPairFile, saveKeyPairFile, refuseSymlinkDir, verifyModeratorCert } = require('@varanda/core/lib/cert')
 const { createSnapshot, verifySnapshot, acceptSnapshot, createHiddenList, verifyHiddenList, acceptHiddenList, parseHiddenRef, hiddenRef, MAX_BLOCKED, MAX_REVOKED_ISSUERS, MAX_HIDDEN_POSTS } = require('@varanda/core/lib/blocklist')
-const { PROTOCOL_HIDDEN } = require('@varanda/core/lib/blocklist-net')
-const { appendPrivate } = require('@varanda/core/lib/assoc')
+const { PROTOCOL_HIDDEN, PROTOCOL_REVOKED_SEEDERS } = require('@varanda/core/lib/blocklist-net')
+const { verifyRevokedSeeders, compareRevokedSeeders } = require('@varanda/core/lib/seeder-revocations')
+const { appendPrivate, readRegularFile } = require('@varanda/core/lib/assoc')
 const { safe, jsonLine } = require('@varanda/core/lib/safe')
 // Called through the module object so a test can stand in for the network.
 const modPublish = require('../mod-publish')
@@ -28,7 +29,9 @@ const modPublish = require('../mod-publish')
 // service's moderation panel (mod-apply.js). `mod hide|unhide <autor> <seq>`
 // edit the hidden-posts list (#225), a separate signed document with its own
 // seq (hidden-posts.json, { v: 1, list }): it names posts (author key and
-// seq), never why.
+// seq), never why. `mod publish --file <f>` delivers the association-signed
+// list of revoked seeders (#68) that `assoc revoke-seeder` wrote: it is
+// checked against the association and sent as is, with no moderator key.
 const USAGE = 'node bin/varanda.js mod init|show|cert add|block|unblock|revoke-issuer|unrevoke-issuer|hide|unhide|publish|apply'
 const NO_SEEDER = 'informe --seeder <chave do semeador> (seed status a mostra) ou use --no-publish'
 const NO_LIST = 'este diretório não tem lista anterior; copie o blocklist.json da moderação anterior para cá ou, se é a primeira lista da associação, use --new-list'
@@ -524,8 +527,16 @@ async function run (flags) {
   if (sub === 'publish') {
     if (flags.positionals.length > 1) throw new UsageError(USAGE)
     if (flags.noPublish) throw new UsageError('--no-publish não se aplica a mod publish')
+    const files = flags.files || []
+    if (files.length > 1) throw new UsageError(USAGE)
     const association = checkConfig(dataDir, flags.association)
     const seeder = resolveSeeder(dataDir, flags)
+    if (files.length === 1) {
+      const list = loadRevokedSeedersFile(files[0], association)
+      // The lock only serializes this send with the other mod commands:
+      // nothing in the mod dir is read or written for it.
+      return withLock(dataDir, () => publishRevokedSeeders(flags, list, association, seeder, files[0]))
+    }
     return withLock(dataDir, () => republish(flags, dataDir, association, seeder))
   }
   if (sub === 'apply') {
@@ -571,17 +582,23 @@ async function run (flags) {
 }
 
 // `protocol`: undefined for the snapshot, PROTOCOL_HIDDEN for the
-// hidden-posts list (mod-publish.js).
-function sendTo (flags, snapshot, association, seeder, protocol) {
-  return modPublish.publish({
+// hidden-posts list, PROTOCOL_REVOKED_SEEDERS (with `compare`
+// compareRevokedSeeders) for the revoked-seeders list (mod-publish.js).
+// `stopOnNewer` (channel 3 only) is passed only when set, so the options of
+// channels 1 and 2 stay as they were.
+function sendTo (flags, snapshot, association, seeder, protocol, compare, stopOnNewer) {
+  const opts = {
     snapshot,
     protocol,
+    compare,
     association,
     seeder,
     bootstrap: flags.bootstrap,
     host: flags.dhtHost,
     timeoutMs: flags.timeoutMs || modPublish.DEFAULT_TIMEOUT_MS
-  })
+  }
+  if (stopOnNewer) opts.stopOnNewer = true
+  return modPublish.publish(opts)
 }
 
 function conflictMessage (snapshot) {
@@ -701,6 +718,90 @@ async function republish (flags, dataDir, association, seeder) {
   }
   if (flags.json) process.stdout.write(jsonLine(hiddenList === null ? { op: 'publish', published: true, snapshot } : { op: 'publish', published: true, snapshot, hiddenList }) + '\n')
   return 0
+}
+
+// The revoked-seeders list in the { v: 1, list } file `assoc revoke-seeder`
+// writes, verified for this association before anything is sent. Read as
+// assoc.js reads it: never through a symlink, never blocking on a FIFO.
+function loadRevokedSeedersFile (file, association) {
+  let text
+  try {
+    text = readRegularFile(file)
+  } catch (err) {
+    if (err.code === 'ENOENT') throw new Error('arquivo não encontrado: ' + safe(file))
+    if (err.code === 'NOT_REGULAR') throw new Error('não é um arquivo comum: ' + safe(file))
+    throw err
+  }
+  let data = null
+  try {
+    data = JSON.parse(text)
+  } catch {}
+  const list = data !== null && typeof data === 'object' && data.v === 1 ? data.list : undefined
+  const verdict = verifyRevokedSeeders(list, association)
+  if (!verdict.ok) throw new Error('lista de semeadores revogados inválida (' + safe(verdict.reason) + ')')
+  return list
+}
+
+// Why a channel 3 send was not delivered, for --json (a timeout has none).
+function revokedSeedersReason (result) {
+  if (!result) return null
+  if (result.unsupported) return 'unsupported'
+  if (result.conflict) return 'conflict'
+  if (result.newer) return 'newer'
+  return null
+}
+
+function targetIsRevoked (list, seeder) {
+  if (typeof seeder !== 'string') return false
+  const target = seeder.toLowerCase()
+  return list.revokedSeeders.some((k) => k.toLowerCase() === target)
+}
+
+// `mod publish --file`: one send on channel 3, never retried. A seeder from
+// before the channel refuses it, which no resend fixes; nor does a resend
+// fix a seeder that holds another list under the same seq or a newer one
+// (channel 3 orders by seq alone): only a higher seq from assoc
+// revoke-seeder does.
+async function publishRevokedSeeders (flags, list, association, seeder, file) {
+  // Sending to a seeder the list revokes stays possible (an honest one
+  // relays its own revocation, and an un-revoke must reach it), but a rogue
+  // one, or a clone with its stolen key, can confirm and relay nothing.
+  const targetRevoked = targetIsRevoked(list, seeder)
+  if (targetRevoked) {
+    process.stderr.write('aviso: esta lista revoga o próprio semeador de destino; a confirmação dele não prova que ela chegue aos outros\n')
+    process.stderr.write('publique também por um semeador que a lista não revoga (mod publish --file ' + safe(file) + ' --seeder <chave>)\n')
+  }
+  const result = await sendTo(flags, list, association, seeder, PROTOCOL_REVOKED_SEEDERS, compareRevokedSeeders, true)
+  const published = !!(result && result.delivered === true)
+  if (flags.json) {
+    const reason = published ? null : revokedSeedersReason(result)
+    const out = { op: 'publish', published, revokedSeeders: list }
+    if (targetRevoked) out.targetRevoked = true
+    if (reason !== null) out.reason = reason
+    if (reason === 'newer') out.seederSeq = result.newerSeq
+    process.stdout.write(jsonLine(out) + '\n')
+  } else if (published) {
+    process.stdout.write('lista de semeadores revogados seq ' + list.seq + ' publicada\n')
+  }
+  if (published) return 0
+  if (result && result.unsupported) {
+    process.stderr.write('erro: o semeador ainda não recebe a lista de semeadores revogados\n')
+    process.stderr.write('atualize o semeador e rode mod publish --file de novo\n')
+    return 1
+  }
+  if (result && result.conflict) {
+    process.stderr.write('erro: o semeador já tem outra lista de semeadores revogados com o mesmo número (seq ' + list.seq + ')\n')
+    process.stderr.write('gere a próxima com assoc revoke-seeder (ela recebe um número maior) e publique essa\n')
+    return 1
+  }
+  if (result && result.newer) {
+    process.stderr.write('erro: o semeador já tem uma lista de semeadores revogados mais nova (seq ' + safe(String(result.newerSeq)) + ', esta é seq ' + list.seq + ')\n')
+    process.stderr.write('publique a lista mais recente ou gere a próxima com assoc revoke-seeder\n')
+    return 1
+  }
+  process.stderr.write('erro: não foi possível publicar a lista\n')
+  process.stderr.write('rode mod publish --file de novo quando o semeador estiver no ar\n')
+  return 1
 }
 
 // For mod-apply.js: key -> source ('operacao' | 'painel') of the LAST

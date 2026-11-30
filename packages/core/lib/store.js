@@ -942,6 +942,10 @@ const BLOCKLIST_FILE = 'blocklist.json'
 // the same wrapper { v: 1, snapshot } and the same rules as blocklist.json,
 // in a file of its own, so blocklist.json stays what every older build reads.
 const HIDDEN_LIST_FILE = 'hidden-posts.json'
+// The association-signed seeder revocation list
+// (packages/core/lib/seeder-revocations.js): the same wrapper { v: 1, snapshot }
+// and the same rules as hidden-posts.json, in a file of its own.
+const REVOKED_SEEDERS_FILE = 'revoked-seeders.json'
 
 // The copy `writeBlocklist` keeps next to blocklist.json; null when it is
 // absent, torn or odd-shaped (any other read error is thrown).
@@ -1005,10 +1009,11 @@ function writeBlocklist (dataDir, snapshot) {
   writeListFile(dataDir, BLOCKLIST_FILE, snapshot)
 }
 
-function writeListFile (dataDir, name, snapshot) {
+// `beforeRename` (writeJsonAtomic's) runs before each of the two renames.
+function writeListFile (dataDir, name, snapshot, { beforeRename } = {}) {
   const data = { v: 1, snapshot }
-  writeJsonAtomic(path.join(dataDir, name), data, 0o600)
-  writeJsonAtomic(path.join(dataDir, name + '.prev'), data, 0o600)
+  writeJsonAtomic(path.join(dataDir, name), data, 0o600, { beforeRename })
+  writeJsonAtomic(path.join(dataDir, name + '.prev'), data, 0o600, { beforeRename })
 }
 
 // hidden-posts.json, read and written exactly as blocklist.json (a torn
@@ -1019,6 +1024,19 @@ function readHiddenList (dataDir, opts = {}) {
 
 function writeHiddenList (dataDir, list) {
   writeListFile(dataDir, HIDDEN_LIST_FILE, list)
+}
+
+// revoked-seeders.json, read and written exactly as hidden-posts.json (a torn
+// file is moved aside to `revoked-seeders.json.ilegivel-<ms>`). The caller
+// verifies the signature.
+function readRevokedSeeders (dataDir, opts = {}) {
+  return readListFile(dataDir, REVOKED_SEEDERS_FILE, opts)
+}
+
+// `opts.beforeRename` lets the account service ask its lock again before
+// each rename.
+function writeRevokedSeeders (dataDir, list, opts = {}) {
+  writeListFile(dataDir, REVOKED_SEEDERS_FILE, list, opts)
 }
 
 // The Conversas seed of a core node (docs/protocol.md section 11): it stands
@@ -1172,6 +1190,9 @@ module.exports = {
   hasUnreadableBlocklist,
   readHiddenList,
   writeHiddenList,
+  REVOKED_SEEDERS_FILE,
+  readRevokedSeeders,
+  writeRevokedSeeders,
   writeBlocklist,
   replicaStored,
   readJson,

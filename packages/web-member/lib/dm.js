@@ -105,6 +105,7 @@ const { nowIso, MAX_AUDIO_BYTES, VIDEO_MIME, MAX_MOMENT_VIDEO_MS, MAX_MOMENT_VID
 const { UsageError } = require('@varanda/core/lib/errors')
 const { certForKey } = require('@varanda/core/lib/cert')
 const { verifySnapshot, blockedSet, revokedIssuerSet } = require('@varanda/core/lib/blocklist')
+const { revokedSeedersFrom } = require('@varanda/core/lib/seeder-revocations')
 const { blockedKeys } = require('@varanda/core/lib/member-block')
 const { copyLinkCard } = require('@varanda/core/lib/link-card')
 const { openOffer } = require('@varanda/core/lib/testimonials')
@@ -312,8 +313,11 @@ function identityReaders (given, storage) {
 // the stamp links then prove that diary with the v2 proof. innerDiary() ->
 // the same diary key or null: msg, ctl and react inners are then written
 // from that diary (v9, v10), signed by the identity pair. Without it the
-// browser versions are written, byte for byte as before.
-function createDmEngine ({ storage, association, seederUrl, createSocket, log = noop, emit = noop, limits = {}, createStore = createDmStore, fetch: fetchImpl, mediaOrigin, hkdf, visitsDue, identity, stampDiary = () => null, innerDiary = () => null } = {}) {
+// browser versions are written, byte for byte as before. revokedSeeders() ->
+// the Set (or a Promise of it) every link of this engine checks its seeder
+// against at the hello (./dm-link.js dial); by default the node's stored
+// association list (kv revokedSeeders). A failed read refuses the link.
+function createDmEngine ({ storage, association, seederUrl, createSocket, log = noop, emit = noop, limits = {}, createStore = createDmStore, fetch: fetchImpl, mediaOrigin, hkdf, visitsDue, identity, stampDiary = () => null, innerDiary = () => null, revokedSeeders = async () => revokedSeedersFrom(await store.readRevokedSeeders(storage), association) } = {}) {
   const readers = identityReaders(identity, storage)
   // undefined, never { diary: null }: buildInner refuses a null diary.
   const innerOpts = () => {
@@ -398,10 +402,11 @@ function createDmEngine ({ storage, association, seederUrl, createSocket, log = 
   // public key, kept in memory only and through a lock: the app sets it
   // again on every node start.
   let noticeKey = null
-  const linkOpts = { seederUrl, createSocket, association, log: (t) => { try { log(t) } catch {} }, limits: L.link, noticeKey: () => noticeKey }
+  const linkOpts = { seederUrl, createSocket, association, log: (t) => { try { log(t) } catch {} }, limits: L.link, noticeKey: () => noticeKey, revokedSeeders }
   // Both throw while locked: the blob wallet is sealed under the local key.
   const blobs = createBlobClient({
     stampDiary,
+    revokedSeeders,
     seederUrl,
     createSocket,
     association,

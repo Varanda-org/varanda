@@ -176,7 +176,9 @@ const {
   UNSUPPORTED_CERT_VERSION,
   loadKeyPairFile,
   saveKeyPairFile,
-  seederCertForKey
+  seederCertForKey,
+  seederCertExpiry,
+  SEEDER_RECHECK_MS
 } = require('./cert')
 // Called through the module object (not destructured) so tests can count the
 // username verifications (as lib/username.js).
@@ -218,10 +220,13 @@ const {
   hasUnreadableBlocklist,
   writeBlocklist,
   readHiddenList,
-  writeHiddenList
+  writeHiddenList,
+  readRevokedSeeders,
+  writeRevokedSeeders
 } = require('./store')
 const { createBlocklistState, verifySnapshot, compareSnapshots, parseHiddenRef, MAX_HIDDEN_POSTS } = require('./blocklist')
-const { attachBlocklist, PROTOCOL_HIDDEN } = require('./blocklist-net')
+const { attachBlocklist, PROTOCOL_HIDDEN, PROTOCOL_REVOKED_SEEDERS } = require('./blocklist-net')
+const { createRevokedSeedersState, compareRevokedSeeders, verifyRevokedSeeders } = require('./seeder-revocations')
 const { createNoticeIndex } = require('./notices')
 const { noteGrowth, countActive, weekBefore } = require('./activity')
 const { DM_STAMPS_PER_DAY, DM_STAMP_PROTOCOL, VISIT_PROTOCOL, DM_PROTOCOL_V2, VISIT_PROTOCOL_V2, VISIT_POOL_MAX, bucketBits, decodeDrop } = require('./dm')
@@ -402,6 +407,16 @@ const EXTERNAL_IDLE_MS = 30000
 // destroyed here after this long anyway, so a caller that never cleans up
 // cannot keep the socket.
 const DISPLACED_GRACE_MS = 5000
+// The own certificate's lapse while running (#68): an expired one is logged
+// again every hour, one close to its end at most once a day, starting 14
+// days before it.
+const CERT_EXPIRED_LOG_MS = 60 * 60 * 1000
+const CERT_EXPIRING_LOG_MS = 24 * 60 * 60 * 1000
+const CERT_EXPIRING_WARN_MS = 14 * 24 * 60 * 60 * 1000
+// A seeder peer whose certificate lapsed is ended, not destroyed, so a have
+// already written to it (the list it delivered) still goes out; the destroy
+// after this long bounds a peer that never ends its side.
+const SEEDER_DROP_GRACE_MS = 2000
 
 // Discovery (docs/protocol.md "Discovery channel"): pages of the served
 // inventory over 'varanda/discovery/1' (lib/discovery-net.js). A page is cut
@@ -1651,9 +1666,21 @@ function loadSeederCert (dataDir) {
   return cert
 }
 
-function checkSeederCert (cert, keyPair, associationHex) {
+// Whether a log throttled to one per `ms` may go out again; a wall clock
+// set back releases it at once.
+function due (last, now, ms) {
+  return last === null || now < last || now - last >= ms
+}
+
+const SEEDER_CERT_EXPIRED_MESSAGE = 'certificado do semeador vencido (renove com assoc certify-seeder --valid-days e seed cert add)'
+
+// `atStart`: an expired certificate refuses the start with the renewal
+// hint; `seed cert add` keeps the plain reason.
+function checkSeederCert (cert, keyPair, associationHex, { atStart = false } = {}) {
   const r = seederCertForKey(cert, b4a.toString(keyPair.publicKey, 'hex'), associationHex)
-  if (!r.ok) throw new Error('certificado do semeador inválido (' + r.reason + ')')
+  if (r.ok) return
+  if (atStart && r.reason === 'expired') throw new Error(SEEDER_CERT_EXPIRED_MESSAGE)
+  throw new Error('certificado do semeador inválido (' + r.reason + ')')
 }
 
 function dmOptions (dm) {
@@ -1933,6 +1960,8 @@ class Seeder {
   // less than one diary and its media at their quotas).
   // storageReserve (null = reserveFor(storageBytes)) and storageMemberCap
   // (null = that fair share) are test-only.
+  // certRecheckMs (= SEEDER_RECHECK_MS) and certNow (= Date.now), the period
+  // and the wall clock of the certificate tick (_certTick), are test-only.
   // Connection slots (issue #32) are shared by remote address on both caps
   // (lib/peer-slots.js); addressOf(socket) -> host string reads a swarm
   // socket's address (default: its UDX stream's remoteHost) and probationMs
@@ -2009,7 +2038,9 @@ class Seeder {
     feiraRescanMaxMs = FEIRA_RESCAN_MAX_MS,
     storageBytes = DEFAULT_STORAGE_BYTES,
     storageReserve = null, // test-only (see above)
-    storageMemberCap = null // test-only (see above)
+    storageMemberCap = null, // test-only (see above)
+    certRecheckMs = SEEDER_RECHECK_MS, // test-only (see above)
+    certNow = Date.now // test-only (see above)
   } = {}) {
     const fullMember = coreCharge({ length: maxLogBlocks, byteLength: maxLogBytes }) +
       MAX_MEDIA_CORES * coreCharge({ length: maxMediaBlocks, byteLength: maxMediaBytes })
@@ -2317,6 +2348,21 @@ class Seeder {
     this._external = new Set()
     this._keyPair = null
     this._cert = null
+    // The association's seeder revocation list (seeder-revocations.js,
+    // channel 3), created in start() beside the blocklist, and the open
+    // channel 3 handle of every connection (fan-out).
+    this._revokedSeeders = null
+    this._revokedSeedersHandles = new Set()
+    // The certificate tick (_certTick): re-reads seeder-cert.json, logs the
+    // own certificate's lapse and sweeps seeder peers.
+    this._certRecheckMs = certRecheckMs
+    this._certNow = certNow
+    this._certTimer = null
+    this._certRejected = null // signature of the last seeder-cert.json refused
+    this._certWarned = null // signature of the last refused file logged
+    this._endingSockets = new WeakSet()
+    this._certExpiredLogAt = null
+    this._certExpiringLogAt = null
     this._started = false
     this._ready = false
     // External streams (acceptStream) are served from the end of step 5's
@@ -2355,7 +2401,8 @@ class Seeder {
   // `seed status`: what a start would find, read without the data-dir lock
   // and without opening a store, so it also answers while `seed` runs and
   // writes nothing. `certificate` is 'ok', 'missing' or the reason of
-  // seederCertForKey; `running` is whether a live process holds the lock.
+  // seederCertForKey on this clock, without the revoked set (revocation is
+  // `revoked`); `running` is whether a live process holds the lock.
   static status (dataDir, associationKey) {
     const association = Seeder.checkConfig(dataDir, associationKey)
     let publicKey = null
@@ -2365,9 +2412,12 @@ class Seeder {
       if (err.code !== 'ENOENT') throw err
     }
     let certificate
+    let certificateExpires = null
     try {
       const cert = readJson(path.join(dataDir, CERT_FILE), null)
       certificate = cert === null ? 'missing' : seederCertForKey(cert, publicKey, association).reason || 'ok'
+      const expires = certificate === 'ok' || certificate === 'expired' ? seederCertExpiry(cert) : null
+      if (Number.isFinite(expires)) certificateExpires = new Date(expires).toISOString()
     } catch {
       certificate = 'malformed'
     }
@@ -2384,7 +2434,19 @@ class Seeder {
     try {
       blocklistHeld = blocklist === null && hasUnreadableBlocklist(dataDir)
     } catch {}
-    return { association, publicKey, certificate, admitted, blocklist, blocklistHeld, running: lockHeld(dataDir) }
+    // The stored seeder revocation list, only when it verifies; read with no
+    // onUnreadable so nothing is moved aside or restored. Never throws.
+    let revokedSeeders = null
+    let revoked = false
+    try {
+      const data = readRevokedSeeders(dataDir)
+      const list = data === null ? null : data.snapshot
+      if (list !== null && verifyRevokedSeeders(list, association).ok) {
+        revokedSeeders = { seq: list.seq, date: list.date, count: list.revokedSeeders.length }
+        revoked = publicKey !== null && list.revokedSeeders.includes(publicKey)
+      }
+    } catch {}
+    return { association, publicKey, certificate, certificateExpires, admitted, blocklist, blocklistHeld, revokedSeeders, revoked, running: lockHeld(dataDir) }
   }
 
   // `seed list`: the admitted logs and their signed sizes, each with the
@@ -2519,7 +2581,8 @@ class Seeder {
     const keyPair = loadSeederKey(dataDir)
     checkSeederCert(cert, keyPair, associationHex)
     writeJsonAtomic(path.join(dataDir, CERT_FILE), cert, 0o600)
-    return { seeder: cert.seeder }
+    const expires = seederCertExpiry(cert)
+    return { seeder: cert.seeder, expires: Number.isFinite(expires) ? new Date(expires).toISOString() : null }
   }
 
   admittedKeys () {
@@ -2535,7 +2598,7 @@ class Seeder {
     this.association = Seeder.ensureConfig(this.dataDir, this.associationKey)
     this._keyPair = loadSeederKey(this.dataDir)
     this._cert = loadSeederCert(this.dataDir)
-    checkSeederCert(this._cert, this._keyPair, this.association)
+    checkSeederCert(this._cert, this._keyPair, this.association, { atStart: true })
     marks.config = Date.now()
 
     // Step 2: the main store (data-dir lock) FIRST, then the state: a
@@ -2616,6 +2679,31 @@ class Seeder {
       // still says a list existed.
       this._blocklistHeld = (unreadable || hasUnreadableBlocklist(this.dataDir)) && state.current() === null
       this._blocklist = state
+      // The seeder revocation list (#68), in revoked-seeders.json, kept only
+      // when it verifies. A lost list holds nothing back (no _blocklistHeld):
+      // a revoked seeder peer is accepted again until a peer hands the
+      // newest list over on channel 3.
+      const revoked = createRevokedSeedersState({
+        association: this.association,
+        load: () => {
+          const data = readRevokedSeeders(this.dataDir, {
+            onUnreadable: (aside, restored) => {
+              this.log({ event: 'warning', reason: aside === null ? 'revoked-seeders-missing' : 'revoked-seeders-unreadable', aside, restored })
+            }
+          })
+          return data === null ? null : data.snapshot
+        },
+        save: (list) => this._saveRevokedSeeders(list)
+      })
+      try {
+        await revoked.ready()
+      } catch {
+        throw new Error('lista de semeadores revogados ilegível')
+      }
+      this._revokedSeeders = revoked
+      // Not a reason to refuse the start: this process is how members learn
+      // the list, and how a later list that lifts the revocation arrives.
+      if (revoked.revoked().has(b4a.toString(this._keyPair.publicKey, 'hex'))) this.log({ event: 'error', reason: 'seeder-revoked' })
       // Stamp rows of diaries already blocked: a stop between a snapshot's
       // save and its prune, or an older build, left them.
       this._dropBlockedStamps()
@@ -2883,6 +2971,7 @@ class Seeder {
       if (!this._closing) {
         this._accepting = true
         this._startPasses()
+        this._startCertTimer()
       }
       marks.accepting = Date.now()
       // Only the rendezvous topic is awaited: members find the seeder
@@ -11418,6 +11507,41 @@ class Seeder {
     })
   }
 
+  // revoked-seeders.json, through the same writer (#68).
+  _saveRevokedSeeders (list) {
+    const write = () => writeRevokedSeeders(this.dataDir, list)
+    const next = this._writeQueue.then(write, write)
+    this._writeQueue = next.catch(noop)
+    return next
+  }
+
+  _offerRevokedSeeders (list, from) {
+    return this._revokedSeeders.offer(list).then((result) => {
+      if (result.adopted) this._onRevokedSeedersAdopted(result, from)
+      return result
+    })
+  }
+
+  // A newer seeder revocation list was adopted and saved: every other
+  // connection hears of it on channel 3, then the seeder peers are checked
+  // again. The sweep waits a turn of the event loop so the have that
+  // blocklist-net writes once offer() resolves reaches the sender first.
+  _onRevokedSeedersAdopted (result, from) {
+    if (this._closing) return
+    this.log({ event: 'revoked-seeders', seq: this._revokedSeeders.current().seq })
+    for (const handle of this._revokedSeedersHandles) {
+      if (handle !== from) handle.announce()
+    }
+    const removed = result.removed
+    // A throw in a setImmediate callback would end the process.
+    setImmediate(() => {
+      try {
+        this._sweepSeederPeers(removed)
+      } catch {}
+    })
+    if (result.added.has(b4a.toString(this._keyPair.publicKey, 'hex'))) this.log({ event: 'error', reason: 'seeder-revoked' })
+  }
+
   // A newer hidden-posts list was adopted and saved (#225): the newly
   // listed posts of served diaries go (_hidePosts, one pass per author takes
   // every listed seq; the diary stays served), then every other connection
@@ -11849,12 +11973,14 @@ class Seeder {
   // admission channel. A peer from before B2 rejects the blocklist open and
   // stays connected (blocklist-net.js header). The hidden-posts list (#225)
   // goes on channel 2 beside it, opened the same way: a peer from before it
-  // keeps channel 1.
+  // keeps channel 1. The seeder revocation list (#68) goes on channel 3 the
+  // same way.
   _attachPeer (socket) {
     const onDropped = (ev) => this.log(ev)
     this.store.replicate(socket)
     let handle = null
     let hiddenHandle = null
+    let revokedHandle = null
     try {
       handle = attachBlocklist(socket, {
         current: () => this._blocklist.current(),
@@ -11869,12 +11995,22 @@ class Seeder {
         compare: compareSnapshots,
         log: (ev) => this.log({ ...ev, list: 'hidden-posts' })
       })
+      // Taken from any peer (the publisher connects as a member): only the
+      // association's signature counts.
+      revokedHandle = attachBlocklist(socket, {
+        protocol: PROTOCOL_REVOKED_SEEDERS,
+        current: () => this._revokedSeeders.current(),
+        offer: (list) => this._offerRevokedSeeders(list, revokedHandle),
+        compare: compareRevokedSeeders,
+        log: (ev) => this.log({ ...ev, list: 'revoked-seeders' })
+      })
     } catch {
       socket.destroy()
       return
     }
     this._blocklistHandles.add(handle)
     this._hiddenListHandles.add(hiddenHandle)
+    this._revokedSeedersHandles.add(revokedHandle)
     // One close listener releases every channel handle of this connection:
     // one per channel would pass the emitter's default listener limit.
     const release = []
@@ -11883,6 +12019,7 @@ class Seeder {
     })
     release.push(() => this._blocklistHandles.delete(handle))
     release.push(() => this._hiddenListHandles.delete(hiddenHandle))
+    release.push(() => this._revokedSeedersHandles.delete(revokedHandle))
     // Follow notices: only the followers of the diary key this connection
     // proved it owns, and never for a blocked diary. A target not (yet)
     // served or not gated (admission or quarantine window, a re-gate) and a
@@ -12589,11 +12726,141 @@ class Seeder {
     } else if (msg.type === 'admitted' && peer.announceRelay) peer.announceRelay.settle(msg.key)
   }
 
-  // A seeder peer whose certificate is valid for its Noise key keeps its
-  // connection slot (_slotProtected); checked once, at its hello.
+  // A seeder peer whose certificate is valid for its Noise key, not revoked
+  // and not expired keeps its connection slot (_slotProtected) and gets the
+  // announce relay; checked at its hello, then again by _sweepSeederPeers.
   _onHelloSlot (peer) {
     if (peer.remoteRole !== 'seeder') return
-    peer.slotSeederOk = seederCertForKey(peer.remoteCert, peer.peerKey, this.association).ok === true
+    peer.slotSeederOk = seederCertForKey(peer.remoteCert, peer.peerKey, this.association, this._seederCertOpts()).ok === true
+  }
+
+  _seederCertOpts () {
+    return { now: this._certNow(), revokedSeeders: this._revokedSeeders === null ? null : this._revokedSeeders.revoked() }
+  }
+
+  // Withdraws the hello verdict of every seeder peer whose certificate no
+  // longer passes (revoked by a newer list, or expired by the clock) and
+  // ends its connection: that stops its announce relay and slot protection,
+  // and a reconnect is judged by its own hello. Only ever withdraws, and
+  // never looks at a peer that did not say it is a seeder. A seeder refused
+  // at hello whose key `removed` (keys a newer list gives back) names, and
+  // whose certificate now passes, is disconnected without a drop reason: a
+  // connection allows one hello, so only its reconnect is judged again.
+  _sweepSeederPeers (removed = null) {
+    if (this._closing || this._revokedSeeders === null) return
+    const opts = this._seederCertOpts()
+    for (const peer of [...this._peers]) {
+      if (peer.remoteRole !== 'seeder') continue
+      if (peer.slotSeederOk === false) {
+        if (removed !== null && removed.has(peer.peerKey) &&
+          seederCertForKey(peer.remoteCert, peer.peerKey, this.association, opts).ok) this._endSocket(peer.socket)
+        continue
+      }
+      if (peer.slotSeederOk !== true) continue
+      const r = seederCertForKey(peer.remoteCert, peer.peerKey, this.association, opts)
+      if (r.ok) continue
+      peer.slotSeederOk = false
+      if (this._slotSeeders.get(peer.peerKey) === peer) this._slotSeeders.delete(peer.peerKey)
+      if (peer.announceRelay) peer.announceRelay.stop()
+      const reason = r.reason === 'revoked-seeder' ? 'seeder-revoked' : r.reason === 'expired' ? 'seeder-cert-expired' : 'seeder-cert-invalid'
+      // Ended before the embedder's log runs, which is caught per peer: a
+      // throwing log must not keep this connection or a later lapsed one open.
+      this._endSocket(peer.socket)
+      try {
+        this.log({ event: 'peer-dropped', peerKey: peer.peerKey, reason })
+      } catch {}
+    }
+  }
+
+  _endSocket (socket) {
+    if (!socket || socket.destroyed || this._endingSockets.has(socket)) return
+    this._endingSockets.add(socket)
+    // No close listener (the connection already holds one per channel):
+    // destroying a closed socket does nothing.
+    const timer = setTimeout(() => socket.destroy(), SEEDER_DROP_GRACE_MS)
+    if (timer.unref) timer.unref()
+    try {
+      socket.end()
+    } catch {
+      clearTimeout(timer)
+      socket.destroy()
+    }
+  }
+
+  _startCertTimer () {
+    if (this._certTimer !== null) return
+    this._certTimer = setInterval(() => {
+      try {
+        this._certTick()
+      } catch {}
+    }, this._certRecheckMs)
+    if (typeof this._certTimer.unref === 'function') this._certTimer.unref()
+  }
+
+  // One pass of the certificate tick: a renewed seeder-cert.json is picked
+  // up without a restart, the own certificate's lapse is logged (the seeder
+  // keeps serving either way: stats() and /health do not change), and seeder
+  // peers are checked again against the clock.
+  _certTick () {
+    if (this._closing || this._cert === null) return
+    const now = this._certNow()
+    this._reloadCert(now)
+    this._checkOwnCert(now)
+    this._sweepSeederPeers()
+  }
+
+  // `seed cert add` replaces seeder-cert.json atomically without the data-dir
+  // lock. Only new connections carry the new certificate (the hello reads
+  // this._cert at attach); open ones keep the hello they had, unless the
+  // replaced certificate no longer passed: a peer that connected meanwhile
+  // refused that hello and keeps the connection unverified, so every open
+  // connection is ended (the same have-preserving way as the sweep) and its
+  // redial gets the renewed certificate.
+  _reloadCert (now) {
+    let file
+    try {
+      file = readJson(path.join(this.dataDir, CERT_FILE), null)
+    } catch {
+      return
+    }
+    if (file === null) return
+    const signature = typeof file === 'object' && typeof file.signature === 'string' ? file.signature : ''
+    if (signature === this._cert.signature || signature === this._certRejected) return
+    const ownKey = b4a.toString(this._keyPair.publicKey, 'hex')
+    const r = seederCertForKey(file, ownKey, this.association, { now })
+    if (!r.ok) {
+      // 'expired' depends on the clock: the same file may pass once the
+      // clock steps back, so it is judged again on every tick, warned once.
+      if (r.reason !== 'expired') this._certRejected = signature
+      if (signature !== this._certWarned) {
+        this._certWarned = signature
+        this.log({ event: 'warning', reason: 'seeder-cert-rejected', detail: r.reason })
+      }
+      return
+    }
+    const lapsed = !seederCertForKey(this._cert, ownKey, this.association, { now }).ok
+    this._cert = file
+    this._certRejected = null
+    this._certWarned = null
+    this._certExpiredLogAt = null
+    this._certExpiringLogAt = null
+    this.log({ event: 'seeder-cert', action: 'reloaded', expires: file.v === 2 ? file.expires : null })
+    if (lapsed) for (const peer of [...this._peers]) this._endSocket(peer.socket)
+  }
+
+  _checkOwnCert (now) {
+    const expires = seederCertExpiry(this._cert)
+    if (expires === null) return
+    const r = seederCertForKey(this._cert, b4a.toString(this._keyPair.publicKey, 'hex'), this.association, { now })
+    if (r.reason === 'expired') {
+      if (due(this._certExpiredLogAt, now, CERT_EXPIRED_LOG_MS)) {
+        this._certExpiredLogAt = now
+        this.log({ event: 'error', reason: 'seeder-cert-expired', expires: this._cert.expires })
+      }
+    } else if (r.ok && expires - now <= CERT_EXPIRING_WARN_MS && due(this._certExpiringLogAt, now, CERT_EXPIRING_LOG_MS)) {
+      this._certExpiringLogAt = now
+      this.log({ event: 'warning', reason: 'seeder-cert-expiring', expires: this._cert.expires })
+    }
   }
 
   // Announces this seeder's diaries to another seeder (issue #67), once that
@@ -12773,6 +13040,10 @@ class Seeder {
     if (this._closing) return this._closing
     this._closing = (async () => {
       if (this._stopRediscovery) this._stopRediscovery()
+      if (this._certTimer !== null) {
+        clearInterval(this._certTimer)
+        this._certTimer = null
+      }
       for (const peer of this._peers) if (peer.announceRelay) peer.announceRelay.stop()
       for (const entry of this._served.values()) this._stopEntry(entry)
       this._served.clear()
@@ -12829,6 +13100,7 @@ class Seeder {
       this._localStreams.clear()
       this._blocklistHandles.clear()
       this._hiddenListHandles.clear()
+      this._revokedSeedersHandles.clear()
       for (const handle of this._noticeHandles) {
         try { handle.close() } catch {}
       }

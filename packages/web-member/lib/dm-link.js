@@ -39,6 +39,11 @@
 //   opened: a seeder without the lane (an old one, or --no-dm) rejects with
 //   an error whose `unsupported` is true, and the caller then sends no visit
 //   there, never falling back to the dm channel.
+// Every dial takes revokedSeeders (a Set, or a function returning a Set or a
+// Promise of one; none: nobody revoked), resolved once before the socket
+// opens, within the dial's connect budget, and checked at the hello with the certificate's expiry. These links
+// live at most one deadline each, so the check at the hello bounds them and
+// they get no re-check timer.
 const NoiseSecretStream = require('@hyperswarm/secret-stream')
 const Hypercore = require('hypercore')
 const crypto = require('hypercore-crypto')
@@ -76,9 +81,37 @@ function key8 (hex) {
 // Dials and resolves with { noise, verified } once the seeder's hello
 // verified; attach(noise) runs on connect, before the hello can arrive, so
 // protomux pairs the seeder's channel opens. deadlineMs ends the link
-// whatever it is doing (the caller's requests then fail).
-function dial ({ seederUrl, createSocket, association, log = noop, connectTimeoutMs = DM_CONNECT_TIMEOUT_MS, deadlineMs, maxFrame = DM_MAX_FRAME, attach }) {
+// whatever it is doing (the caller's requests then fail). A revokedSeeders
+// read that fails rejects the dial before any socket: never a seeder trusted
+// because its revocation could not be read.
+async function dial ({ seederUrl, createSocket, association, log = noop, connectTimeoutMs = DM_CONNECT_TIMEOUT_MS, deadlineMs, maxFrame = DM_MAX_FRAME, attach, revokedSeeders = null }) {
   const warn = (text) => { try { log(text) } catch {} }
+  // The read counts against the dial's own budgets, fixed here: one that
+  // never settles fails the dial like a silent seeder, with no socket.
+  const startedAt = Date.now()
+  const readBudgetMs = Math.min(connectTimeoutMs, Number.isFinite(deadlineMs) ? deadlineMs : Infinity)
+  let revoked
+  let readTimer = null
+  try {
+    if (typeof revokedSeeders === 'function') {
+      const read = Promise.resolve().then(() => revokedSeeders())
+      read.catch(noop)
+      const budget = new Promise((resolve, reject) => {
+        readTimer = setTimeout(() => reject(new Error('tempo esgotado')), readBudgetMs)
+      })
+      revoked = await Promise.race([read, budget])
+      // A reader that answers nothing is a failed read, never "none revoked".
+      if (revoked === null || typeof revoked !== 'object' || typeof revoked.has !== 'function') throw new Error('lista inválida')
+    } else {
+      revoked = revokedSeeders
+    }
+  } catch {
+    warn('aviso: lista de semeadores revogados ilegível')
+    throw new Error(NO_SEEDER)
+  } finally {
+    clearTimeout(readTimer)
+  }
+  const spent = Date.now() - startedAt
   return new Promise((resolve, reject) => {
     let socket
     try {
@@ -110,8 +143,8 @@ function dial ({ seederUrl, createSocket, association, log = noop, connectTimeou
         resolve(link)
       }
     }
-    const connectTimer = setTimeout(() => finish(new Error(NO_SEEDER)), connectTimeoutMs)
-    const deadline = setTimeout(() => noise.destroy(), deadlineMs)
+    const connectTimer = setTimeout(() => finish(new Error(NO_SEEDER)), Math.max(0, connectTimeoutMs - spent))
+    const deadline = setTimeout(() => noise.destroy(), Math.max(0, deadlineMs - spent))
     noise.once('close', () => {
       clearTimeout(deadline)
       finish(ws.closeCode === 1013 ? new UsageError(SEEDER_BUSY) : new Error(NO_SEEDER))
@@ -126,7 +159,7 @@ function dial ({ seederUrl, createSocket, association, log = noop, connectTimeou
             if (msg.type !== 'hello') return
             link.verified = msg.role === 'seeder' &&
               peer.peerKey !== null &&
-              seederCertForKey(peer.remoteCert, peer.peerKey, association).ok
+              seederCertForKey(peer.remoteCert, peer.peerKey, association, { revokedSeeders: revoked }).ok
             if (!link.verified) {
               warn('aviso: o endereço configurado não respondeu como um semeador verificado (' + key8(peer.peerKey) + ')')
               finish(new Error(NO_SEEDER))
@@ -184,7 +217,7 @@ function laneChooser (v2, v1, timeoutMs) {
 
 // noticeKey: () -> the account service's 32-byte wake key or null, read at
 // each notice, so a key set after the link opened still counts.
-async function openDmLink ({ seederUrl, createSocket, association, log = noop, limits = {}, noticeKey = () => null } = {}) {
+async function openDmLink ({ seederUrl, createSocket, association, log = noop, limits = {}, noticeKey = () => null, revokedSeeders = null } = {}) {
   let dm = null
   let dm2 = null
   let notices = null
@@ -193,6 +226,7 @@ async function openDmLink ({ seederUrl, createSocket, association, log = noop, l
     createSocket,
     association,
     log,
+    revokedSeeders,
     connectTimeoutMs: limits.connectTimeoutMs,
     deadlineMs: limits.deadlineMs || DM_LINK_DEADLINE_MS,
     attach: (noise) => {
@@ -253,7 +287,7 @@ function unsupported () {
   return err
 }
 
-async function openVisitLink ({ seederUrl, createSocket, association, log = noop, limits = {} } = {}) {
+async function openVisitLink ({ seederUrl, createSocket, association, log = noop, limits = {}, revokedSeeders = null } = {}) {
   let visit = null
   let visit2 = null
   const link = await dial({
@@ -261,6 +295,7 @@ async function openVisitLink ({ seederUrl, createSocket, association, log = noop
     createSocket,
     association,
     log,
+    revokedSeeders,
     connectTimeoutMs: limits.connectTimeoutMs,
     deadlineMs: limits.deadlineMs || DM_LINK_DEADLINE_MS,
     attach: (noise) => {
@@ -306,13 +341,14 @@ async function openVisitLink ({ seederUrl, createSocket, association, log = noop
   }
 }
 
-async function openBlobLink ({ seederUrl, createSocket, association, log = noop, limits = {} } = {}) {
+async function openBlobLink ({ seederUrl, createSocket, association, log = noop, limits = {}, revokedSeeders = null } = {}) {
   let blob = null
   const link = await dial({
     seederUrl,
     createSocket,
     association,
     log,
+    revokedSeeders,
     connectTimeoutMs: limits.connectTimeoutMs,
     deadlineMs: limits.blobDeadlineMs || BLOB_LINK_DEADLINE_MS,
     attach: (noise) => {
@@ -338,7 +374,7 @@ async function openBlobLink ({ seederUrl, createSocket, association, log = noop,
 // keyPair: the identity pair (in memory, the session's copy); the proof is
 // signed only after the hello verified. diary (optional, hex64): the
 // Hypercore 11 diary key that keyPair signs; the budget is then that diary's.
-async function openStampLink ({ seederUrl, createSocket, association, keyPair, diary = null, log = noop, limits = {} } = {}) {
+async function openStampLink ({ seederUrl, createSocket, association, keyPair, diary = null, log = noop, limits = {}, revokedSeeders = null } = {}) {
   if (keyPair === null || typeof keyPair !== 'object' || !(keyPair.secretKey instanceof Uint8Array)) throw new TypeError('par de chaves inválido')
   let stamp = null
   const signerHex = b4a.toString(keyPair.publicKey, 'hex')
@@ -350,6 +386,7 @@ async function openStampLink ({ seederUrl, createSocket, association, keyPair, d
     createSocket,
     association,
     log,
+    revokedSeeders,
     connectTimeoutMs: limits.connectTimeoutMs,
     deadlineMs: limits.stampDeadlineMs || DM_STAMP_LINK_DEADLINE_MS,
     attach: (noise, l) => {

@@ -37,7 +37,8 @@
 // a blocked diary, purged once nobody holds it; a blocked key, or a writer
 // listed under a blocked diary, is not opened again) and
 // the groups channel that lists a group's writers. It reconnects with a
-// 1 s .. 60 s backoff.
+// 1 s .. 60 s backoff. With `revokedSeeders` the link is judged and ended
+// exactly as the pages-writer link is (pages-writer.js header).
 //
 // The fold is buildCommunity / buildGroup over the root, the listed writers
 // whose header names the group, the page's own writers and every binding
@@ -58,6 +59,7 @@ const { WebSocket, createWebSocketStream } = require('ws')
 const storeLib = require('@varanda/core/lib/store')
 const { appendRecord, readAll, readBlocks, readHeldBlocks, openReplica } = storeLib
 const { writeGuarded, isRefused } = require('./guarded-write')
+const { isRevokedSeeders, lapseReason } = require('./revoked-seeders')
 const { refuseSymlinkDir, certForKey, seederCertForKey, isPlainObject } = require('@varanda/core/lib/cert')
 const { attachAdmission } = require('@varanda/core/lib/admission')
 const { attachGroups, GROUPS_LIMIT_MAX } = require('@varanda/core/lib/groups-net')
@@ -199,7 +201,8 @@ function authorHideIs (loaded, page, target, on) {
 // maxWritersPerGroup and maxGroups only lower the protocol caps (tests).
 // clearReplicas false keeps the replica cache of an earlier run (tests that
 // fold offline from a cache they seeded).
-function createPagesGroups ({ dir, writer, pagesStore, keys, association, blocklist = null, revokedIssuers = null, seederWs = null, log = noop, guard = () => true, fetchTimeoutMs = FETCH_TIMEOUT_MS, maxReplicas = MAX_REPLICAS, maxWritersPerGroup = groups.MAX_GROUP_WRITERS_PER_DIARY, maxGroups = groups.MAX_GROUPS_PER_DIARY, clearReplicas = true } = {}) {
+function createPagesGroups ({ dir, writer, pagesStore, keys, association, blocklist = null, revokedIssuers = null, seederWs = null, log = noop, guard = () => true, fetchTimeoutMs = FETCH_TIMEOUT_MS, maxReplicas = MAX_REPLICAS, maxWritersPerGroup = groups.MAX_GROUP_WRITERS_PER_DIARY, maxGroups = groups.MAX_GROUPS_PER_DIARY, clearReplicas = true, revokedSeeders = null } = {}) {
+  if (revokedSeeders !== null && !isRevokedSeeders(revokedSeeders)) throw new TypeError('revokedSeeders must be an account revoked-seeders state')
   if (typeof dir !== 'string' || dir === '') throw new TypeError('dir must be a path')
   if (!writer || typeof writer.append !== 'function') throw new TypeError('writer must be a pages writer')
   if (!pagesStore || typeof pagesStore.setWriters !== 'function') throw new TypeError('pagesStore must be a pages store')
@@ -230,6 +233,7 @@ function createPagesGroups ({ dir, writer, pagesStore, keys, association, blockl
   let reconnectTimer = null
   let noisePair = null
   let groupsQueue = Promise.resolve()
+  const unwatch = revokedSeeders === null ? noop : revokedSeeders.watch(recheckLink)
 
   const opening = open()
   opening.catch(noop)
@@ -1982,6 +1986,7 @@ function createPagesGroups ({ dir, writer, pagesStore, keys, association, blockl
   async function close () {
     if (closed) return
     closed = true
+    unwatch()
     await opening.catch(noop)
     clearTimeout(reconnectTimer)
     reconnectTimer = null
@@ -2002,6 +2007,22 @@ function createPagesGroups ({ dir, writer, pagesStore, keys, association, blockl
 
   // ---- link -----------------------------------------------------------
 
+  function seederOpts () {
+    return revokedSeeders === null ? undefined : revokedSeeders.opts()
+  }
+
+  // The revoked-seeders watch (after each adopted list and every recheck
+  // interval): the certificate the hello proved, judged again. A lapse ends
+  // the link; the backoff reconnect then meets a refused hello.
+  function recheckLink () {
+    const c = conn
+    if (c === null || !c.ready || c.done) return
+    const verdict = seederCertForKey(c.seederCert, c.seederKey, association, seederOpts())
+    if (verdict.ok === true) return
+    c.downReason = lapseReason(verdict.reason)
+    c.finish()
+  }
+
   function scheduleReconnect () {
     if (closed || url === null || reconnectTimer !== null) return
     const delay = backoff
@@ -2015,13 +2036,13 @@ function createPagesGroups ({ dir, writer, pagesStore, keys, association, blockl
 
   function connect () {
     if (closed) return
-    const c = { ws: null, duplex: null, noise: null, groups: null, ready: false, done: false, finish }
+    const c = { ws: null, duplex: null, noise: null, groups: null, ready: false, done: false, seederCert: null, seederKey: null, downReason: null, finish }
     conn = c
     function finish () {
       if (c.done) return
       c.done = true
       if (conn === c) conn = null
-      if (c.ready) note('link', { state: 'down' })
+      if (c.ready) note('link', { state: 'down', ...(c.downReason === null ? {} : { reason: c.downReason }) })
       try { if (c.noise) c.noise.destroy() } catch {}
       try { if (c.duplex) c.duplex.destroy() } catch {}
       try { c.ws.terminate() } catch {}
@@ -2052,14 +2073,19 @@ function createPagesGroups ({ dir, writer, pagesStore, keys, association, blockl
 
     function onmessage (msg) {
       if (c.done || c.ready || msg.type !== 'hello') return
-      const verdict = msg.role === 'seeder' ? seederCertForKey(msg.cert, hex(c.noise.remotePublicKey), association) : null
+      const seederKey = hex(c.noise.remotePublicKey)
+      const verdict = msg.role === 'seeder' ? seederCertForKey(msg.cert, seederKey, association, seederOpts()) : null
       if (!verdict || verdict.ok !== true) return finish()
+      c.seederCert = msg.cert
+      c.seederKey = seederKey
       try {
         // One protomux: the store and the writer cores replicate on it
-        // first, then the groups channel pairs on the same muxer.
+        // first, then the groups channel pairs on the same muxer, and the
+        // revoked-seeders channel 3 (a seeder without it never opens it).
         store.replicate(c.noise)
         for (const p of pages.values()) for (const core of p.writers.values()) core.replicate(c.noise)
         c.groups = attachGroups(c.noise, { role: 'member' })
+        if (revokedSeeders !== null) revokedSeeders.attach(c.noise)
       } catch {
         return finish()
       }

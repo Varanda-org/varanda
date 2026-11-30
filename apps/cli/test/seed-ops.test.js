@@ -13,10 +13,11 @@ const { Seeder } = require('@varanda/core/lib/seeder')
 const { createCert, createSeederCert, createModeratorCert, generateAssociationKeyPair } = require('@varanda/core/lib/cert')
 const { createSnapshot } = require('@varanda/core/lib/blocklist')
 const { memberCertRecord } = require('@varanda/core/lib/records')
-const { openStore, writeBlocklist } = require('@varanda/core/lib/store')
+const { openStore, writeBlocklist, writeRevokedSeeders } = require('@varanda/core/lib/store')
+const { createRevokedSeeders } = require('@varanda/core/lib/seeder-revocations')
 const { keyPair: signingKeyPair } = require('hypercore-crypto')
 const { startHealth, metricsText } = require('../lib/health')
-const { listLines, dmOption } = require('../lib/commands/seed')
+const { listLines, statusLines, checkStartable, dmOption } = require('../lib/commands/seed')
 const { loadOrCreate, publicPart, createPostageFile, ROTATE_MS, MAX_AGE_MS } = require('../lib/dm-postage-file')
 const { STAMP_TOKEN_RETENTION_MS } = require('@varanda/core/lib/dm')
 const { VISIT_TOKEN_RETENTION_MS } = require('@varanda/core/lib/dm-pool')
@@ -132,7 +133,7 @@ test('seed status: reads the dir without the lock, a store or a write', async (t
 
   const r = varanda(dataDir, ['seed', 'status', '--json'])
   t.is(r.code, 0, r.stderr)
-  t.alike(lastJson(r), { association: assoc.hex, publicKey, certificate: 'ok', admitted: 0, blocklist: null, blocklistHeld: false, running: false })
+  t.alike(lastJson(r), { association: assoc.hex, publicKey, certificate: 'ok', certificateExpires: null, admitted: 0, blocklist: null, blocklistHeld: false, revokedSeeders: null, revoked: false, running: false })
   t.alike(fs.readdirSync(dataDir).sort(), before, 'nothing created: no store/, no lock')
 
   const human = varanda(dataDir, ['seed', 'status'])
@@ -141,6 +142,8 @@ test('seed status: reads the dir without the lock, a store or a write', async (t
     'associação: ' + assoc.hex,
     'chave do semeador: ' + publicKey,
     'certificado: válido',
+    'validade do certificado: sem validade (formato v1)',
+    'semeadores revogados: nenhuma lista',
     'diários admitidos: 0',
     'lista de bloqueio: nenhuma',
     'estado: parado'
@@ -167,6 +170,8 @@ test('seed status: reads the dir without the lock, a store or a write', async (t
     'associação: ' + assoc.hex,
     'chave do semeador: ' + publicKey,
     'certificado: válido',
+    'validade do certificado: sem validade (formato v1)',
+    'semeadores revogados: nenhuma lista',
     'diários admitidos: 0',
     'lista de bloqueio: nenhuma',
     'admissões: seguradas até chegar uma lista de bloqueio verificada',
@@ -218,6 +223,109 @@ test('seed status: reads the dir without the lock, a store or a write', async (t
   const mismatch = varanda(dataDir, ['seed', 'status', '--association', makeAssociation().hex])
   t.is(mismatch.code, 1)
   t.is(mismatch.stderr, 'erro: associação diferente da configurada\n')
+})
+
+const DAY = 24 * 60 * 60 * 1000
+
+function isoAt (ms) {
+  return new Date(ms).toISOString()
+}
+
+function writeSeederCert (dataDir, cert) {
+  fs.writeFileSync(path.join(dataDir, 'seeder-cert.json'), JSON.stringify(cert))
+}
+
+test('seed cert add, status and start: v2 expiry, renewal hint and the revoked list', async (t) => {
+  const { bootstrap } = await testnet(t)
+  const assoc = makeAssociation()
+  const { dataDir, publicKey } = prepareSeederDir(t, assoc)
+  const flags = { dataDir, association: assoc.hex }
+
+  // v1: no expiry, in the JSON and on screen.
+  const v1File = path.join(tmpDir(t, 'varanda-sc1-'), 'seeder-cert.json')
+  fs.writeFileSync(v1File, JSON.stringify(createSeederCert({ seeder: publicKey }, assoc.kp)))
+  const v1 = varanda(dataDir, ['seed', 'cert', 'add', '--cert-file', v1File, '--json'])
+  t.is(v1.code, 0, v1.stderr)
+  t.alike(lastJson(v1), { seeder: publicKey, expires: null })
+  t.is(varanda(dataDir, ['seed', 'cert', 'add', '--cert-file', v1File]).stdout, 'certificado do semeador gravado\n')
+
+  // v2, far from expiry.
+  const now = Date.now()
+  const far = isoAt(now + 90 * DAY)
+  const v2File = path.join(tmpDir(t, 'varanda-sc2-'), 'seeder-cert.json')
+  fs.writeFileSync(v2File, JSON.stringify(createSeederCert({ seeder: publicKey, expires: far }, assoc.kp)))
+  const v2 = varanda(dataDir, ['seed', 'cert', 'add', '--cert-file', v2File, '--json'])
+  t.is(v2.code, 0, v2.stderr)
+  t.alike(lastJson(v2), { seeder: publicKey, expires: far })
+  t.is(varanda(dataDir, ['seed', 'cert', 'add', '--cert-file', v2File]).stdout, 'certificado do semeador gravado (válido até ' + far + ')\n')
+  const status = lastJson(varanda(dataDir, ['seed', 'status', '--json']))
+  t.is(status.certificate, 'ok')
+  t.is(status.certificateExpires, far)
+  t.ok(varanda(dataDir, ['seed', 'status']).stdout.includes('certificado: válido\nvalidade do certificado: até ' + far + '\nsemeadores revogados: nenhuma lista\n'))
+  t.execution(() => checkStartable(flags))
+
+  // Within 14 days: the renewal hint on the same line.
+  const soon = isoAt(now + 10 * DAY + 60 * 60 * 1000)
+  writeSeederCert(dataDir, createSeederCert({ seeder: publicKey, expires: soon }, assoc.kp))
+  t.ok(varanda(dataDir, ['seed', 'status']).stdout.includes('validade do certificado: até ' + soon + ' (vence em 11 dias; renove com assoc certify-seeder --valid-days e seed cert add)\n'))
+  t.ok(statusLines({ ...status, certificateExpires: far }, Date.parse(far) - 14 * DAY).includes(' (vence em 14 dias;'), '14 days left: the hint')
+  t.absent(statusLines({ ...status, certificateExpires: far }, Date.parse(far) - 15 * DAY).includes('vence em'), '15 days left: no hint')
+
+  // Expired: reported, the start refused with the renewal hint.
+  const expired = isoAt(now - DAY)
+  writeSeederCert(dataDir, createSeederCert({ seeder: publicKey, date: isoAt(now - 30 * DAY), expires: expired }, assoc.kp))
+  const lapsed = lastJson(varanda(dataDir, ['seed', 'status', '--json']))
+  t.is(lapsed.certificate, 'expired')
+  t.is(lapsed.certificateExpires, expired)
+  const lapsedHuman = varanda(dataDir, ['seed', 'status']).stdout
+  t.ok(lapsedHuman.includes('certificado: vencido em ' + expired + ' (renove: assoc certify-seeder --valid-days e seed cert add)\nsemeadores revogados: nenhuma lista\n'))
+  t.absent(lapsedHuman.includes('validade do certificado'))
+  const message = 'certificado do semeador vencido (renove com assoc certify-seeder --valid-days e seed cert add)'
+  let thrown = null
+  try {
+    checkStartable(flags)
+  } catch (err) {
+    thrown = err
+  }
+  t.is(thrown && thrown.message, message, 'checkStartable refuses an expired certificate')
+  const start = varanda(dataDir, ['seed', '--json', ...bootstrapFlags(bootstrap)])
+  t.is(start.code, 1)
+  t.ok(start.stderr.includes(message), start.stderr)
+  const refused = varanda(dataDir, ['seed', 'cert', 'add', '--cert-file', path.join(dataDir, 'seeder-cert.json')])
+  t.is(refused.code, 1)
+  t.ok(refused.stderr.includes('certificado do semeador inválido (expired)'), 'cert add keeps the plain reason')
+
+  // The revoked list: reported, the own key warned about, the start not refused.
+  writeSeederCert(dataDir, createSeederCert({ seeder: publicKey, expires: far }, assoc.kp))
+  const other = 'c'.repeat(64)
+  const date = '2026-11-20T12:00:00.000Z'
+  writeRevokedSeeders(dataDir, createRevokedSeeders({ seq: 2, date, revokedSeeders: [other] }, assoc.kp))
+  const listed = lastJson(varanda(dataDir, ['seed', 'status', '--json']))
+  t.alike(listed.revokedSeeders, { seq: 2, date, count: 1 })
+  t.is(listed.revoked, false)
+  t.is(listed.certificate, 'ok', 'revocation never changes certificate')
+  t.ok(varanda(dataDir, ['seed', 'status']).stdout.includes('semeadores revogados: seq 2 de ' + date + ', 1 chaves\ndiários admitidos'))
+
+  writeRevokedSeeders(dataDir, createRevokedSeeders({ seq: 3, date, revokedSeeders: [publicKey, other] }, assoc.kp))
+  const own = lastJson(varanda(dataDir, ['seed', 'status', '--json']))
+  t.alike(own.revokedSeeders, { seq: 3, date, count: 2 })
+  t.is(own.revoked, true)
+  t.is(own.certificate, 'ok')
+  t.ok(varanda(dataDir, ['seed', 'status']).stdout.includes('semeadores revogados: seq 3 de ' + date + ', 2 chaves\natenção: a chave deste semeador foi revogada pela associação; os membros recusam este semeador\n'))
+  t.execution(() => checkStartable(flags), 'a revoked key does not refuse the start')
+
+  // A list signed by another association is ignored; status never writes.
+  writeRevokedSeeders(dataDir, createRevokedSeeders({ seq: 4, date, revokedSeeders: [publicKey] }, makeAssociation().kp))
+  const foreign = lastJson(varanda(dataDir, ['seed', 'status', '--json']))
+  t.is(foreign.revokedSeeders, null)
+  t.is(foreign.revoked, false)
+  fs.writeFileSync(path.join(dataDir, 'revoked-seeders.json'), '{')
+  fs.rmSync(path.join(dataDir, 'revoked-seeders.json.prev'), { force: true })
+  const before = fs.readdirSync(dataDir).sort()
+  const torn = varanda(dataDir, ['seed', 'status', '--json'])
+  t.is(torn.code, 0, torn.stderr)
+  t.is(lastJson(torn).revokedSeeders, null)
+  t.alike(fs.readdirSync(dataDir).sort(), before, 'nothing moved aside or written')
 })
 
 test('seed list and seed drop work with the seeder stopped and refuse while it runs', async (t) => {

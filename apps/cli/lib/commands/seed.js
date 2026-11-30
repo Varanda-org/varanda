@@ -141,6 +141,7 @@ function checkStartable (flags) {
   const status = Seeder.status(flags.dataDir, flags.association)
   if (status.publicKey === null) throw new Error('chave do semeador não encontrada (use seed key)')
   if (status.certificate === 'missing') throw new Error('certificado do semeador não encontrado (use seed cert add)')
+  if (status.certificate === 'expired') throw new Error('certificado do semeador vencido (renove com ' + RENEW + ')')
   if (status.certificate !== 'ok') throw new Error('certificado do semeador inválido (' + safe(status.certificate) + ')')
 }
 
@@ -309,17 +310,40 @@ async function runSeeder (flags) {
   return seeder.fatal ? 1 : 0
 }
 
-function certificateLine (certificate) {
+const RENEW = 'assoc certify-seeder --valid-days e seed cert add'
+const DAY_MS = 24 * 60 * 60 * 1000
+const RENEW_WARN_DAYS = 14
+
+function certificateLine (certificate, expires) {
   if (certificate === 'ok') return 'certificado: válido'
   if (certificate === 'missing') return 'certificado: ausente (use seed cert add)'
+  if (certificate === 'expired') return 'certificado: vencido em ' + safe(expires) + ' (renove: ' + RENEW + ')'
   return 'certificado: inválido (' + safe(certificate) + ')'
 }
 
-function statusLines (status) {
+function validityLines (status, now) {
+  if (status.certificate !== 'ok') return []
+  if (status.certificateExpires === null) return ['validade do certificado: sem validade (formato v1)']
+  let line = 'validade do certificado: até ' + safe(status.certificateExpires)
+  const left = Date.parse(status.certificateExpires) - now
+  if (left <= RENEW_WARN_DAYS * DAY_MS) line += ' (vence em ' + Math.max(0, Math.ceil(left / DAY_MS)) + ' dias; renove com ' + RENEW + ')'
+  return [line]
+}
+
+function revokedLines (status) {
+  const list = status.revokedSeeders
+  const lines = ['semeadores revogados: ' + (list === null ? 'nenhuma lista' : 'seq ' + safe(list.seq) + ' de ' + safe(list.date) + ', ' + safe(list.count) + ' chaves')]
+  if (status.revoked) lines.push('atenção: a chave deste semeador foi revogada pela associação; os membros recusam este semeador')
+  return lines
+}
+
+function statusLines (status, now = Date.now()) {
   return [
     'associação: ' + status.association,
     'chave do semeador: ' + (status.publicKey === null ? 'ausente (use seed key)' : status.publicKey),
-    certificateLine(status.certificate),
+    certificateLine(status.certificate, status.certificateExpires),
+    ...validityLines(status, now),
+    ...revokedLines(status),
     'diários admitidos: ' + status.admitted,
     'lista de bloqueio: ' + (status.blocklist === null ? 'nenhuma' : 'seq ' + status.blocklist.seq + ' de ' + safe(status.blocklist.date)),
     ...(status.blocklistHeld ? ['admissões: seguradas até chegar uma lista de bloqueio verificada'] : []),
@@ -359,7 +383,7 @@ async function run (flags) {
     if (!flags.certFile) throw new UsageError('informe --cert-file <arquivo>')
     const association = Seeder.ensureConfig(flags.dataDir, flags.association)
     const result = Seeder.addCert(flags.dataDir, flags.certFile, association)
-    print(flags, result, 'certificado do semeador gravado')
+    print(flags, result, 'certificado do semeador gravado' + (result.expires === null ? '' : ' (válido até ' + safe(result.expires) + ')'))
     return 0
   }
 
@@ -387,6 +411,8 @@ async function run (flags) {
 
 module.exports = {
   listLines,
+  statusLines,
+  checkStartable,
   dmOption,
   commands: {
     seed: { summary: 'semeador sempre ligado', run }

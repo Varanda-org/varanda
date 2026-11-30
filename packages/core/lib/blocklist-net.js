@@ -52,27 +52,47 @@
 // stays exactly as it was, so an older node keeps following the snapshot
 // and simply never opens channel 2.
 //
+// Channel 3, 'varanda/blocklist/3': the association's seeder revocation list
+// (seeder-revocations.js), again with its own handle, credits, pending slot
+// and bound (MAX_REVOKED_SEEDERS_MESSAGE). Its have keeps the same four keys
+// and validation; the list's `date` rides in the moderatorDate slot and the
+// default order is by seq alone (a newer list always carries a higher seq,
+// so the date never decides). Channels 1 and 2 are unchanged on the wire.
+//
 // Compatibility: a node from before B2 does not know the protocol. protomux
 // rejects an open it has neither an opened channel nor a `pair` handler for
 // (_onopensession -> _requestSession -> _rejectSession,
 // node_modules/protomux/index.js:705-757, :794-805), and our side then closes
 // the local channel (_onrejectsession, :759-779). Unlike the admission
 // channel (admission.js onchannelclose), that close never destroys the
-// socket: `supported` resolves false and admission keeps working.
+// socket: `supported` resolves false and admission keeps working. The same
+// holds for a peer that knows channel 1 (and 2) but not channel 3.
 const b4a = require('b4a')
 const c = require('compact-encoding')
 const clock = require('./clock')
 
 const PROTOCOL = 'varanda/blocklist/1'
 const PROTOCOL_HIDDEN = 'varanda/blocklist/2'
+const PROTOCOL_REVOKED_SEEDERS = 'varanda/blocklist/3'
 // Same bound as MAX_SNAPSHOT_BYTES in blocklist.js (a valid snapshot of
 // MAX_BLOCKED keys is about 75 KB below it, so the 31-byte message wrapper
 // fits too). A literal, so this module does not load blocklist.js.
 const MAX_BLOCKLIST_MESSAGE = 1179648
 // Channel 2: above MAX_HIDDEN_BYTES (48 KiB) plus the wrapper.
 const MAX_HIDDEN_MESSAGE = 65536
+// Channel 3: a list of up to 256 seeder keys plus the wrapper, with room.
+const MAX_REVOKED_SEEDERS_MESSAGE = 32768
 // The handle of each channel is kept on the socket under its own name.
-const HANDLE_SLOTS = { [PROTOCOL]: '_varandaBlocklist', [PROTOCOL_HIDDEN]: '_varandaHiddenList' }
+const HANDLE_SLOTS = {
+  [PROTOCOL]: '_varandaBlocklist',
+  [PROTOCOL_HIDDEN]: '_varandaHiddenList',
+  [PROTOCOL_REVOKED_SEEDERS]: '_varandaRevokedSeeders'
+}
+const MAX_MESSAGE_BYTES = {
+  [PROTOCOL]: MAX_BLOCKLIST_MESSAGE,
+  [PROTOCOL_HIDDEN]: MAX_HIDDEN_MESSAGE,
+  [PROTOCOL_REVOKED_SEEDERS]: MAX_REVOKED_SEEDERS_MESSAGE
+}
 const MIN_SNAPSHOT_INTERVAL_MS = 10000 // incoming snapshot messages per connection
 const MAX_BAD_BLOCKLIST = 5 // the maxBad-th bad message drops the peer
 // Our own snapshot sends are spaced a quarter longer than the receiver's
@@ -155,8 +175,14 @@ function validateBlocklistMessage (msg) {
 
 // The ordering key of a snapshot (or of no snapshot: '', 0 and ''), plus
 // the `sig` prefix that identifies its contents (ignored by the ordering).
-function haveOf (snapshot) {
+// On channel 3 the list's `date` fills the moderatorDate slot; a held list
+// was verified, so a date that is not canonical only happens through a bug,
+// and sending '' then keeps our have valid (the order uses seq alone).
+function haveOf (snapshot, protocol = PROTOCOL) {
   if (!snapshot) return { moderatorDate: '', seq: 0, sig: '' }
+  if (protocol === PROTOCOL_REVOKED_SEEDERS) {
+    return { moderatorDate: isCanonicalIso(snapshot.date) ? snapshot.date : '', seq: snapshot.seq, sig: sigOf(snapshot) }
+  }
   return { moderatorDate: snapshot.moderatorDate, seq: snapshot.seq, sig: sigOf(snapshot) }
 }
 
@@ -199,6 +225,13 @@ function compareHave (a, b) {
   return 0
 }
 
+// Channel 3's default comparator: seq alone, so the date in the
+// moderatorDate slot never takes part in the order.
+function compareSeqHave (a, b) {
+  if (a.seq !== b.seq) return a.seq < b.seq ? -1 : 1
+  return 0
+}
+
 // Raises an emitter's listener cap by one (a bounded, known listener), so
 // the default warning keeps flagging real leaks. A cap of 0 is unlimited.
 function roomForOneMore (emitter) {
@@ -216,10 +249,10 @@ function attachBlocklist (socket, opts = {}) {
   const {
     current,
     offer,
-    compare = compareHave,
+    compare = protocol === PROTOCOL_REVOKED_SEEDERS ? compareSeqHave : compareHave,
     onhave = noop,
     log = noop,
-    maxBytes = protocol === PROTOCOL ? MAX_BLOCKLIST_MESSAGE : MAX_HIDDEN_MESSAGE,
+    maxBytes = MAX_MESSAGE_BYTES[protocol],
     minIntervalMs = MIN_SNAPSHOT_INTERVAL_MS,
     maxBad = MAX_BAD_BLOCKLIST,
     messageBurst = MESSAGE_BURST,
@@ -287,8 +320,8 @@ function attachBlocklist (socket, opts = {}) {
   mux.pair({ protocol }, onpair)
   openChannel()
   if (typeof socket.once === 'function') {
-    // Channel 2 (#225) adds this one close listener to every socket that
-    // already carries channel 1: room for exactly that one more.
+    // Channels 2 (#225) and 3 each add this one close listener to every
+    // socket that already carries channel 1: room for exactly that one more.
     if (protocol !== PROTOCOL) roomForOneMore(socket)
     socket.once('close', end)
   }
@@ -372,7 +405,7 @@ function attachBlocklist (socket, opts = {}) {
 
   // Every have we send grants the peer one snapshot (header).
   function sendHave () {
-    const h = haveOf(current())
+    const h = haveOf(current(), protocol)
     if (!rawSend({ type: 'have', moderatorDate: h.moderatorDate, seq: h.seq, sig: h.moderatorDate === '' ? '' : h.sig })) return false
     havesSent++
     return true
@@ -392,7 +425,7 @@ function attachBlocklist (socket, opts = {}) {
     if (ended || dropped || !isOpen || handle.remoteHave === null || credit !== 1) return
     const snapshot = current()
     if (!snapshot) return
-    const own = haveOf(snapshot)
+    const own = haveOf(snapshot, protocol)
     if (compare(own, handle.remoteHave) <= 0) return
     const key = own.moderatorDate + '|' + own.seq
     if (sent.has(key)) return
@@ -550,8 +583,10 @@ function attachBlocklist (socket, opts = {}) {
 module.exports = {
   PROTOCOL,
   PROTOCOL_HIDDEN,
+  PROTOCOL_REVOKED_SEEDERS,
   MAX_BLOCKLIST_MESSAGE,
   MAX_HIDDEN_MESSAGE,
+  MAX_REVOKED_SEEDERS_MESSAGE,
   MIN_SNAPSHOT_INTERVAL_MS,
   MAX_BAD_BLOCKLIST,
   SEND_INTERVAL_MARGIN_DIVISOR,
@@ -563,6 +598,7 @@ module.exports = {
   BAD_REASONS,
   validateBlocklistMessage,
   compareHave,
+  compareSeqHave,
   haveOf,
   attachBlocklist
 }

@@ -773,3 +773,250 @@ test('a newer certificate version is unsupported, not malformed', async (t) => {
   t.alike(cert.verifyCert(v1c, assocHex), { ok: true })
   t.alike(cert.verifyCert(v2c, assocHex), { ok: true })
 })
+
+// Seeder certificate v2 (expiry) and revocation (docs/protocol.md section 3).
+// The fixed association seed above makes these golden vectors.
+const SEEDER_DATE = '2026-10-19T00:00:00.000Z'
+const SEEDER_EXPIRES = '2027-10-19T00:00:00.000Z'
+const SEEDER_V1_SIGNATURE = 'aae5744bac6562a207a4083fc8888839ca808e0009fc9f16c5508c3d1a7f5127cde95ccf9bf7bf598621c35a0b96f04d8edcfe8053d7d1e8e3ab7cbc231b2a00'
+const SEEDER_V2_SIGNATURE = 'f4836228aee8bf53bcbead451dd26b044da21fcb6c7b5a6751a89d9e2c15ed734cbedbeb56577530b50df8a450f9272a4083174b237caaad4a02a51c71035400'
+const DAY = 24 * 60 * 60 * 1000
+
+function seederV2 (expires = SEEDER_EXPIRES) {
+  const { kp, assocHex } = fixture()
+  const c = cert.createSeederCert({ seeder: SEEDER, date: SEEDER_DATE, expires }, kp)
+  return { kp, assocHex, c, expiresMs: Date.parse(expires) }
+}
+
+test('seeder certificate constants', async (t) => {
+  await testnet(t)
+  t.is(cert.SEEDER_PREFIX_V2, 'varanda-seeder-v2')
+  t.alike(cert.SEEDER_KEYS_V2, ['v', 'seeder', 'date', 'expires', 'association', 'signature'])
+  t.is(cert.SEEDER_CERT_VERSION_MIN, 1)
+  t.is(cert.SEEDER_CERT_VERSION_MAX, 2)
+  t.is(cert.MAX_SEEDER_CERT_LIFETIME_MS, 34560000000)
+  t.is(cert.SEEDER_CERT_SKEW_MS, 600000)
+  t.is(cert.SEEDER_RECHECK_MS, 60000)
+})
+
+test('seeder certificate v1 golden vector is unchanged', async (t) => {
+  await testnet(t)
+  const assocKp = crypto.keyPair(ASSOC_SEED)
+  const c = cert.createSeederCert({ seeder: SEEDER, date: SEEDER_DATE }, assocKp)
+  t.is(JSON.stringify(c), JSON.stringify({ v: 1, seeder: SEEDER, date: SEEDER_DATE, association: GOLDEN_ASSOC, signature: SEEDER_V1_SIGNATURE }))
+  t.is(cert.seederCertExpiry(c), null)
+})
+
+test('seeder certificate v2 golden vector', async (t) => {
+  await testnet(t)
+  const assocKp = crypto.keyPair(ASSOC_SEED)
+  const c = cert.createSeederCert({ seeder: SEEDER.toUpperCase(), date: SEEDER_DATE, expires: SEEDER_EXPIRES }, assocKp)
+  t.is(JSON.stringify(c), JSON.stringify({ v: 2, seeder: SEEDER, date: SEEDER_DATE, expires: SEEDER_EXPIRES, association: GOLDEN_ASSOC, signature: SEEDER_V2_SIGNATURE }))
+  const expected = b4a.from('varanda-seeder-v2' + LF + SEEDER + LF + SEEDER_DATE + LF + SEEDER_EXPIRES + LF + GOLDEN_ASSOC, 'utf8')
+  t.ok(b4a.equals(cert.seederCertPayload(c), expected))
+  t.ok(crypto.verify(expected, b4a.from(SEEDER_V2_SIGNATURE, 'hex'), assocKp.publicKey))
+  t.is(cert.validateSeederCertShape(c), null)
+  t.is(cert.seederCertExpiry(c), Date.parse(SEEDER_EXPIRES))
+  const now = Date.parse(SEEDER_DATE)
+  t.alike(cert.verifySeederCert(c, GOLDEN_ASSOC, { now }), { ok: true })
+  t.alike(cert.seederCertForKey(c, SEEDER, GOLDEN_ASSOC, { now }), { ok: true })
+  // the same fields under the v1 prefix are not this signature
+  t.alike(cert.verifySeederCert({ v: 1, seeder: SEEDER, date: SEEDER_DATE, association: GOLDEN_ASSOC, signature: SEEDER_V2_SIGNATURE }, GOLDEN_ASSOC), { ok: false, reason: 'bad-signature' })
+})
+
+test('seeder certificate v2: creation bounds', async (t) => {
+  await testnet(t)
+  const { kp } = fixture()
+  const date = SEEDER_DATE
+  const at = (ms) => new Date(Date.parse(date) + ms).toISOString()
+  t.is(cert.createSeederCert({ seeder: SEEDER, date, expires: at(400 * DAY) }, kp).v, 2)
+  t.is(cert.createSeederCert({ seeder: SEEDER, date, expires: at(1) }, kp).v, 2)
+  t.exception.all(() => cert.createSeederCert({ seeder: SEEDER, date, expires: at(401 * DAY) }, kp), TypeError)
+  t.exception.all(() => cert.createSeederCert({ seeder: SEEDER, date, expires: at(400 * DAY + 1) }, kp), TypeError)
+  t.exception.all(() => cert.createSeederCert({ seeder: SEEDER, date, expires: date }, kp), TypeError)
+  t.exception.all(() => cert.createSeederCert({ seeder: SEEDER, date, expires: at(-DAY) }, kp), TypeError)
+  t.exception.all(() => cert.createSeederCert({ seeder: SEEDER, date, expires: '2027-10-19T00:00:00Z' }, kp), TypeError)
+  t.exception.all(() => cert.createSeederCert({ seeder: SEEDER, date, expires: Date.parse(date) + DAY }, kp), TypeError)
+  t.exception.all(() => cert.createSeederCert({ seeder: SEEDER, date, expires: null }, kp), TypeError)
+  // the default date is now, so a lifetime from now is accepted
+  const c = cert.createSeederCert({ seeder: SEEDER, expires: new Date(Date.now() + 30 * DAY).toISOString() }, kp)
+  t.alike(cert.verifySeederCert(c, c.association), { ok: true })
+})
+
+test('seeder certificate v2: expiry boundary with skew', async (t) => {
+  await testnet(t)
+  const { c, assocHex, expiresMs } = seederV2()
+  t.alike(cert.verifySeederCert(c, assocHex, { now: expiresMs }), { ok: true })
+  t.alike(cert.verifySeederCert(c, assocHex, { now: expiresMs + 600000 }), { ok: true })
+  t.alike(cert.verifySeederCert(c, assocHex, { now: expiresMs + 600001 }), { ok: false, reason: 'expired' })
+  t.alike(cert.seederCertForKey(c, SEEDER, assocHex, { now: expiresMs + 600000 }), { ok: true })
+  t.alike(cert.seederCertForKey(c, SEEDER, assocHex, { now: expiresMs + 600001 }), { ok: false, reason: 'expired' })
+  // no not-before: a reader whose clock is before `date` still accepts it
+  t.alike(cert.verifySeederCert(c, assocHex, { now: Date.parse(SEEDER_DATE) - 365 * DAY }), { ok: true })
+})
+
+test('seeder certificate v2: a missing or non-finite now means Date.now()', async (t) => {
+  await testnet(t)
+  const live = seederV2(new Date(Date.now() + DAY).toISOString())
+  const lapsed = seederV2(new Date(Date.now() - DAY).toISOString())
+  for (const opts of [undefined, null, {}, { now: NaN }, { now: Infinity }, { now: -Infinity }, { now: '0' }, { now: null }, { now: new Date(0) }]) {
+    const name = JSON.stringify(opts)
+    t.alike(cert.verifySeederCert(live.c, live.assocHex, opts), { ok: true }, 'live ' + name)
+    t.alike(cert.verifySeederCert(lapsed.c, lapsed.assocHex, opts), { ok: false, reason: 'expired' }, 'lapsed ' + name)
+    t.alike(cert.seederCertForKey(lapsed.c, SEEDER, lapsed.assocHex, opts), { ok: false, reason: 'expired' }, 'lapsed for key ' + name)
+  }
+  t.alike(cert.verifySeederCert(lapsed.c, lapsed.assocHex), { ok: false, reason: 'expired' })
+})
+
+test('seeder certificate v1 never expires', async (t) => {
+  await testnet(t)
+  const { kp, assocHex } = fixture()
+  const c = cert.createSeederCert({ seeder: SEEDER, date: SEEDER_DATE }, kp)
+  for (const now of [0, Date.now(), Date.parse(SEEDER_DATE) + 10000 * DAY, Number.MAX_SAFE_INTEGER, NaN]) {
+    t.alike(cert.verifySeederCert(c, assocHex, { now }), { ok: true }, String(now))
+    t.alike(cert.seederCertForKey(c, SEEDER, assocHex, { now }), { ok: true }, String(now))
+  }
+})
+
+test('seeder certificate revocation', async (t) => {
+  await testnet(t)
+  const { kp, assocHex } = fixture()
+  const v1 = cert.createSeederCert({ seeder: SEEDER, date: SEEDER_DATE }, kp)
+  const v2 = cert.createSeederCert({ seeder: SEEDER, date: SEEDER_DATE, expires: SEEDER_EXPIRES }, kp)
+  const expiresMs = Date.parse(SEEDER_EXPIRES)
+  const now = Date.parse(SEEDER_DATE)
+  const revoked = new Set([SEEDER])
+  const others = new Set(['cd'.repeat(32)])
+  t.alike(cert.verifySeederCert(v1, assocHex, { revokedSeeders: revoked }), { ok: false, reason: 'revoked-seeder' })
+  t.alike(cert.verifySeederCert(v2, assocHex, { now, revokedSeeders: revoked }), { ok: false, reason: 'revoked-seeder' })
+  t.alike(cert.seederCertForKey(v1, SEEDER, assocHex, { revokedSeeders: revoked }), { ok: false, reason: 'revoked-seeder' })
+  t.alike(cert.seederCertForKey(v2, SEEDER, assocHex, { now, revokedSeeders: revoked }), { ok: false, reason: 'revoked-seeder' })
+  t.alike(cert.verifySeederCert(v1, assocHex, { revokedSeeders: others }), { ok: true })
+  t.alike(cert.verifySeederCert(v2, assocHex, { now, revokedSeeders: others }), { ok: true })
+  // any object with a has function is the set
+  t.alike(cert.verifySeederCert(v1, assocHex, { revokedSeeders: { has: (k) => k === SEEDER } }), { ok: false, reason: 'revoked-seeder' })
+
+  // revocation is claimed only for what the association really signed
+  const tampered = { ...v2, date: '2026-10-20T00:00:00.000Z' }
+  t.alike(cert.verifySeederCert(tampered, assocHex, { now, revokedSeeders: revoked }), { ok: false, reason: 'bad-signature' })
+  t.alike(cert.verifySeederCert({ ...v1, signature: 'ab'.repeat(64) }, assocHex, { revokedSeeders: revoked }), { ok: false, reason: 'bad-signature' })
+  t.alike(cert.verifySeederCert(v2, 'cd'.repeat(32), { now, revokedSeeders: revoked }), { ok: false, reason: 'untrusted-association' })
+  t.alike(cert.seederCertForKey(v2, 'cd'.repeat(32), assocHex, { now, revokedSeeders: revoked }), { ok: false, reason: 'seeder-mismatch' })
+
+  // revoked and expired: revocation wins
+  t.alike(cert.verifySeederCert(v2, assocHex, { now: expiresMs + 600001, revokedSeeders: revoked }), { ok: false, reason: 'revoked-seeder' })
+  t.alike(cert.verifySeederCert(v2, assocHex, { now: expiresMs + 600001, revokedSeeders: others }), { ok: false, reason: 'expired' })
+})
+
+test('seeder certificate revokedSeeders fails closed', async (t) => {
+  await testnet(t)
+  const { kp, assocHex } = fixture()
+  const v1 = cert.createSeederCert({ seeder: SEEDER, date: SEEDER_DATE }, kp)
+  const v2 = cert.createSeederCert({ seeder: SEEDER, date: SEEDER_DATE, expires: SEEDER_EXPIRES }, kp)
+  const now = Date.parse(SEEDER_DATE)
+  const fnWithHas = () => false
+  fnWithHas.has = () => false
+  const bad = {
+    function: () => false,
+    'function with has': fnWithHas,
+    promise: Promise.resolve(new Set()),
+    array: [SEEDER],
+    number: 1,
+    string: SEEDER,
+    boolean: true,
+    'object without has': { [SEEDER]: true },
+    'has not a function': { has: true }
+  }
+  for (const [name, revokedSeeders] of Object.entries(bad)) {
+    t.alike(cert.verifySeederCert(v1, assocHex, { revokedSeeders }), { ok: false, reason: 'malformed' }, name + ' v1')
+    t.alike(cert.verifySeederCert(v2, assocHex, { now, revokedSeeders }), { ok: false, reason: 'malformed' }, name + ' v2')
+    t.alike(cert.seederCertForKey(v2, SEEDER, assocHex, { now, revokedSeeders }), { ok: false, reason: 'malformed' }, name + ' for key')
+  }
+  for (const revokedSeeders of [null, undefined]) {
+    t.alike(cert.verifySeederCert(v1, assocHex, { revokedSeeders }), { ok: true }, String(revokedSeeders))
+    t.alike(cert.verifySeederCert(v2, assocHex, { now, revokedSeeders }), { ok: true }, String(revokedSeeders))
+  }
+  // a has that throws is not trusted either
+  t.alike(cert.verifySeederCert(v1, assocHex, { revokedSeeders: { has () { throw new Error('boom') } } }), { ok: false, reason: 'malformed' })
+  // opts that are not an object at all
+  t.alike(cert.verifySeederCert(v1, assocHex, () => {}), { ok: false, reason: 'malformed' })
+  t.alike(cert.verifySeederCert(v1, assocHex, null), { ok: true })
+})
+
+test('seeder certificate v2 shape', async (t) => {
+  await testnet(t)
+  const { c, assocHex } = seederV2()
+  const now = Date.parse(SEEDER_DATE)
+  const without = { ...c }
+  delete without.expires
+  const at = (ms) => new Date(Date.parse(c.date) + ms).toISOString()
+  const malformed = {
+    'missing expires': without,
+    'extra key': { ...c, extra: 1 },
+    'v 1 with expires': { ...c, v: 1 },
+    'v 2 without expires': { ...without, v: 2 },
+    'v 0': { ...c, v: 0 },
+    'v as string': { ...c, v: '2' },
+    'uppercase seeder': { ...c, seeder: c.seeder.toUpperCase() },
+    'uppercase association': { ...c, association: c.association.toUpperCase() },
+    'uppercase signature': { ...c, signature: c.signature.toUpperCase() },
+    'truncated signature': { ...c, signature: c.signature.slice(2) },
+    'expires without milliseconds': { ...c, expires: '2027-10-19T00:00:00Z' },
+    'numeric expires': { ...c, expires: Date.parse(c.expires) },
+    'expires equal to date': { ...c, expires: c.date },
+    'expires before date': { ...c, expires: at(-1) },
+    'lifetime of 401 days': { ...c, expires: at(401 * DAY) },
+    'lifetime one ms over': { ...c, expires: at(400 * DAY + 1) },
+    array: [],
+    'null prototype missing keys': Object.create(null)
+  }
+  for (const [name, v] of Object.entries(malformed)) {
+    t.is(cert.validateSeederCertShape(v), 'malformed', name + ' shape')
+    t.alike(cert.verifySeederCert(v, assocHex, { now }), { ok: false, reason: 'malformed' }, name)
+    t.alike(cert.seederCertForKey(v, SEEDER, assocHex, { now }), { ok: false, reason: 'malformed' }, name + ' for key')
+    t.is(cert.seederCertExpiry(v), null, name + ' expiry')
+  }
+  t.is(cert.validateSeederCertShape({ ...c, expires: at(400 * DAY) }), null)
+  t.is(cert.seederCertExpiry({ ...c, expires: at(400 * DAY) }), Date.parse(c.date) + 400 * DAY)
+  for (const v of [null, undefined, 0, 'x', { get v () { throw new Error('boom') } }]) {
+    t.is(cert.seederCertExpiry(v), null)
+  }
+})
+
+test('seeder certificate from a newer version', async (t) => {
+  await testnet(t)
+  const { c, assocHex } = seederV2()
+  const other = 'cd'.repeat(32)
+  const variants = {
+    'v 3': { ...c, v: 3 },
+    'v 3 with v1 keys': { v: 3, seeder: c.seeder, date: c.date, association: c.association, signature: c.signature },
+    'v 3 with unknown keys': { v: 3, future: true },
+    'v 99': { ...c, v: 99 }
+  }
+  for (const [name, v] of Object.entries(variants)) {
+    t.is(cert.validateSeederCertShape(v), 'unsupported-cert-version', name + ' shape')
+    t.alike(cert.verifySeederCert(v, assocHex), { ok: false, reason: 'unsupported-cert-version' }, name)
+    t.alike(cert.verifySeederCert(v, other), { ok: false, reason: 'unsupported-cert-version' }, name + ' other association')
+    t.alike(cert.seederCertForKey(v, other, other), { ok: false, reason: 'unsupported-cert-version' }, name + ' for key')
+    t.is(cert.seederCertExpiry(v), null, name + ' expiry')
+  }
+  t.is(cert.validateSeederCertShape({ ...c, v: 2.5 }), 'malformed')
+  t.is(cert.validateSeederCertShape({ ...c, v: Number.MAX_SAFE_INTEGER + 1 }), 'malformed')
+})
+
+test('seeder certificate v2 tampering and domain separation', async (t) => {
+  await testnet(t)
+  const { kp, c, assocHex } = seederV2()
+  const now = Date.parse(SEEDER_DATE)
+  // pushing expires later, within the bound, breaks the signature
+  t.alike(cert.verifySeederCert({ ...c, expires: '2027-10-20T00:00:00.000Z' }, assocHex, { now }), { ok: false, reason: 'bad-signature' })
+  t.alike(cert.verifySeederCert({ ...c, seeder: 'cd'.repeat(32) }, assocHex, { now }), { ok: false, reason: 'bad-signature' })
+  // a v1 signature with an expires field added is not a v2 certificate
+  const v1 = cert.createSeederCert({ seeder: SEEDER, date: SEEDER_DATE }, kp)
+  const grafted = { v: 2, seeder: SEEDER, date: SEEDER_DATE, expires: SEEDER_EXPIRES, association: assocHex, signature: v1.signature }
+  t.is(cert.validateSeederCertShape(grafted), null)
+  t.alike(cert.verifySeederCert(grafted, assocHex, { now }), { ok: false, reason: 'bad-signature' })
+  // dropping expires from a v2 does not make a v1 that never expires
+  const stripped = { v: 1, seeder: SEEDER, date: SEEDER_DATE, association: assocHex, signature: c.signature }
+  t.alike(cert.verifySeederCert(stripped, assocHex), { ok: false, reason: 'bad-signature' })
+})

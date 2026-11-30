@@ -14,9 +14,10 @@ const crypto = require('hypercore-crypto')
 const { WebSocketServer, WebSocket } = require('ws')
 const { testnet } = require('./helpers/net')
 const { connectClient, stoppedOf } = require('./helpers/session')
-const { createCert, createSeederCert, generateAssociationKeyPair } = require('@varanda/core/lib/cert')
+const { createCert, createSeederCert, generateAssociationKeyPair, SEEDER_CERT_SKEW_MS } = require('@varanda/core/lib/cert')
 const { memberCertRecord, profileRecord, postRecord } = require('@varanda/core/lib/records')
 const { attachAdmission } = require('@varanda/core/lib/admission')
+const { createRevokedSeeders } = require('@varanda/core/lib/seeder-revocations')
 const { createBrowserNode } = require('../lib/node')
 const { runSync, MAX_PARALLEL_OPENS } = require('../lib/sync')
 const store = require('../lib/node-store')
@@ -47,10 +48,11 @@ async function diary (t, records) {
 // replicating `cores` and advertising them; it answers an announce with
 // admitted at the length the member advertised. `spy` cores are replicated
 // but not advertised (to see what the member uploads). seen(msg) gets
-// every admission message from the member.
-async function fakeSeeder (t, { signer, cores = [], spy = [], seen = () => {} }) {
+// every admission message from the member. `expires` signs a v2 certificate;
+// `mangle(cert)` changes the certificate the hello carries.
+async function fakeSeeder (t, { signer, cores = [], spy = [], seen = () => {}, expires, mangle = (x) => x }) {
   const keyPair = crypto.keyPair()
-  const cert = createSeederCert({ seeder: hex(keyPair.publicKey) }, signer)
+  const cert = mangle(createSeederCert({ seeder: hex(keyPair.publicKey), ...(expires ? { expires } : {}) }, signer))
   const wss = new WebSocketServer({ host: '127.0.0.1', port: 0 })
   await new Promise((resolve) => wss.once('listening', resolve))
   t.teardown(() => {
@@ -58,10 +60,15 @@ async function fakeSeeder (t, { signer, cores = [], spy = [], seen = () => {} })
     return new Promise((resolve) => wss.close(() => resolve()))
   }, { force: true })
   const announced = []
+  // One entry per connection: when its Noise stream connected and closed.
+  const sessions = []
   wss.on('connection', (ws) => {
     const noise = new NoiseSecretStream(false, wsStream(ws), { keyPair })
     noise.on('error', () => {})
     noise.once('connect', () => {
+      const session = { openedAt: Date.now(), closedAt: null }
+      sessions.push(session)
+      noise.once('close', () => { session.closedAt = Date.now() })
       Hypercore.createProtocolStream(noise)
       for (const core of [...cores, ...spy]) core.replicate(noise)
       attachAdmission(noise, {
@@ -77,7 +84,7 @@ async function fakeSeeder (t, { signer, cores = [], spy = [], seen = () => {} })
       })
     })
   })
-  return { url: 'ws://127.0.0.1:' + wss.address().port + '/seeder', publicKey: hex(keyPair.publicKey), announced }
+  return { url: 'ws://127.0.0.1:' + wss.address().port + '/seeder', publicKey: hex(keyPair.publicKey), announced, sessions, cert }
 }
 
 // A seeder stand-in that speaks the admission channel by hand: its hello
@@ -629,6 +636,167 @@ test('an endpoint whose seeder certificate does not verify gets nothing', async 
   t.is(impostor.announced.length, 0, 'never announced to it')
   t.is(spy.contiguousLength, 0, 'no block of the web diary reached it')
   t.absent(await nodeShell.storage.hasCore('replica/' + hex(served.key)), 'nothing stored from it')
+})
+
+async function waitFor (t, what, check, timeoutMs = 15000) {
+  const deadline = Date.now() + timeoutMs
+  while (Date.now() < deadline) {
+    if (await check()) return true
+    await new Promise((resolve) => setTimeout(resolve, 20))
+  }
+  t.fail('timed out waiting for ' + what)
+  return false
+}
+
+function warningsOf (web) {
+  return web.events.filter((e) => e.name === 'warning').map((e) => e.data.line)
+}
+
+// A continuous run on a verified link whose certificate the run judges
+// again every 50 ms by a clock the test moves (syncOptions.seederNow).
+async function clockedRun (t, seederOptions) {
+  await testnet(t)
+  const assoc = association()
+  const seeder = await fakeSeeder(t, { signer: assoc.kp, ...seederOptions })
+  const clock = { now: Date.now() }
+  const { web, key } = await webNode(t, assoc, seeder.url, { seederNow: () => clock.now, seederRecheckMs: 50 })
+  await web.request('sync.start', { once: false })
+  await waitFor(t, 'the verified link', () => seeder.announced.includes(key))
+  return { seeder, clock, web }
+}
+
+test('the run clock closes a verified link once its v2 seeder certificate is past expires plus the skew', async (t) => {
+  t.timeout(60000)
+  const expires = new Date(Date.now() + 24 * 3600 * 1000).toISOString()
+  const { seeder, clock, web } = await clockedRun(t, { expires })
+  t.is(seeder.cert.v, 2, 'fixture: a v2 certificate')
+  const expired = 'aviso: o certificado do semeador venceu (' + seeder.publicKey.slice(0, 8) + ')'
+
+  // Inside the skew: still valid.
+  clock.now = Date.parse(expires) + SEEDER_CERT_SKEW_MS - 60000
+  await new Promise((resolve) => setTimeout(resolve, 400))
+  t.is(seeder.sessions.length, 1)
+  t.is(seeder.sessions[0].closedAt, null, 'not closed inside the skew')
+  t.absent(warningsOf(web).includes(expired))
+
+  clock.now = Date.parse(expires) + SEEDER_CERT_SKEW_MS + 1000
+  await waitFor(t, 'the expired link closed', () => seeder.sessions[0].closedAt !== null)
+  t.ok(warningsOf(web).includes(expired), 'the expiry is logged')
+  const lines = web.events.filter((e) => e.name === 'sync.event').map((e) => e.data.line)
+  t.ok(lines.includes('peer seeder ' + seeder.publicKey.slice(0, 8) + ' não verificado'), 'the peer event withdraws the verdict')
+  // The reconnect is judged by its own hello: refused as expired, closed at once.
+  await waitFor(t, 'a refused reconnect', () => seeder.sessions.length >= 2 && seeder.sessions[1].closedAt !== null)
+  t.is(seeder.announced.length, 1, 'never announced on the refused reconnect')
+  await web.request('sync.stop')
+})
+
+// A member identity in a bare storage, for runSync called directly.
+async function memberStorage (assoc) {
+  const member = { storage: memoryNodeStorage(), association: assoc.hex, keyPair: crypto.keyPair(), mediaKeyPair: crypto.keyPair() }
+  const { publicKey } = await ops.idCreate(member)
+  await ops.certAdd(member, createCert({ member: publicKey }, assoc.kp))
+  return { storage: member.storage, key: publicKey }
+}
+
+test('a log that throws on a lapse neither keeps the link open nor ends the periodic re-check', async (t) => {
+  t.timeout(60000)
+  await testnet(t)
+  const assoc = association()
+  const expires = new Date(Date.now() + 24 * 3600 * 1000).toISOString()
+  const seeder = await fakeSeeder(t, { signer: assoc.kp, expires })
+  const { storage } = await memberStorage(assoc)
+  const expired = 'aviso: o certificado do semeador venceu (' + seeder.publicKey.slice(0, 8) + ')'
+  const lines = []
+  const clock = { now: Date.now() }
+  const ac = new AbortController()
+  const run = runSync({
+    storage,
+    seederUrl: seeder.url,
+    createSocket: (u) => new WebSocket(u),
+    retryMinMs: 100,
+    retryMaxMs: 200,
+    seederNow: () => clock.now,
+    seederRecheckMs: 50,
+    signal: ac.signal,
+    log: (line) => {
+      lines.push(line)
+      if (line === expired && lines.filter((l) => l === expired).length === 1) throw new Error('log quebrado')
+    }
+  })
+  const past = Date.parse(expires) + SEEDER_CERT_SKEW_MS + 1000
+  await waitFor(t, 'the verified link', () => seeder.announced.length >= 1)
+  clock.now = past
+  await waitFor(t, 'the first lapsed link closed', () => seeder.sessions[0].closedAt !== null)
+
+  // A valid clock again: a later link verifies, then lapses in turn.
+  const before = seeder.announced.length
+  clock.now = Date.now()
+  await waitFor(t, 'a later verified link', () => seeder.announced.length > before)
+  const later = seeder.sessions[seeder.sessions.length - 1]
+  t.is(later.closedAt, null, 'the later link is open')
+  clock.now = past
+  await waitFor(t, 'the later lapsed link closed', () => later.closedAt !== null)
+  t.is(lines.filter((l) => l === expired).length, 2, 'both lapses were seen')
+  ac.abort()
+  await run
+})
+
+test('a revoked-seeders list that cannot be read refuses the run; a stored one that does not verify is ignored', async (t) => {
+  t.timeout(60000)
+  await testnet(t)
+  const assoc = association()
+  const other = association()
+  const { storage, key } = await memberStorage(assoc)
+  const lines = []
+  const log = (line) => lines.push(line)
+
+  const readRevokedSeeders = store.readRevokedSeeders
+  store.readRevokedSeeders = async () => { throw new Error('falha de armazenamento') }
+  t.teardown(() => { store.readRevokedSeeders = readRevokedSeeders })
+  await t.exception(runSync({ storage, seederUrl: 'ws://127.0.0.1:9/seeder', createSocket: (u) => new WebSocket(u), log }), /falha ao ler a lista de semeadores revogados/)
+  store.readRevokedSeeders = readRevokedSeeders
+  t.ok(lines.includes('erro: falha ao ler a lista de semeadores revogados'), 'the refusal is logged')
+
+  // Signed by another association and naming the seeder: ignored, so the
+  // seeder still verifies.
+  const seeder = await fakeSeeder(t, { signer: assoc.kp })
+  await store.writeRevokedSeeders(storage, createRevokedSeeders({ seq: 1, revokedSeeders: [seeder.publicKey] }, other.kp))
+  const ac = new AbortController()
+  const run = runSync({ storage, seederUrl: seeder.url, createSocket: (u) => new WebSocket(u), retryMinMs: 100, retryMaxMs: 200, signal: ac.signal, log })
+  await waitFor(t, 'the verified link', () => seeder.announced.includes(key))
+  ac.abort()
+  await run
+  t.ok(lines.includes('aviso: lista de semeadores revogados inválida ignorada'), 'the invalid list is reported')
+  t.absent(lines.some((l) => l.startsWith('aviso: o semeador foi revogado')), 'the seeder it named was not revoked')
+})
+
+test('the run clock never closes a link whose seeder certificate is v1', async (t) => {
+  t.timeout(60000)
+  const { seeder, clock, web } = await clockedRun(t, {})
+  t.is(seeder.cert.v, 1, 'fixture: a v1 certificate')
+  clock.now = Date.now() + 10 * 365 * 24 * 3600 * 1000
+  await new Promise((resolve) => setTimeout(resolve, 600))
+  t.is(seeder.sessions.length, 1, 'no reconnect')
+  t.is(seeder.sessions[0].closedAt, null, 'the link stays open')
+  t.absent(warningsOf(web).some((l) => l.startsWith('aviso: o certificado do semeador venceu')))
+  await web.request('sync.stop')
+})
+
+test('a hello refused as bad-signature is closed at once, with no list-only window', async (t) => {
+  t.timeout(60000)
+  await testnet(t)
+  const assoc = association()
+  const flip = (sig) => (sig[0] === '0' ? '1' : '0') + sig.slice(1)
+  const seeder = await fakeSeeder(t, { signer: assoc.kp, mangle: (cert) => ({ ...cert, signature: flip(cert.signature) }) })
+  const { web } = await webNode(t, assoc, seeder.url, { connectTimeoutMs: 20000 })
+  const stopped = await onceRun(web, 2500)
+  t.is(stopped.reason, 'timeout')
+  t.alike(stopped.result.errors, ['sem pares'])
+  t.ok(stopped.result.errorsSoft.includes('semeador não verificado'))
+  t.ok(seeder.sessions.length >= 2, 're-dialled: the first link did not wait for the connect timer')
+  const first = seeder.sessions[0]
+  t.ok(first.closedAt !== null && first.closedAt - first.openedAt < 2500, 'the first link closed at once')
+  t.is(seeder.announced.length, 0, 'never announced to it')
 })
 
 test('an inventory completed only by the timeout leaves the own diary unknown: no done, no write', async (t) => {

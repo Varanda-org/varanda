@@ -29,14 +29,16 @@ function noop () {}
 // against the key. Throws Error(ROOT_UNREAD) when the seeder cannot be
 // asked, does not answer within timeoutMs (one deadline for the link and
 // the read) or serves a forked core.
-async function peekGroupRoot ({ seederUrl, createSocket, association, key, timeoutMs = ROOT_PEEK_TIMEOUT_MS, log = noop }) {
+// revokedSeeders: as ./dm-link.js dial takes it; the link lives one deadline,
+// so the check at the hello bounds it.
+async function peekGroupRoot ({ seederUrl, createSocket, association, key, timeoutMs = ROOT_PEEK_TIMEOUT_MS, log = noop, revokedSeeders = null }) {
   if (typeof key !== 'string' || !HEX64.test(key)) throw new Error(ROOT_UNREAD)
   const deadline = Date.now() + timeoutMs
   // Hypercore treats a timeout of 0 as none: never less than 1 ms.
   const left = () => Math.max(1, deadline - Date.now())
   let link
   try {
-    link = await dial({ seederUrl, createSocket, association, log, connectTimeoutMs: left(), deadlineMs: left(), maxFrame: PEEK_MAX_FRAME, attach: noop })
+    link = await dial({ seederUrl, createSocket, association, log, revokedSeeders, connectTimeoutMs: left(), deadlineMs: left(), maxFrame: PEEK_MAX_FRAME, attach: noop })
   } catch {
     throw new Error(ROOT_UNREAD)
   }

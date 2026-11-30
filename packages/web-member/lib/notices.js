@@ -213,6 +213,7 @@ function isEngagement (type) {
 // deadlineMs, budgetBytes, parallel, blockTimeoutMs, maxBlocksPerRow,
 // maxSeederPages, cacheTtlMs, cacheMax, requestTimeoutMs, windowInflight,
 // maxFrame, wireMaxBytes, lingerMs) and test hooks (now: the slow-read clock;
+// certNow: the clock seeder certificates are judged by;
 // trace(event): every block get, its outcome, its charge, every accepted
 // block, every block read from a kept author storage, every row core opened
 // and closed, every author storage kept and released, and every admission
@@ -241,6 +242,7 @@ function createNoticer ({ storage, association, seederUrl, createSocket, ownKey,
     windowInflight: NOTICES_WINDOW_INFLIGHT,
     lingerMs: NOTICES_LINGER_MS,
     now: Date.now,
+    certNow: Date.now,
     trace: noop,
     ...(limits || {})
   }
@@ -299,7 +301,8 @@ function createNoticer ({ storage, association, seederUrl, createSocket, ownKey,
   // text, never the seeder's). The link runs behind a frame guard
   // (./ws-stream.js guardedWsStream): a frame over maxFrame is cut at its
   // header with a warning and the link is lost (the read fails, no rows).
-  function openLink (run, own) {
+  // revokedSeeders: the Set of this read's moderation read.
+  function openLink (run, own, revokedSeeders) {
     return new Promise((resolve, reject) => {
       let socket
       try {
@@ -318,7 +321,9 @@ function createNoticer ({ storage, association, seederUrl, createSocket, ownKey,
       })
       noise = new NoiseSecretStream(true, stream, { keyPair: crypto.keyPair() })
       noise.on('error', noop)
-      const link = { noise, peer: null, notices: null, noticesV2: null, noticesV3: null, verified: false, owner: run }
+      // cert, peerKey: what the hello verified, judged again before a chained
+      // page adopts this link.
+      const link = { noise, peer: null, notices: null, noticesV2: null, noticesV3: null, verified: false, owner: run, cert: null, peerKey: null }
       run.link = link
       socket.addEventListener('message', (event) => {
         const owner = link.owner
@@ -366,9 +371,17 @@ function createNoticer ({ storage, association, seederUrl, createSocket, ownKey,
             onmessage: (msg, peer) => {
               trace({ type: 'admission', msg: msg.type, count: msg.type === 'hello' ? msg.count : null })
               if (msg.type !== 'hello') return
+              // A short read under a deadline: the certificate's expiry and
+              // the stored revoked-seeders list are checked at this hello,
+              // and again when a chained page adopts the parked link, with
+              // no re-check timer and no channel 3.
               link.verified = msg.role === 'seeder' &&
                 peer.peerKey !== null &&
-                seederCertForKey(peer.remoteCert, peer.peerKey, association).ok
+                certOk(peer.remoteCert, peer.peerKey, revokedSeeders)
+              if (link.verified) {
+                link.cert = peer.remoteCert
+                link.peerKey = peer.peerKey
+              }
               if (!link.verified) {
                 warn('aviso: o endereço configurado não respondeu como um semeador verificado (' + key8(peer.peerKey) + ')')
                 finish(new Error(NO_SEEDER))
@@ -399,6 +412,15 @@ function createNoticer ({ storage, association, seederUrl, createSocket, ownKey,
         }
       })
     })
+  }
+
+  // A throwing clock is a failed check: never trusted.
+  function certOk (cert, peerKey, revokedSeeders) {
+    try {
+      return seederCertForKey(cert, peerKey, association, { now: L.certNow(), revokedSeeders }).ok
+    } catch {
+      return false
+    }
   }
 
   // Whether this read's link was cut under a fetch (budget, lost link,
@@ -941,11 +963,11 @@ function createNoticer ({ storage, association, seederUrl, createSocket, ownKey,
 
   // Dials a new link for `own` and picks its channel and proves on it.
   // -> { handle, v2, v3 } or { result } (a read that ends here).
-  async function establish (run, own, left) {
+  async function establish (run, own, left, revokedSeeders) {
     const dialAt = clock()
     let link
     try {
-      link = await openLink(run, own)
+      link = await openLink(run, own, revokedSeeders)
     } finally {
       run.times.connect += clock() - dialAt
     }
@@ -1016,7 +1038,9 @@ function createNoticer ({ storage, association, seederUrl, createSocket, ownKey,
     const parked = run.adopting
     run.adopting = null
     let chan
-    if (parked !== null && parked.own === own && !parked.link.noise.destroyed) {
+    // A seeder revoked by the list just read, or whose certificate expired
+    // since its hello, loses the parked link; the dial below then refuses it.
+    if (parked !== null && parked.own === own && !parked.link.noise.destroyed && parked.link.cert !== null && certOk(parked.link.cert, parked.link.peerKey, mod.revokedSeeders)) {
       // The chained page of the same identity on the link the read before
       // it left open: its channel and its proof, no new socket. A link
       // proved for another identity is never adopted.
@@ -1026,7 +1050,7 @@ function createNoticer ({ storage, association, seederUrl, createSocket, ownKey,
       chan = parked
     } else {
       if (parked !== null) destroyLink(parked.link)
-      chan = await establish(run, own, left)
+      chan = await establish(run, own, left, mod.revokedSeeders)
       if (chan.result !== undefined) return chan.result
     }
     const { handle, v2, v3 } = chan

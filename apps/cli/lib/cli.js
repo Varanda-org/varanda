@@ -6,7 +6,8 @@ const HELP = `varanda — protótipo de rede social P2P (fase 0)
 Uso: node bin/varanda.js <comando> [subcomando] [opções]
 Comandos:
   assoc init|show|certify    chave da associação de teste e certificados de membro
-  assoc certify-seeder       certifica a chave de um semeador (--seeder)
+  assoc certify-seeder       certifica a chave de um semeador (--seeder, --valid-days)
+  assoc revoke-seeder        revoga a chave de um semeador (--seeder, --undo desfaz)
   assoc certify-issuer       certifica a chave do emissor do serviço de conta (--issuer)
   assoc certify-moderator    certifica a chave da moderação (--moderator)
   id create|show             identidade (chave pública do diário)
@@ -44,6 +45,7 @@ Comandos:
   mod unrevoke-issuer        desfaz a revogação de um emissor (<chave>)
   mod hide|unhide <ch> <seq> oculta ou traz de volta uma publicação e publica a lista
   mod publish                reenvia a lista gravada ao semeador (--seeder)
+  mod publish --file <f>     publica a lista de semeadores revogados da associação
   mod apply                  revisa as decisões do painel, assina e publica (--server, --yes)
   group create               cria um grupo, numa comunidade (--community) ou sem comunidade (--name, --join open|approval, --private cifrado)
   group join|leave <chave>   entra no grupo (ou pede entrada) e sai dele (--community ou --standalone se o grupo ainda não chegou)
@@ -96,9 +98,10 @@ Opções dos comandos:
   --to --author --limit --before --once --timeout-ms --health-port --health-host --ws-port --ws-host
   --ws-origin --issuer --account-port --account-host --moderator --no-publish --new-list --server --yes
   --join --undo --private --community --standalone --force --no-dm --page --key --username --group --file --blob-bytes --release --waiting
-  --recipients --key-file --signing-key --signers --seq --save --account-origin
+  --recipients --key-file --signing-key --signers --seq --save --account-origin --valid-days
   --timeout-ms vai até 2147483647 ms. No assoc certify*, --out recusa arquivo existente e link simbólico.
-  --blob-bytes: teto do conjunto de mídia das conversas no seed (bytes, padrão 4294967296).`
+  --blob-bytes: teto do conjunto de mídia das conversas no seed (bytes, padrão 4294967296).
+  --valid-days: validade do certificado do semeador em dias (1 a 400); sem ela o certificado sai no formato v1, sem validade.`
 
 const booleanFlags = new Set(['--json', '--once', '--no-publish', '--no-dm', '--new-list', '--yes', '--undo', '--private', '--force', '--release', '--waiting', '--standalone', '--help', '-h'])
 const stringFlags = new Set([
@@ -108,7 +111,8 @@ const stringFlags = new Set([
   '--health-port', '--health-host', '--ws-port', '--ws-host', '--ws-origin',
   '--issuer', '--account-port', '--account-host', '--moderator', '--server', '--join',
   '--page', '--key', '--username', '--group', '--file', '--blob-bytes',
-  '--recipients', '--key-file', '--signing-key', '--signers', '--seq', '--save', '--account-origin'
+  '--recipients', '--key-file', '--signing-key', '--signers', '--seq', '--save', '--account-origin',
+  '--valid-days'
 ])
 
 function key (value, message = 'chave inválida') {
@@ -324,6 +328,7 @@ function parseArgs (argv, env = process.env, cwd = process.cwd()) {
     member: key(get('member')),
     community: key(get('community')),
     seeder: key(get('seeder')),
+    validDays: integer(get('valid-days'), 'valid-days', 400),
     issuer: key(get('issuer')),
     moderator: key(get('moderator')),
     page: key(get('page'), 'chave da página inválida'),

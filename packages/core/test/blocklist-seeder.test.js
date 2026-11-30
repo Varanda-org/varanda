@@ -2,7 +2,10 @@
 // newest one it accepts, drops and refuses blocked diaries (and diaries
 // certified by a revoked issuer), and passes the snapshot on to every peer
 // that speaks 'varanda/blocklist/1' while peers from before B2 stay connected.
-// A block also purges the blobs the blocked diary's momentos name.
+// A block also purges the blobs the blocked diary's momentos name. The
+// association's seeder revocation list (#68, 'varanda/blocklist/3') is taken
+// from any peer, ends the connections of the seeder peers it names and is
+// passed on, also by a seeder whose own key it names.
 const test = require('brittle')
 const fs = require('node:fs')
 const path = require('node:path')
@@ -21,10 +24,11 @@ const {
   generateAssociationKeyPair
 } = require('../lib/cert')
 const { createSnapshot, createHiddenList } = require('../lib/blocklist')
-const { attachBlocklist, PROTOCOL_HIDDEN } = require('../lib/blocklist-net')
-const { createSwarm, joinAndFlush, topicFor, attachAdmission } = require('../lib/net')
+const { attachBlocklist, PROTOCOL_HIDDEN, PROTOCOL_REVOKED_SEEDERS } = require('../lib/blocklist-net')
+const { createRevokedSeeders } = require('../lib/seeder-revocations')
+const { createSwarm, joinAndFlush, topicFor, attachAdmission, generateNoiseKeyPair } = require('../lib/net')
 const { memberCertRecord, momentRecord, followRecord } = require('../lib/records')
-const { writeBlocklist, readHiddenList } = require('../lib/store')
+const { writeBlocklist, readHiddenList, readRevokedSeeders, writeRevokedSeeders } = require('../lib/store')
 const { createBlobPool } = require('../lib/blob-pool')
 const { encodeChunk, newBlobId } = require('../lib/blob')
 
@@ -845,4 +849,185 @@ test('with noClear a hidden post keeps its bytes, yet postBlock (the public page
   t.ok(await entry().core.has(2), 'noClear keeps the bytes')
   t.is(await seeder.postBlock(author.key, 2), null, 'still refused with the bytes here')
   t.ok(await seeder.postBlock(author.key, 1), 'the other post is still served')
+})
+
+// ---- seeder revocation list (#68, channel 3) ----
+
+function revokedList (assoc, seq, keys) {
+  return createRevokedSeeders({ seq, revokedSeeders: keys }, assoc.kp)
+}
+
+// A raw node that dials the seeder only (joinPeer), as `role` with `cert`,
+// speaking 'varanda/blocklist/3' with blocklist-net and holding
+// revoked.list, which it pushes to a peer holding an older one. Every list
+// offered to it is recorded. As a member it plays the publisher.
+async function revocationPeer (t, bootstrap, seederKey, { role = 'member', cert = null, keyPair = generateNoiseKeyPair(), revoked = { list: null } } = {}) {
+  const store = new Corestore(tmpDir(t, 'varanda-client-'))
+  await store.ready()
+  const swarm = createSwarm({ ...localSwarmOptions(bootstrap), keyPair })
+  t.teardown(() => swarm.destroy(), { force: true })
+  t.teardown(() => store.close(), { force: true })
+  const sockets = []
+  const handles = []
+  const peers = []
+  const received = []
+  swarm.on('connection', (socket) => {
+    socket.on('error', () => {})
+    sockets.push(socket)
+    store.replicate(socket)
+    handles.push(attachBlocklist(socket, {
+      protocol: PROTOCOL_REVOKED_SEEDERS,
+      current: () => revoked.list,
+      offer: async (l) => {
+        received.push(l)
+        return { adopted: false, reason: 'same', added: new Set(), removed: new Set() }
+      }
+    }))
+    peers.push(attachAdmission(socket, { role, cert, have: [] }))
+  })
+  swarm.joinPeer(b4a.from(seederKey, 'hex'))
+  const hello = () => until(() => peers.find((p) => p.remoteRole === 'seeder'), { name: 'hello do semeador' })
+  return { key: hex(swarm.keyPair.publicKey), swarm, sockets, handles, peers, received, revoked, hello }
+}
+
+// A seeder peer with a valid certificate for its own Noise key.
+async function certifiedSeederPeer (t, bootstrap, assoc, seederKey, revoked) {
+  const keyPair = generateNoiseKeyPair()
+  const cert = createSeederCert({ seeder: hex(keyPair.publicKey) }, assoc.kp)
+  return revocationPeer(t, bootstrap, seederKey, { role: 'seeder', cert, keyPair, revoked })
+}
+
+function seederSidePeers (seeder, key) {
+  return [...seeder._peers].filter((p) => p.peerKey === key)
+}
+
+function closedSoon (socket) {
+  return until(() => socket.destroyed, { name: 'conexão encerrada' })
+}
+
+// The keys stats() had before #68: /health copies every one of them.
+const STATS_KEYS = [
+  'status', 'admitted', 'dropping', 'activeDay', 'activeWeek', 'blocks', 'bytes', 'connections', 'swarm', 'external',
+  'maxConnections', 'maxExternal', 'peers', 'firewalled', 'blocked', 'blocklistSeq', 'blocklistHeld', 'mediaCores',
+  'mediaBytes', 'groupCores', 'storage', 'indexRecords', 'indexSaturated', 'topicPosts', 'topicSaturated'
+]
+
+test('revoked seeders: a list from a member ends a named seeder peer, never a member, and the member gets its have', async (t) => {
+  t.timeout(120000)
+  const { bootstrap } = await testnet(t)
+  const assoc = makeAssociation()
+  const { dataDir, publicKey } = prepareSeederDir(t, assoc)
+  const { seeder, events } = await startSeeder(t, bootstrap, dataDir, { associationKey: assoc.hex })
+
+  const other = await certifiedSeederPeer(t, bootstrap, assoc, publicKey, { list: null })
+  await other.hello()
+  await until(() => seederSidePeers(seeder, other.key).some((p) => p.slotSeederOk === true), { name: 'certificado do semeador conferido' })
+  const otherSocket = other.sockets[0]
+
+  // The publisher's own key and this seeder's key are on the list too: the
+  // member keeps its connection, and this seeder keeps running.
+  const memberKp = generateNoiseKeyPair()
+  const list = revokedList(assoc, 1, [other.key, hex(memberKp.publicKey), publicKey])
+  const member = await revocationPeer(t, bootstrap, publicKey, { keyPair: memberKp, revoked: { list } })
+  await member.hello()
+
+  await until(() => events.some((e) => e.event === 'peer-dropped' && e.peerKey === other.key && e.reason === 'seeder-revoked'), { name: 'semeador revogado derrubado' })
+  await closedSoon(otherSocket)
+  t.ok(events.some((e) => e.event === 'revoked-seeders' && e.seq === 1), 'adoption logged')
+  t.is(events.filter((e) => e.event === 'error' && e.reason === 'seeder-revoked').length, 1, 'own key in the list logged once')
+  await until(() => member.handles[0].remoteHave && member.handles[0].remoteHave.seq === 1, { name: 'have do semeador' })
+  t.absent(member.sockets[0].destroyed, 'the member named on the list stays connected')
+  t.is(events.filter((e) => e.event === 'peer-dropped' && e.peerKey === member.key).length, 0, 'the sweep never touched the member')
+  for (const p of seederSidePeers(seeder, other.key)) t.not(p.slotSeederOk, true, 'no connection of the revoked seeder keeps the verdict')
+  t.alike(readRevokedSeeders(dataDir).snapshot, list, 'stored')
+  // The seeder peer heard of the list before its connection ended.
+  t.ok(other.received.some((l) => l.seq === 1), 'passed on to the other seeder')
+  t.is(seeder.stats().status, 'ok')
+  t.alike(Object.keys(seeder.stats()), STATS_KEYS, 'stats keys unchanged')
+
+  // A list that lifts the revocation is adopted the same way, and passed on.
+  const lifted = revokedList(assoc, 2, [])
+  const publisher = await revocationPeer(t, bootstrap, publicKey, { revoked: { list: lifted } })
+  await until(() => seeder._revokedSeeders.current().seq === 2, { name: 'lista 2 adotada' })
+  await until(() => member.received.some((l) => l.seq === 2), { name: 'lista 2 repassada' })
+  await until(() => publisher.handles[0].remoteHave && publisher.handles[0].remoteHave.seq === 2, { name: 'have 2' })
+  t.is(events.filter((e) => e.event === 'error' && e.reason === 'seeder-revoked').length, 1, 'a list without the own key logs nothing')
+})
+
+test('revoked seeders: a seeder refused at hello while revoked is disconnected when a newer list gives its key back, and its reconnect is verified', async (t) => {
+  t.timeout(120000)
+  const { bootstrap } = await testnet(t)
+  const assoc = makeAssociation()
+  const { dataDir, publicKey } = prepareSeederDir(t, assoc)
+  const keyPair = generateNoiseKeyPair()
+  const key = hex(keyPair.publicKey)
+  writeRevokedSeeders(dataDir, revokedList(assoc, 1, [key]))
+  const { seeder, events } = await startSeeder(t, bootstrap, dataDir, { associationKey: assoc.hex })
+  const cert = createSeederCert({ seeder: key }, assoc.kp)
+  const other = await revocationPeer(t, bootstrap, publicKey, { role: 'seeder', cert, keyPair, revoked: { list: null } })
+  await other.hello()
+  await until(() => seederSidePeers(seeder, key).some((p) => p.slotSeederOk === false), { name: 'recusado na saudação' })
+  const socket = other.sockets[0]
+
+  await revocationPeer(t, bootstrap, publicKey, { revoked: { list: revokedList(assoc, 2, []) } })
+  await until(() => seeder._revokedSeeders.current().seq === 2, { name: 'lista 2 adotada' })
+  await closedSoon(socket)
+  t.is(events.filter((e) => e.event === 'peer-dropped' && e.peerKey === key).length, 0, 'closed without a drop reason')
+  await until(() => seederSidePeers(seeder, key).some((p) => p.slotSeederOk === true), { name: 'reconexão conferida' })
+})
+
+test('revoked seeders: the seeder peer that delivers a list naming itself still receives the have before its connection ends', async (t) => {
+  t.timeout(120000)
+  const { bootstrap } = await testnet(t)
+  const assoc = makeAssociation()
+  const { dataDir, publicKey } = prepareSeederDir(t, assoc)
+  const { seeder, events } = await startSeeder(t, bootstrap, dataDir, { associationKey: assoc.hex })
+  const other = await certifiedSeederPeer(t, bootstrap, assoc, publicKey, { list: null })
+  await other.hello()
+  await until(() => seederSidePeers(seeder, other.key).some((p) => p.slotSeederOk === true), { name: 'certificado do semeador conferido' })
+  const socket = other.sockets[0]
+  const handle = other.handles[0]
+  await until(() => handle.remoteHave !== null, { name: 'have inicial' })
+  let haveBeforeClose = null
+  socket.once('close', () => { haveBeforeClose = handle.remoteHave })
+
+  other.revoked.list = revokedList(assoc, 1, [other.key])
+  handle.announce()
+  await until(() => events.some((e) => e.event === 'peer-dropped' && e.peerKey === other.key && e.reason === 'seeder-revoked'), { name: 'semeador revogado derrubado' })
+  await closedSoon(socket)
+  t.ok(haveBeforeClose && haveBeforeClose.seq === 1, 'the have for its list arrived before the close')
+})
+
+test('revoked seeders: a stored list naming the seeder\'s own key does not stop the start; it serves and passes the list on', async (t) => {
+  t.timeout(120000)
+  const { bootstrap } = await testnet(t)
+  const assoc = makeAssociation()
+  const { dataDir, publicKey } = prepareSeederDir(t, assoc)
+  const list = revokedList(assoc, 3, [publicKey])
+  writeRevokedSeeders(dataDir, list)
+  const { seeder, events } = await startSeeder(t, bootstrap, dataDir, { associationKey: assoc.hex })
+  t.ok(events.some((e) => e.event === 'error' && e.reason === 'seeder-revoked'), 'logged')
+  t.ok(events.some((e) => e.event === 'ready'), 'started')
+  t.is(seeder.stats().status, 'ok')
+  t.alike(Object.keys(seeder.stats()), STATS_KEYS, 'stats keys unchanged')
+  t.is(seeder._revokedSeeders.current().seq, 3, 'the stored list is kept')
+
+  const member = await revocationPeer(t, bootstrap, publicKey)
+  const hello = await member.hello()
+  t.ok(hello, 'a member still gets the hello')
+  await until(() => member.received.some((l) => l.seq === 3), { name: 'lista repassada' })
+  t.alike(member.received.find((l) => l.seq === 3), list)
+  t.absent(events.some((e) => e.event === 'warning' && /^revoked-seeders/.test(e.reason)), 'no warning for a readable list')
+})
+
+test('revoked seeders: a stored list signed by another association is ignored and holds nothing back', async (t) => {
+  t.timeout(60000)
+  const { bootstrap } = await testnet(t)
+  const assoc = makeAssociation()
+  const { dataDir } = prepareSeederDir(t, assoc)
+  writeRevokedSeeders(dataDir, revokedList(makeAssociation(), 5, ['ab'.repeat(32)]))
+  const { seeder } = await startSeeder(t, bootstrap, dataDir, { associationKey: assoc.hex })
+  t.is(seeder._revokedSeeders.current(), null)
+  t.is(seeder.stats().blocklistHeld, false)
+  t.is(seeder.stats().status, 'ok')
 })

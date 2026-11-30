@@ -16,8 +16,10 @@ const { attachAdmission } = require('../lib/admission')
 const {
   PROTOCOL,
   PROTOCOL_HIDDEN,
+  PROTOCOL_REVOKED_SEEDERS,
   MAX_BLOCKLIST_MESSAGE,
   MAX_HIDDEN_MESSAGE,
+  MAX_REVOKED_SEEDERS_MESSAGE,
   MAX_RETRY_DELAY_MS,
   MESSAGE_BURST,
   MESSAGE_RATE,
@@ -26,6 +28,7 @@ const {
   attachBlocklist,
   validateBlocklistMessage,
   compareHave,
+  compareSeqHave,
   haveOf
 } = require('../lib/blocklist-net')
 const { until } = require('./helpers/net')
@@ -123,10 +126,10 @@ function fakeState (initial = null) {
   }
 }
 
-// A hand-driven peer on the blocklist protocol.
-function rawPeer (noise) {
+// A hand-driven peer on the blocklist protocol (channel 1 unless told).
+function rawPeer (noise, protocol = PROTOCOL) {
   const received = []
-  const ch = noise.userData.createChannel({ protocol: PROTOCOL })
+  const ch = noise.userData.createChannel({ protocol })
   const m = ch.addMessage({
     encoding: c.buffer,
     onmessage: (buf) => received.push(JSON.parse(b4a.toString(buf, 'utf8')))
@@ -645,7 +648,7 @@ test('channel 2 carries the hidden-posts list beside channel 1, on its own handl
   a1.announce()
   await until(() => sb.saved.length === 1, { name: 'the snapshot crossed channel 1' })
   t.is(hb.offers.length, 1, 'channel 2 saw only the list')
-  t.exception.all(() => attachBlocklist(a, { protocol: 'varanda/blocklist/3', current: sa.current, offer: sa.offer }), /unknown/)
+  t.exception.all(() => attachBlocklist(a, { protocol: 'varanda/blocklist/4', current: sa.current, offer: sa.offer }), /unknown/)
 })
 
 test('a peer with channel 1 only: channel 2 resolves unsupported, channel 1 and the socket stay', async (t) => {
@@ -685,13 +688,190 @@ test('channel 2 counts a message over MAX_HIDDEN_MESSAGE as bad', async (t) => {
   t.is(ha.offers.length, 0, 'never offered')
 })
 
+// Channel 3: the seeder revocation list. Lists are stand-ins
+// { seq, date, signature }; the injected state orders by seq alone, like the
+// real list (a higher seq replaces the whole list, the date never decides).
+function revList (seq, date, signature = '') {
+  return { seq, date, signature }
+}
+
+function fakeListState (initial = null) {
+  let list = initial
+  const offers = []
+  const saved = []
+  return {
+    offers,
+    saved,
+    current: () => list,
+    offer: async (next) => {
+      offers.push(next)
+      if (list !== null) {
+        if (next.seq === list.seq) return { adopted: false, reason: 'same' }
+        if (next.seq < list.seq) return { adopted: false, reason: 'stale' }
+      }
+      saved.push(next)
+      list = next
+      return { adopted: true, reason: null }
+    }
+  }
+}
+
+test('channel 3: constants, have key and seq-only order', (t) => {
+  t.is(PROTOCOL_REVOKED_SEEDERS, 'varanda/blocklist/3')
+  t.is(MAX_REVOKED_SEEDERS_MESSAGE, 32768)
+  const sig = SIG_A + SIG_B + SIG_A + SIG_B
+  t.alike(haveOf(revList(4, D1, sig), PROTOCOL_REVOKED_SEEDERS), { moderatorDate: D1, seq: 4, sig: SIG_A }, 'the date rides in moderatorDate')
+  t.alike(haveOf(null, PROTOCOL_REVOKED_SEEDERS), { moderatorDate: '', seq: 0, sig: '' })
+  t.alike(haveOf(revList(4, 'not a date', sig), PROTOCOL_REVOKED_SEEDERS), { moderatorDate: '', seq: 4, sig: SIG_A }, 'a broken date never makes our have invalid')
+  // Channels 1 and 2 read moderatorDate, never date.
+  t.alike(haveOf(snap(D1, 3, { date: D2 })), { moderatorDate: D1, seq: 3, sig: '' })
+  t.alike(haveOf(snap(D1, 3, { date: D2 }), PROTOCOL_HIDDEN), { moderatorDate: D1, seq: 3, sig: '' })
+  t.is(compareSeqHave({ moderatorDate: D2, seq: 1 }, { moderatorDate: D1, seq: 3 }), -1, 'a newer date with a lower seq is older')
+  t.is(compareSeqHave({ moderatorDate: D1, seq: 3 }, { moderatorDate: D2, seq: 3 }), 0, 'the date takes no part')
+  t.is(compareSeqHave({ moderatorDate: '', seq: 5 }, { moderatorDate: D2, seq: 4 }), 1)
+})
+
+test('channel 3: the higher seq is sent and adopted, on its own handle', async (t) => {
+  const { a, b } = streams(t)
+  const sa = fakeState(snap(D1, 1))
+  const sb = fakeState(snap(D1, 1))
+  const sig = SIG_B + SIG_A + SIG_B + SIG_A
+  const la = fakeListState(revList(3, D1, sig))
+  const lb = fakeListState(revList(2, D1))
+  const a1 = attachBlocklist(a, { current: sa.current, offer: sa.offer, minIntervalMs: 0 })
+  const a3 = attachBlocklist(a, { protocol: PROTOCOL_REVOKED_SEEDERS, current: la.current, offer: la.offer, minIntervalMs: 0 })
+  const b1 = attachBlocklist(b, { current: sb.current, offer: sb.offer, minIntervalMs: 0 })
+  const b3 = attachBlocklist(b, { protocol: PROTOCOL_REVOKED_SEEDERS, current: lb.current, offer: lb.offer, minIntervalMs: 0 })
+  t.not(a1, a3, 'one handle per channel')
+  t.is(a._varandaRevokedSeeders, a3)
+  t.is(attachBlocklist(a, { protocol: PROTOCOL_REVOKED_SEEDERS, current: la.current, offer: la.offer }), a3)
+  t.is(await a3.supported, true)
+  t.is(await b3.supported, true)
+  await until(() => lb.saved.length === 1, { name: 'the higher list crossed channel 3' })
+  t.alike(lb.saved[0], revList(3, D1, sig))
+  await until(() => a3.remoteHave && a3.remoteHave.seq === 3, { name: 'have after adoption' })
+  t.alike(a3.remoteHave, { moderatorDate: D1, seq: 3, sig: SIG_B })
+  await delay(100)
+  t.is(la.offers.length, 0, 'the lower side sent nothing')
+  t.is(sa.offers.length + sb.offers.length, 0, 'channel 1 never carried it')
+  t.is(a1.badMessages + a3.badMessages + b1.badMessages + b3.badMessages, 0)
+})
+
+test('channel 3: equal seq sends nothing, whatever the dates', async (t) => {
+  const { a, b } = streams(t)
+  const la = fakeListState(revList(3, D1))
+  const lb = fakeListState(revList(3, D2))
+  const a3 = attachBlocklist(a, { protocol: PROTOCOL_REVOKED_SEEDERS, current: la.current, offer: la.offer, minIntervalMs: 0 })
+  const b3 = attachBlocklist(b, { protocol: PROTOCOL_REVOKED_SEEDERS, current: lb.current, offer: lb.offer, minIntervalMs: 0 })
+  await until(() => a3.remoteHave !== null && b3.remoteHave !== null, { name: 'have exchanged' })
+  t.alike(a3.remoteHave, { moderatorDate: D2, seq: 3, sig: '' })
+  t.alike(b3.remoteHave, { moderatorDate: D1, seq: 3, sig: '' })
+  await delay(100)
+  t.is(la.offers.length + lb.offers.length, 0)
+})
+
+test('channel 3: a newer date with a lower seq does not win (default compare)', async (t) => {
+  const { a, b } = streams(t)
+  // No compare passed: with the channel 1 order, B's newer date would win.
+  const la = fakeListState(revList(3, D1))
+  const lb = fakeListState(revList(1, D2))
+  attachBlocklist(a, { protocol: PROTOCOL_REVOKED_SEEDERS, current: la.current, offer: la.offer, minIntervalMs: 0 })
+  attachBlocklist(b, { protocol: PROTOCOL_REVOKED_SEEDERS, current: lb.current, offer: lb.offer, minIntervalMs: 0 })
+  await until(() => lb.saved.length === 1, { name: 'the higher seq was adopted' })
+  t.is(lb.saved[0].seq, 3)
+  await delay(100)
+  t.is(la.offers.length, 0, 'the newer date with the lower seq was never sent')
+
+  // A hand-driven peer announcing a newer date at a lower seq gets our list.
+  const { a: a2, b: b2 } = streams(t)
+  const h = attachBlocklist(a2, { protocol: PROTOCOL_REVOKED_SEEDERS, current: la.current, offer: la.offer, minIntervalMs: 0 })
+  const raw = rawPeer(b2, PROTOCOL_REVOKED_SEEDERS)
+  await raw.opened
+  await until(() => raw.received.length >= 1, { name: 'our have' })
+  t.alike(raw.received[0], { type: 'have', moderatorDate: D1, seq: 3, sig: '' })
+  raw.sendJson({ type: 'have', moderatorDate: D2, seq: 1, sig: '' })
+  await until(() => raw.received.length >= 2, { name: 'our list' })
+  t.alike(raw.received[1], { type: 'snapshot', snapshot: revList(3, D1) })
+  t.is(h.badMessages, 0)
+})
+
+test('channel 3: a caller compare gets the list date in the moderatorDate slot', async (t) => {
+  const { a, b } = streams(t)
+  const sig = SIG_A + SIG_B + SIG_A + SIG_B
+  const la = fakeListState(revList(5, D2, sig))
+  const lb = fakeListState(revList(2, D1))
+  const seen = []
+  const compare = (x, y) => {
+    seen.push(x)
+    return compareSeqHave(x, y)
+  }
+  attachBlocklist(a, { protocol: PROTOCOL_REVOKED_SEEDERS, current: la.current, offer: la.offer, compare, minIntervalMs: 0 })
+  attachBlocklist(b, { protocol: PROTOCOL_REVOKED_SEEDERS, current: lb.current, offer: lb.offer, minIntervalMs: 0 })
+  await until(() => lb.saved.length === 1, { name: 'list adopted' })
+  t.ok(seen.length > 0, 'the caller compare was used')
+  for (const own of seen) t.alike(own, { moderatorDate: D2, seq: 5, sig: SIG_A })
+})
+
+test('channel 3 counts a message over MAX_REVOKED_SEEDERS_MESSAGE as bad and never sends one', async (t) => {
+  const { a, b } = streams(t)
+  const la = fakeListState(revList(1, D1))
+  const h3 = attachBlocklist(a, { protocol: PROTOCOL_REVOKED_SEEDERS, current: la.current, offer: la.offer, minIntervalMs: 0 })
+  const raw = rawPeer(b, PROTOCOL_REVOKED_SEEDERS)
+  await raw.opened
+  await until(() => raw.received.length >= 1, { name: 'our have on channel 3' })
+  raw.sendJson({ type: 'have', moderatorDate: D2, seq: 9, sig: '' })
+  await until(() => h3.remoteHave !== null, { name: 'their have' })
+  // Over channel 3's bound, under channel 2's: only the per-protocol bound refuses it.
+  const big = { ...revList(9, D2), seeders: ['x'.repeat(MAX_REVOKED_SEEDERS_MESSAGE)] }
+  const bytes = b4a.byteLength(JSON.stringify({ type: 'snapshot', snapshot: big }))
+  t.ok(bytes > MAX_REVOKED_SEEDERS_MESSAGE && bytes < MAX_HIDDEN_MESSAGE, bytes + ' bytes')
+  raw.sendJson({ type: 'snapshot', snapshot: big })
+  await until(() => h3.badMessages === 1, { name: 'oversized message is bad' })
+  t.is(la.offers.length, 0, 'never offered')
+
+  // Our own oversized list is logged and never sent.
+  const { a: a2, b: b2 } = streams(t)
+  const logs = []
+  const lbig = fakeListState(big)
+  attachBlocklist(a2, { protocol: PROTOCOL_REVOKED_SEEDERS, current: lbig.current, offer: lbig.offer, minIntervalMs: 0, log: (e) => logs.push(e) })
+  const raw2 = rawPeer(b2, PROTOCOL_REVOKED_SEEDERS)
+  await raw2.opened
+  await until(() => raw2.received.length >= 1, { name: 'our have' })
+  raw2.sendJson({ type: 'have', moderatorDate: '', seq: 0, sig: '' })
+  await until(() => logs.some((e) => e.event === 'blocklist-too-large'), { name: 'too large logged' })
+  await delay(50)
+  t.is(raw2.received.length, 1, 'only our have went out')
+})
+
+test('a peer with channels 1 and 2 only: channel 3 resolves unsupported, the socket stays', async (t) => {
+  const { a, b } = streams(t)
+  const sa = fakeState(snap(D1, 2))
+  const sb = fakeState(snap(D1, 1))
+  const ha = fakeState(snap(D1, 2, { hiddenPosts: [] }))
+  const hb = fakeState(snap(D1, 1, { hiddenPosts: [] }))
+  const la = fakeListState(revList(4, D1))
+  attachBlocklist(a, { current: sa.current, offer: sa.offer })
+  attachBlocklist(a, { protocol: PROTOCOL_HIDDEN, current: ha.current, offer: ha.offer })
+  const a3 = attachBlocklist(a, { protocol: PROTOCOL_REVOKED_SEEDERS, current: la.current, offer: la.offer })
+  // The older peer: channels 1 and 2, no pair handler for channel 3.
+  attachBlocklist(b, { current: sb.current, offer: sb.offer })
+  attachBlocklist(b, { protocol: PROTOCOL_HIDDEN, current: hb.current, offer: hb.offer })
+  t.is(await a3.supported, false)
+  await until(() => sb.saved.length === 1 && hb.saved.length === 1, { name: 'channels 1 and 2 still deliver' })
+  await delay(100)
+  t.absent(a.destroyed)
+  t.absent(b.destroyed)
+  t.is(a3.announce(), false)
+  t.exception.all(() => attachBlocklist(a, { protocol: 'varanda/blocklist/4', current: la.current, offer: la.offer }), /unknown/)
+})
+
 test('blocklist-net.js loads without node-only modules or hypercore', (t) => {
   const code = "require('./lib/blocklist-net.js'); process.stdout.write(JSON.stringify(Object.keys(require.cache)))"
   const r = spawnSync(process.execPath, ['-e', code], { cwd: coreRoot, encoding: 'utf8' })
   t.is(r.status, 0, r.stderr)
   const cached = JSON.parse(r.stdout)
   t.ok(cached.length > 0, 'modules were loaded')
-  for (const frag of ['/hyperswarm/', '/hyperdht/', '/node_modules/hypercore/', '/udx/', '/rocksdb/', '/corestore/', '/protomux/']) {
+  for (const frag of ['/hyperswarm/', '/hyperdht/', '/node_modules/hypercore/', '/udx/', '/rocksdb/', '/corestore/', '/protomux/', '/lib/blocklist.js', '/lib/seeder-revocations.js']) {
     t.absent(cached.some((p) => p.includes(frag)), 'not loaded: ' + frag)
   }
   const builtins = spawnSync(process.execPath, ['-e', "const m = require('node:module'); const seen = []; const orig = m.prototype.require; m.prototype.require = function (id) { seen.push(id); return orig.apply(this, arguments) }; require('./lib/blocklist-net.js'); process.stdout.write(JSON.stringify(seen))"], { cwd: coreRoot, encoding: 'utf8' })
