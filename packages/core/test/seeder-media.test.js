@@ -19,6 +19,7 @@ const { createSwarm, joinAndFlush, topicFor, attachAdmission } = require('../lib
 const { memberCertRecord, postRecord, postThumbsRecord, mediaCoreRecord, MEDIA_BLOCK_BYTES } = require('../lib/records')
 const { mediaHeader } = require('../lib/media')
 const { openMediaReplica } = require('../lib/store')
+const { coreCharge, STORAGE_BLOCK_OVERHEAD } = require('../lib/storage-budget')
 
 function hex (buf) {
   return b4a.toString(buf, 'hex')
@@ -386,6 +387,53 @@ test('media quota: over the limit at the gate it is never stored; growth past it
   await mediaRejected(events, K, 'quota')
   await until(async () => seeder._drops.size === 0 && !(K in readMedia(dataDir)) && !(await stored(seeder, K)), { name: 'K purgada' })
   t.alike(seeder.admittedKeys().sort(), [big.key, small.key].sort(), 'both diaries kept')
+  t.is(events.filter((e) => e.event === 'fatal').length, 0)
+})
+
+// Bytes uploaded for a publish that then failed: blocks no record names.
+// Nothing collects them, so the bound is the one every block has: the
+// diary's storage share pays for them and the core quota caps them (#129).
+test('unreferenced media blocks are charged to the diary and capped by the core quota, never collected (#129)', async (t) => {
+  t.timeout(120000)
+  const { bootstrap } = await testnet(t)
+  const assoc = makeAssociation()
+
+  const { dataDir } = prepareSeederDir(t, assoc)
+  const { seeder, events } = await startSeeder(t, bootstrap, dataDir, { associationKey: assoc.hex, maxMediaBlocks: 6 })
+  const at = '2026-03-01T12:00:00.000Z'
+  const photo = (core, start) => ({ core, mime: 'image/jpeg', start, blocks: 1, bytes: 1000, sha256: 'ab'.repeat(32), width: 100, height: 100 })
+  // Header + 3 blocks: the post shows block 1; blocks 2 and 3 are orphans.
+  const m = await member(t, bootstrap, assoc, {
+    blocks: 3,
+    declare: (key, [K]) => [mediaCoreRecord({ key: K, at }), postRecord({ text: 'foto', media: [photo(K, 1)], at })]
+  })
+  const K = m.mediaKeys[0]
+  await admit(m, assoc)
+  await mediaAdmitted(events, K)
+  await until(() => seeder._mediaServed.get(K)?.core.contiguousLength === 4, { name: 'mídia baixada' })
+  await until(() => seeder._mediaServed.get(K)?.headerOk === true, { name: 'cabeçalho local conferido' })
+  await scanned(seeder, m)
+
+  const state = seeder._served.get(m.key).media.get(K)
+  t.alike([...state.live.keys()], [1], 'only the posted block is live')
+  t.is(state.dead, 0, 'the orphans are not deleted blocks: nothing clears them')
+  t.ok(await seeder.mediaRead(m.key, K, 2, 2), 'an orphan range is still served to whoever names it')
+
+  // The diary's share pays for every block of K, orphans included.
+  const own = () => seeder._storage.memberUse(m.key, { own: true })
+  const before = own()
+  const charged = coreCharge(m.media[0])
+  t.ok(before >= charged, 'the share holds K\'s whole signed size')
+  await m.media[0].append(b4a.alloc(5, 4)) // another failed upload: length 5
+  await until(() => own() === before + 5 + STORAGE_BLOCK_OVERHEAD, { name: 'órfão cobrado da cota do diário' })
+  t.is(seeder.stats().mediaBytes, m.media[0].byteLength, 'counted in the media bytes')
+
+  // Orphans cannot grow K past its quota: the whole core goes, the diary stays.
+  await m.media[0].append([b4a.alloc(5, 5), b4a.alloc(5, 6)]) // length 7 > 6
+  await mediaRejected(events, K, 'quota')
+  await until(async () => seeder._drops.size === 0 && !(K in readMedia(dataDir)) && !(await stored(seeder, K)), { name: 'K purgada' })
+  await until(() => own() === before - charged, { name: 'K fora da cota do diário' })
+  t.alike(seeder.admittedKeys(), [m.key], 'D kept')
   t.is(events.filter((e) => e.event === 'fatal').length, 0)
 })
 

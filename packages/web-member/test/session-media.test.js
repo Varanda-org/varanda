@@ -1089,6 +1089,29 @@ test('mediaUpload into a full media core with MAX_MEDIA_CORES declared: MEDIA_FU
   t.alike(s.internal, [], 'no internal error')
 })
 
+// A publish that fails after its upload leaves the item's blocks with no
+// record naming them. They take core room like any item (the next upload
+// starts after them, so they count toward MEDIA_FULL and the rotation
+// limit) and nothing clears them (#129).
+test('a publish that fails after its upload: the blocks stay in the core and count toward its room (#129)', async (t) => {
+  await testnet(t, 1)
+  const s = await certified(t)
+  const a = image(MEDIA_BLOCK_BYTES + 10, 2)
+  const d1 = await upload(s.node, a.bytes)
+  t.alike([d1.start, d1.blocks], [1, 2])
+  const err = await errorOf(s.web.request('post.create', { text: 'x', media: [d1, { ...d1, sha256: 'ab'.repeat(32) }] }))
+  t.alike([err && err.code, err && err.message], ['USAGE', BAD_MEDIA], 'the post fails')
+  t.is((await s.web.request('log.read', {})).entries.filter((e) => e.record && e.record.type === 'post').length, 0, 'no post names the item')
+
+  const d2 = await upload(s.node, image(30, 3).bytes)
+  t.is(d2.core, d1.core)
+  t.is(d2.start, d1.start + d1.blocks, 'the next upload starts after the unreferenced blocks')
+  const kept = await readItem(s.storage, d1)
+  t.alike(kept.bytes, b4a.from(a.bytes), 'the unreferenced item is still in the core')
+  t.is(kept.length, 1 + d1.blocks + d2.blocks, 'the core length counts it')
+  t.alike(s.internal, [], 'no internal error')
+})
+
 test('post descriptions: one append, validation before writing, all post methods and opt-in feed', async (t) => {
   const s = await certified(t, { port: 1 })
   const media = [await upload(s.node, image(200, 1).bytes)]
