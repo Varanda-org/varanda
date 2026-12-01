@@ -584,7 +584,10 @@ test('Caddyfile: SPA only for paths without an extension, real 404s otherwise', 
   t.is(count('file_server'), 2, 'two file_server: the SPA and /.well-known/*')
   const spa = block('handle {')
   t.ok(spa.some((l) => l.trim() === 'root * /srv/web'), 'SPA root * /srv/web')
-  t.ok(spa.some((l) => l.trim() === 'file_server'), 'SPA file_server')
+  const fsBlock = spa.findIndex((l) => l.trim() === 'file_server {')
+  t.ok(fsBlock !== -1, 'SPA file_server')
+  t.is(spa[fsBlock + 1] && spa[fsBlock + 1].trim(), 'precompressed br gzip', 'SPA file_server serves the build-time .br, then .gz copies')
+  t.ok(block('handle /.well-known/* {').every((l) => !l.includes('precompressed')), 'no precompressed in /.well-known/*')
   t.absent(fs.readFileSync(CADDYFILE, 'utf8').includes('try_files'), 'no try_files anywhere')
 })
 

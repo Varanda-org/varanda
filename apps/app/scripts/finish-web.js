@@ -17,12 +17,19 @@
 // (deploy/seeder/update.sh, aplicar_origem_midia), the seeder image of the
 // same release runs this file again on a copy of that app with the server's
 // origin, so it must keep needing only Node's built-ins.
+// Last, it writes a brotli (.br) and a gzip (.gz) copy next to each large
+// text bundle under /_expo/static/, which Caddy serves as they are instead of
+// compressing every response. Only there: update.sh copies back just
+// index.html, sw.js and varanda-node-<release>.js from the server's run, so a
+// copy of one of those would go stale. Those copies are never listed, so
+// they change neither the release id nor the precache list.
 // Usage: node scripts/finish-web.js [dist] -> prints one summary line, exit 0/1.
 // Running it twice on the same dist yields byte-identical files.
 
 const fs = require('fs')
 const path = require('path')
 const crypto = require('crypto')
+const zlib = require('zlib')
 
 const VERSION_TOKEN = '__VARANDA_VERSION__'
 const PRECACHE_TOKEN = '__VARANDA_PRECACHE__'
@@ -35,6 +42,34 @@ const NODE_FILE = '/varanda-node.js'
 // the same files, and replaced by this run's copy.
 const RELEASE_NODE_RE = /^\/varanda-node-[0-9a-f]{16}\.js$/
 const releaseNodePath = (version) => '/varanda-node-' + version + '.js'
+
+// The prefix is what keeps index.html, sw.js and the node copies, all at the
+// root, from ever getting a compressed copy. Below 1 KiB a copy saves less
+// than it costs to look up.
+const PRECOMPRESS_PREFIX = '/_expo/static/'
+const PRECOMPRESS_EXT_RE = /\.(js|css|json|svg)$/
+const PRECOMPRESS_MIN_BYTES = 1024
+// A compressed copy, or the temporary name it is written under first (left
+// behind if the process dies mid-write).
+const COPY_RE = /\.(br|gz)(\.tmp)?$/
+
+const precompressible = (relPath, size) =>
+  relPath.startsWith(PRECOMPRESS_PREFIX) && PRECOMPRESS_EXT_RE.test(relPath) && size > PRECOMPRESS_MIN_BYTES
+
+// True for a copy this script writes (or its temporary name): the source is
+// a regular file it would compress. A .gz with no such source is an asset.
+function isCompressedCopy (distDir, relPath) {
+  const m = relPath.match(COPY_RE)
+  if (!m || !relPath.startsWith(PRECOMPRESS_PREFIX)) return false
+  const source = relPath.slice(0, -m[0].length)
+  let st
+  try {
+    st = fs.lstatSync(path.join(distDir, source))
+  } catch {
+    return false
+  }
+  return st.isFile() && precompressible(source, st.size)
+}
 
 // https://host[:port] and nothing else: lowercase DNS labels, no path (not even
 // a trailing slash), query, fragment, userinfo, wildcard or IP literal in
@@ -58,7 +93,9 @@ const sha256hex = (bytes) => crypto.createHash('sha256').update(bytes).digest('h
 // version.json left in dist by build-web.sh is neither precached nor part of
 // the release hash, so the same source yields the same release id whatever
 // commit is stamped there. The messenger preview images under /og/ are only
-// fetched by link-preview crawlers, so no install downloads them.
+// fetched by link-preview crawlers, so no install downloads them. The
+// compressed copies are left out too: the server's second run finds them in
+// dist and must hash the same files as the build did.
 function listAssets (distDir) {
   const out = []
   const walk = (dir, rel) => {
@@ -66,7 +103,7 @@ function listAssets (distDir) {
       const relPath = rel + '/' + ent.name
       if (ent.isDirectory()) {
         walk(path.join(dir, ent.name), relPath)
-      } else if (ent.isFile() && !EXCLUDED.has(relPath) && !RELEASE_NODE_RE.test(relPath) && !ent.name.endsWith('.map') && !relPath.startsWith('/og/')) {
+      } else if (ent.isFile() && !EXCLUDED.has(relPath) && !RELEASE_NODE_RE.test(relPath) && !ent.name.endsWith('.map') && !relPath.startsWith('/og/') && !isCompressedCopy(distDir, relPath)) {
         out.push(relPath)
       }
     }
@@ -104,6 +141,42 @@ function requireFiles (distDir) {
   const bundles = fs.existsSync(bundleDir) ? fs.readdirSync(bundleDir).filter((n) => n.endsWith('.js')) : []
   if (bundles.length === 0) {
     throw new Error('exportação web incompleta: nenhum _expo/static/js/web/*.js em ' + distDir)
+  }
+}
+
+// Each copy goes to a temporary name in the same directory and is renamed
+// into place, so a reader never sees a torn copy; a rerun replaces it.
+function writeAtomic (file, bytes) {
+  const tmp = file + '.tmp'
+  try {
+    fs.writeFileSync(tmp, bytes)
+    fs.renameSync(tmp, file)
+  } catch (err) {
+    fs.rmSync(tmp, { force: true })
+    throw err
+  }
+}
+
+function writeCompressedCopies (distDir, assets) {
+  // Only the sources this run compresses: a .br or .gz next to any other file
+  // is an ordinary asset (isCompressedCopy), already precached as one.
+  const sources = assets.filter((url) => precompressible(url, fs.lstatSync(path.join(distDir, url)).size))
+  // Copies from an earlier run go first, so that if this run stops halfway
+  // every copy left in dist matches its source byte for byte.
+  for (const url of sources) {
+    for (const ext of ['.br', '.gz']) fs.rmSync(path.join(distDir, url + ext), { force: true })
+  }
+  for (const url of sources) {
+    const file = path.join(distDir, url)
+    const bytes = fs.readFileSync(file)
+    writeAtomic(file + '.br', zlib.brotliCompressSync(bytes, {
+      params: {
+        [zlib.constants.BROTLI_PARAM_MODE]: zlib.constants.BROTLI_MODE_TEXT,
+        [zlib.constants.BROTLI_PARAM_QUALITY]: zlib.constants.BROTLI_MAX_QUALITY,
+        [zlib.constants.BROTLI_PARAM_SIZE_HINT]: bytes.length
+      }
+    }))
+    writeAtomic(file + '.gz', zlib.gzipSync(bytes, { level: 9 }))
   }
 }
 
@@ -154,6 +227,9 @@ function finishWeb (distDir, templateFile = path.join(__dirname, 'sw.js'), { med
   fs.copyFileSync(path.join(distDir, NODE_FILE), path.join(distDir, nodePath))
   fs.writeFileSync(indexFile, marked)
   fs.writeFileSync(path.join(distDir, 'sw.js'), worker)
+  // After the release is complete: a failure here leaves a working release
+  // with fewer copies, which Caddy answers by compressing on the fly.
+  writeCompressedCopies(distDir, assets)
 
   const bytes = Buffer.byteLength(worker)
   console.log('sw.js: ' + bytes + ' bytes, ' + entries.length + ' arquivos, versão ' + version)
