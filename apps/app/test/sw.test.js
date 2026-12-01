@@ -394,6 +394,147 @@ test('install fails on the SPA fallback, a changed byte or another release', asy
   await t.execution(lifecycle(ok, 'install'), 'exact files install')
 })
 
+// Records the cache mode of every precache request, and its credentials and
+// redirect policy: `answer(pathname, mode, n)` may replace the real answer of
+// the n-th request (0-based) for a path.
+function modeServer (dist, answer = () => null) {
+  const real = serveDist(dist)
+  const modes = new Map()
+  const policies = new Set()
+  const server = (p, r) => {
+    const seen = modes.get(p) || []
+    modes.set(p, [...seen, r.cache])
+    policies.add(r.credentials + ' ' + r.redirect)
+    return answer(p, r.cache, seen.length) || real(p, r)
+  }
+  return { server, modes, policies }
+}
+const storedCount = (w) => [...w.caches.stores.values()].reduce((n, c) => n + c.map.size, 0)
+
+test('install: a hashed entry that matches comes from the HTTP cache, with no reload', async (t) => {
+  const dist = makeDist()
+  quiet(() => finishWeb(dist))
+  const { code, precache } = readWorker(dist)
+  const { server, modes, policies } = modeServer(dist)
+  const w = loadWorker(code, server)
+  await lifecycle(w, 'install')
+  for (const e of precache) {
+    t.alike(modes.get(e.url), ['default'], e.url + ': one default fetch')
+  }
+  t.alike([...policies], ['omit error'], 'credentials omitted, redirects refused')
+  t.is(storedCount(w), precache.length, 'every entry stored')
+})
+
+test('install: a wrong first body is fetched once more with reload, stored only if that matches', async (t) => {
+  const dist = makeDist()
+  quiet(() => finishWeb(dist))
+  const { code, version, precache } = readWorker(dist)
+  const node = nodeOf(version)
+  const stale = () => new Response('module.exports = "old"\n', { headers: { 'content-type': 'text/javascript' } })
+
+  const { server, modes, policies } = modeServer(dist, (p, mode, n) => p === node && n === 0 ? stale() : null)
+  const w = loadWorker(code, server)
+  await lifecycle(w, 'install')
+  t.alike(modes.get(node), ['default', 'reload'], 'one reload after the stale copy')
+  t.alike([...policies], ['omit error'], 'both fetches omit credentials and refuse redirects')
+  t.is(await (await w.caches.match(ORIGIN + node)).text(), fs.readFileSync(path.join(dist, node), 'utf8'), 'the matching bytes are stored')
+  t.is(storedCount(w), precache.length, 'every entry stored')
+  for (const e of precache.filter((e) => e.url !== node)) t.alike(modes.get(e.url), ['default'], e.url + ': no reload')
+
+  // A stale index.html of another release, then the right one.
+  const old = INDEX.replace('</head>', '<meta name="varanda-release" content="0000000000000000"></head>')
+  const shell = modeServer(dist, (p, mode, n) => p === '/index.html' && n === 0
+    ? new Response(old, { headers: { 'content-type': 'text/html', ...SECURITY } })
+    : null)
+  const ws = loadWorker(code, shell.server)
+  await lifecycle(ws, 'install')
+  t.alike(shell.modes.get('/index.html'), ['default', 'reload'], 'index.html of another release: one reload')
+  t.is(storedCount(ws), precache.length, 'stored after the reload matched')
+})
+
+test('install: wrong bytes on both fetches fail the install and store nothing', async (t) => {
+  const dist = makeDist()
+  quiet(() => finishWeb(dist))
+  const { code, version } = readWorker(dist)
+  const node = nodeOf(version)
+  const { server, modes } = modeServer(dist, (p) => p === node
+    ? new Response('module.exports = "nodf"\n', { headers: { 'content-type': 'text/javascript' } })
+    : null)
+  const w = loadWorker(code, server)
+  await t.exception(lifecycle(w, 'install'), /differs/, 'the install fails')
+  t.alike(modes.get(node), ['default', 'reload'], 'exactly one reload, never a third fetch')
+  t.is(storedCount(w), 0, 'nothing stored')
+})
+
+test('install: a rejected first body is cancelled before the reload starts', async (t) => {
+  const dist = makeDist()
+  quiet(() => finishWeb(dist))
+  const { code, precache } = readWorker(dist)
+  const order = []
+  // An SPA fallback answer: rejected as HTML before any byte of it is read.
+  const fallback = () => new Response(new ReadableStream({
+    start (c) { c.enqueue(new TextEncoder().encode('<!doctype html>')) },
+    cancel () { order.push('cancel') }
+  }), { headers: { 'content-type': 'text/html' } })
+  const { server, modes } = modeServer(dist, (p, mode, n) => {
+    if (p !== BUNDLE) return null
+    if (n === 0) return fallback()
+    order.push('reload')
+    return null
+  })
+  const w = loadWorker(code, server)
+  await lifecycle(w, 'install')
+  t.alike(modes.get(BUNDLE), ['default', 'reload'], 'one reload after the HTML answer')
+  t.alike(order, ['cancel', 'reload'], 'the first body is cancelled before the second fetch')
+  t.is(storedCount(w), precache.length, 'every entry stored')
+})
+
+test('install: a network error on the first fetch is retried once with reload; on the retry it fails the install', async (t) => {
+  const dist = makeDist()
+  quiet(() => finishWeb(dist))
+  const { code, precache } = readWorker(dist)
+
+  const once = modeServer(dist, (p, mode, n) => {
+    if (p === BUNDLE && n === 0) throw new TypeError('Failed to fetch')
+    return null
+  })
+  const w = loadWorker(code, once.server)
+  await lifecycle(w, 'install')
+  t.alike(once.modes.get(BUNDLE), ['default', 'reload'], 'one reload after the error')
+  t.is(storedCount(w), precache.length, 'every entry stored')
+
+  const twice = modeServer(dist, (p) => {
+    if (p === BUNDLE) throw new TypeError('Failed to fetch')
+    return null
+  })
+  const down = loadWorker(code, twice.server)
+  await t.exception.all(lifecycle(down, 'install'), /Failed to fetch/, 'an error on the retry fails the install')
+  t.alike(twice.modes.get(BUNDLE), ['default', 'reload'], 'no third fetch')
+  t.is(storedCount(down), 0, 'nothing stored')
+})
+
+test('install: an entry without a sha256 is fetched once with reload', async (t) => {
+  const dist = makeDist()
+  quiet(() => finishWeb(dist))
+  const { code, precache } = readWorker(dist)
+  const bare = '/manifest.webmanifest'
+  const unhashed = code.replace(/^const PRECACHE = (.*)$/m, (line, list) =>
+    'const PRECACHE = ' + JSON.stringify(JSON.parse(list).map((e) => e.url === bare ? { url: e.url } : e)))
+  t.not(unhashed, code, 'the precache list was rewritten')
+  const { server, modes } = modeServer(dist)
+  const w = loadWorker(unhashed, server)
+  await lifecycle(w, 'install')
+  t.alike(modes.get(bare), ['reload'], 'one reload fetch')
+  for (const e of precache.filter((e) => e.url !== bare)) t.alike(modes.get(e.url), ['default'], e.url + ': default')
+  t.is(storedCount(w), precache.length, 'every entry stored')
+
+  const broken = modeServer(dist, (p) => p === bare ? status(404)() : null)
+  const wb = loadWorker(unhashed, broken.server)
+  await t.exception(lifecycle(wb, 'install'), /HTTP 404/, 'a failing unhashed entry fails the install')
+  t.alike(broken.modes.get(bare), ['reload'], 'with no retry')
+  t.is(storedCount(wb), 0, 'nothing stored')
+})
+
 test('activate drops older shells and keeps its own', async (t) => {
   const { w, version } = await installed()
   await w.caches.open('varanda-shell-old')

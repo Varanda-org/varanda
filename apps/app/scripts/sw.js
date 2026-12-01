@@ -183,7 +183,24 @@ async function sha256hex (buf) {
 // with an SPA fallback answers a missing file with index.html. Any mismatch
 // throws, the install fails and the previous worker (if any) stays in charge.
 async function fetchEntry (entry) {
-  const res = await fetch(new Request(abs(entry.url), { cache: 'reload', credentials: 'omit', redirect: 'error' }))
+  const get = (mode) => fetch(new Request(abs(entry.url), { cache: mode, credentials: 'omit', redirect: 'error' }))
+  if (!entry.sha256) return checkEntry(entry, await get('reload'))
+  // A hashed entry may come from the HTTP cache the page just filled: its
+  // bytes face the same checks, so a stale or torn copy costs one network
+  // fetch, never a stored mismatch.
+  let first = null
+  try {
+    first = await get('default')
+    return await checkEntry(entry, first)
+  } catch {
+    // An unread rejected body would hold its connection while the second
+    // download waits for one.
+    if (first !== null && first.body !== null && !first.bodyUsed) first.body.cancel().catch(() => {})
+    return checkEntry(entry, await get('reload'))
+  }
+}
+
+async function checkEntry (entry, res) {
   if (!res.ok || BAD_TYPES.has(res.type) || res.redirected) {
     throw new Error('precache ' + entry.url + ': HTTP ' + res.status + ' ' + res.type)
   }
