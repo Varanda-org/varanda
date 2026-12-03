@@ -28,12 +28,12 @@ import { openImage } from '../media/avatarEncode'
 import { AVATAR_SIDE, MAX_AVATAR_BYTES, checkAvatarBytes } from '../media/avatar'
 import { revokeDeletedMedia } from '../media/cache'
 import { revokeUrl, urlFromBytes } from '../media/display'
-import { confirmSaved, draftFor, planSave, startFields } from '../profileSave'
+import { confirmSaved, draftFor, photoGoneNote, planSave, startFields } from '../profileSave'
 import { HelpButton, HelpNote } from '../ui/Help'
 import { HELP } from '../help'
-import { Btn, ConfirmStack, ErrorText, Field, Label, Page, Row, SectionHeader, Soft, errorText, useAction } from '../ui'
+import { Btn, ConfirmStack, ErrorText, Field, Label, Notice, Page, Row, SectionHeader, Soft, errorText, useAction } from '../ui'
 import { refusalOf } from '../wordCheck'
-import { Avatar, primeAvatar } from '../ui/Avatar'
+import { Avatar, primeAvatar, useAvatarMissing } from '../ui/Avatar'
 import { AvatarEditor } from '../ui/AvatarEditor'
 import { Divider } from '../ui/Divider'
 import { Icon } from '../ui/Icon'
@@ -576,6 +576,7 @@ export default function Perfil ({ open, current, onClose, onSaved, onExtraSaved,
   const locked = saving || picking || editor !== null
 
   const knownAvatar = current && current.avatar ? current.avatar : null
+  const missing = useAvatarMissing(ownKey, knownAvatar)
   const draftIsPhoto = !!draft && typeof draft === 'object'
 
   const choose = async () => {
@@ -780,6 +781,7 @@ export default function Perfil ({ open, current, onClose, onSaved, onExtraSaved,
           {draft === null ? <Pill label='Manter foto' onPress={() => setDraft(undefined)} disabled={locked} /> : null}
         </PhotoRow>
       </View>
+      <Notice>{photoGoneNote({ missing, hasUpload, draft, known: knownAvatar })}</Notice>
       {!page || !hasUpload || draft === null
         ? hasUpload && draft !== null
           ? <HelpNote doc={HELP.perfilFoto}><Soft style={page ? styles.photoHint : undefined}>{soft}</Soft></HelpNote>

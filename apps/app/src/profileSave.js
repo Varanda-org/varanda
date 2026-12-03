@@ -47,3 +47,15 @@ export function confirmSaved (sent, mine) {
   if (Object.hasOwn(sent, 'avatar')) return sameAvatar(mine.avatar == null ? null : mine.avatar, sent.avatar)
   return true
 }
+
+export const PHOTO_GONE = 'Sua foto não está mais disponível.'
+
+// Only the saved photo still on screen: a new draft or a pending removal
+// is a different picture, and a profile we have not read yet has nothing
+// to call gone.
+export function photoGoneNote (input) {
+  if (!input || typeof input !== 'object') return ''
+  const { missing, hasUpload, draft, known } = input
+  if (missing === true && hasUpload === true && draft === undefined && known) return PHOTO_GONE
+  return ''
+}

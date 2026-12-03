@@ -278,7 +278,10 @@ export const HELP = Object.freeze({
   }),
   perfilFoto: Object.freeze({
     title: 'A foto do perfil',
-    paragraphs: Object.freeze(['A foto do perfil é pública. Ela é recortada em quadrado e enviada sem dados de localização. Tirar a foto deixa de mostrá-la no app, mas a cópia enviada continua na rede.'])
+    paragraphs: Object.freeze([
+      'A foto do perfil é pública. Ela é recortada em quadrado e enviada sem dados de localização. Tirar a foto deixa de mostrá-la no app, mas a cópia enviada continua na rede.',
+      'Se aparecer o aviso de que a foto não está mais disponível, a rede deixou de guardar a cópia enviada, e ela não volta sozinha. Isso pode acontecer depois de usar muitos aparelhos ou navegadores com a mesma conta. Toque em Trocar foto para enviar a foto de novo.'
+    ])
   }),
   perfilSobre: Object.freeze({
     title: 'Bio e Sobre mim',

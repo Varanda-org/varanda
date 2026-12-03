@@ -50,6 +50,61 @@ export function retryDelay (err, done, delays = RETRY_DELAYS_MS, random = Math.r
 }
 const BUSY_RETRIES = 2
 
+// A same-origin 404 is retried with the tile ladder first: the blocks may
+// arrive a moment later. The notice is for a photo still missing after that.
+export function gaveUpMissing (err, done, delays = RETRY_DELAYS_MS) {
+  try {
+    if (!err || typeof err !== 'object' || err.missing !== true) return false
+    return retryDelay(err, done, delays) === null
+  } catch {
+    return false
+  }
+}
+
+// Remembered so the profile screen can show the notice without another
+// fetch. Capped: a long session must not keep every key that came back missing.
+export function createMissingKeys (max = 256) {
+  const cap = Number.isSafeInteger(max) && max > 0 ? max : 256
+  const keys = new Set()
+  const listeners = new Set()
+
+  // One listener must not hide the notice from the others.
+  const changed = () => {
+    for (const fn of [...listeners]) {
+      try { fn() } catch {}
+    }
+  }
+
+  const note = (key) => {
+    if (typeof key !== 'string') return
+    // Already listed: moving it would turn the FIFO into an LRU, and the
+    // screen already knows.
+    if (keys.has(key)) return
+    keys.add(key)
+    while (keys.size > cap) {
+      keys.delete(keys.values().next().value)
+    }
+    changed()
+  }
+
+  const clear = (key) => {
+    if (typeof key !== 'string' || !keys.delete(key)) return
+    changed()
+  }
+
+  const has = (key) => typeof key === 'string' && keys.has(key)
+
+  const subscribe = (fn) => {
+    if (typeof fn !== 'function') return () => {}
+    listeners.add(fn)
+    return () => { listeners.delete(fn) }
+  }
+
+  return { note, clear, has, subscribe }
+}
+
+export const missingAvatars = createMissingKeys()
+
 export function mediaKey (d) {
   return d.core + ':' + d.start + ':' + d.blocks + ':' + d.sha256
 }
