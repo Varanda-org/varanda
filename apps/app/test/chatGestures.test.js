@@ -1512,7 +1512,6 @@ test('an own send follows the laid-out end without animation, then again after t
   const { pinToEnd } = await import('../src/dm-screen.js')
   for (const file of ['Mensagem', 'Grupo']) {
     const src = source('screens/' + file + '.js')
-    t.ok(src.includes('An animated scroll is never used'), file + ': an animated scroll would fight the unanimated one on Android')
     const scroll = queuedScrolls()
     const env = {
       useCallback: (fn) => fn,
@@ -1684,6 +1683,7 @@ test('chats pass keepRowOnly on the line after keepVisiblePosition', (t) => {
     const next = src.slice(at + 'keepVisiblePosition={placed}\n'.length)
     t.ok(/^[ ]+keepRowOnly\n/.test(next), file + ': keepRowOnly is the next line')
   }
+  t.absent(source('screens/ARua.js').includes('keepRowOnly'), 'A Rua keeps the 24 px autoscroll to the top')
 })
 
 test('neither chat animates a scroll to the end', (t) => {
