@@ -12,10 +12,13 @@ const Corestore = require('corestore')
 const { testnet, until, localSwarmOptions } = require('./helpers/net')
 const { tmpDir } = require('./helpers/tmp')
 const { Seeder } = require('../lib/seeder')
-const { createCert, createSeederCert, generateAssociationKeyPair } = require('../lib/cert')
+const { keyPair: signingKeyPair } = require('hypercore-crypto')
+const { createCert, createSeederCert, createModeratorCert, generateAssociationKeyPair } = require('../lib/cert')
+const { createHiddenList } = require('../lib/blocklist')
+const { writeHiddenList } = require('../lib/store')
 const { createSwarm, joinAndFlush, topicFor, attachAdmission } = require('../lib/net')
 const { memberCertRecord, postRecord, postThumbsRecord, profileRecord, likeRecord, deleteRecord, deleteRecords, mediaCoreRecord, groupJoinRecord, MEDIA_BLOCK_BYTES, MAX_MEDIA_CORES } = require('../lib/records')
-const { mediaHeader } = require('../lib/media')
+const { mediaHeader, MAX_MEDIA_BOUND } = require('../lib/media')
 
 function hex (buf) {
   return b4a.toString(buf, 'hex')
@@ -844,7 +847,7 @@ test('media deletion state is kept for a bounded number of cores per diary, and 
   const { dataDir } = prepareSeederDir(t, assoc)
   const { seeder, events } = await startSeeder(t, bootstrap, dataDir, { associationKey: assoc.hex })
 
-  const cap = 2 * MAX_MEDIA_CORES
+  const cap = MAX_MEDIA_BOUND + MAX_MEDIA_CORES
   const fakes = 5 * cap
   const A = await member(t, bootstrap, assoc, {
     media: 2,
@@ -872,7 +875,9 @@ test('media deletion state is kept for a bounded number of cores per diary, and 
   await settled(seeder, A)
   const entry = seeder._served.get(A.key)
   await until(() => !entry.mediaRecounting, { name: 'recontagem' })
-  t.is(entry.mediaRecounts, 1, 'one recount ran')
+  // A pass that stopped early may have pinned K before a later one evicted
+  // it, so the recount is not certain: at most one ran.
+  t.ok(entry.mediaRecounts <= 1, 'at most one recount ran')
   t.is(entry.media.size, cap, 'tracked cores stay at the cap')
   t.ok(entry.media.has(K), 'the re-declared bound core is tracked again after the recount')
   t.ok([...entry.media].every(([k, s]) => k === K || (s.live.size === 0 && s.del.size === 0)), 'a core no post or tombstone names holds no per-block entries')
@@ -887,6 +892,90 @@ test('media deletion state is kept for a bounded number of cores per diary, and 
   await settled(seeder, A)
   t.absent(entry.media.has(K), 'no recount past the limit')
   t.is(await seeder.mediaRead(A.key, K, 2, 1), null, 'a bound but untracked core is refused')
+})
+
+test('a core shown by a live post stays wanted after eviction from tracking, and a recount tracks it again', async (t) => {
+  t.timeout(120000)
+  const { bootstrap } = await testnet(t)
+  const assoc = makeAssociation()
+  const { dataDir } = prepareSeederDir(t, assoc)
+  const { seeder, events } = await startSeeder(t, bootstrap, dataDir, { associationKey: assoc.hex })
+
+  const cap = MAX_MEDIA_BOUND + MAX_MEDIA_CORES
+  const fakes = 5 * cap
+  const A = await member(t, bootstrap, assoc, {
+    media: 2,
+    records: (key, K) => {
+      const out = [
+        mediaCoreRecord({ key: K, at: at(0) }),
+        postRecord({ text: 'apagada', media: [descriptor(K, 1, 1)], at: at(0) }),
+        deleteRecord({ seq: 2, at: at(0), media: [{ core: K, start: 1, blocks: 1 }] }),
+        postRecord({ text: 'foto', media: [descriptor(K, 2, 1)], at: at(1) })
+      ]
+      // K is never declared again: only the live post keeps it wanted.
+      for (let i = 0; i < fakes; i++) out.push(mediaCoreRecord({ key: (i + 1).toString(16).padStart(64, '0'), at: at(2) }))
+      return out
+    }
+  })
+  const K = A.mediaKey
+  await admit(A, assoc)
+  await until(() => events.find((e) => e.event === 'media-admitted' && e.key === K), { name: 'mídia admitida', timeoutMs: 30000 })
+  await until(async () => (await seeder._mediaServed.get(K)?.core.has(2)) === true, { name: 'mídia baixada' })
+  await mediaGated(seeder, K)
+  await settled(seeder, A)
+  const entry = seeder._served.get(A.key)
+  await until(() => !entry.mediaRecounting, { name: 'recontagem' })
+  t.absent(entry.latest.some((b) => b.key === K), 'K is out of the latest set')
+  t.alike(entry.kept, [{ key: K, seq: 1 }], 'K is kept: a live post shows it')
+  t.is(entry.coreRefs.get(K), 1, 'one live descriptor shows K')
+  t.ok(entry.mediaRecounts <= 1, 'at most one recount ran')
+
+  // Evicted from tracking: the end of the next pass recounts, exactly once.
+  const before = entry.mediaRecounts
+  entry.media.delete(K)
+  await append(A, [postRecord({ text: 'mais', at: at(3) })])
+  await settled(seeder, A)
+  await until(() => !entry.mediaRecounting && entry.media.has(K), { name: 'recontagem forçada' })
+  t.is(entry.mediaRecounts, before + 1, 'one recount ran')
+  t.ok(entry.media.size <= cap, 'tracked cores stay within the cap')
+  t.ok(entry.media.has(K), 'the kept core is tracked again')
+  t.ok(seeder._media.has(K), 'still bound')
+  t.ok(await seeder.mediaRead(A.key, K, 2, 1), 'the live item in the kept core is served')
+  t.is(await seeder.mediaRead(A.key, K, 1, 1), null, 'a range a tombstone deleted in it is refused')
+  t.is(events.filter((e) => e.event === 'fatal').length, 0)
+})
+
+test('a core shown only by a hidden post is not kept, while one a live post shows is', async (t) => {
+  t.timeout(150000)
+  const { bootstrap } = await testnet(t)
+  const assoc = makeAssociation()
+  const { dataDir } = prepareSeederDir(t, assoc)
+  const A = await member(t, bootstrap, assoc, {
+    media: 1,
+    cores: 6,
+    records: (key, K, keys) => [
+      mediaCoreRecord({ key: keys[0], at: at(0) }),
+      postRecord({ text: 'oculto', media: [descriptor(keys[0], 1, 1)], at: at(1) }),
+      mediaCoreRecord({ key: keys[1], at: at(2) }),
+      postRecord({ text: 'fica', media: [descriptor(keys[1], 1, 1)], at: at(3) }),
+      ...keys.slice(2).map((k, i) => mediaCoreRecord({ key: k, at: at(4 + i) }))
+    ]
+  })
+  const [H, L] = A.mediaKeys
+  const modKp = signingKeyPair()
+  const mod = { kp: modKp, cert: createModeratorCert({ moderator: hex(modKp.publicKey), date: '2026-06-01T00:00:00.000Z' }, assoc.kp) }
+  writeHiddenList(dataDir, createHiddenList({ seq: 1, hiddenPosts: [{ author: A.key, seq: 2 }] }, mod.kp, mod.cert))
+  const { seeder, events } = await startSeeder(t, bootstrap, dataDir, { associationKey: assoc.hex })
+  await admit(A, assoc)
+  await until(() => A.mediaKeys.slice(1).every((k) => seeder._media.has(k)), { name: 'cinco núcleos', timeoutMs: 60000 })
+  await settled(seeder, A)
+  await until(() => seeder._inflight.size === 0 && seeder._mediaReserved.size === 0 && seeder._drops.size === 0 && !seeder._media.has(H), { name: 'núcleo oculto fora' })
+  const entry = seeder._served.get(A.key)
+  t.ok(entry.hiddenSeqs.has(2), 'the post is hidden')
+  t.alike(entry.kept, [{ key: L, seq: 3 }], 'only the core a live post shows is kept')
+  t.absent(entry.coreRefs.has(H), 'the hidden post counts nothing live')
+  t.alike(seeder.mediaKeys().sort(), A.mediaKeys.slice(1).sort())
+  t.is(events.filter((e) => e.event === 'fatal').length, 0)
 })
 
 test('a media core used before its declaration closes the media of the diary', async (t) => {
