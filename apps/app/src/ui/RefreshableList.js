@@ -100,7 +100,12 @@ function renderSlot (slot) {
 // react-native-web 0.21 drops the prop. WebAnchor handles an older page
 // landing in chat lists that opt into allRowsOnWeb. The browser's own scroll
 // anchoring covers other size changes and the other lists.
+// Within 24 px of the top the native helper scrolls to offset 0 after rows
+// are prepended (MaintainVisibleScrollPositionHelper.kt,
+// RCTScrollViewComponentView.mm), which takes a chat reader off the row being
+// read. Chats pass keepRowOnly to keep the row without that autoscroll.
 const KEEP_VISIBLE = Object.freeze({ minIndexForVisible: 0, autoscrollToTopThreshold: 24 })
+const KEEP_ROW = Object.freeze({ minIndexForVisible: 0 })
 // Fewer rows per pass than FlatList's defaults (10 first, 10 per batch, 21
 // screens): the first rows paint sooner on a slow phone, and 7 screens still
 // keep a fast fling inside rendered content.
@@ -184,6 +189,7 @@ export function RefreshableList ({
   listRef,
   perfId,
   keepVisiblePosition = false,
+  keepRowOnly = false,
   allRowsOnWeb = false,
   onScrollFrame,
   onContentSizeChange,
@@ -219,6 +225,20 @@ export function RefreshableList ({
         const scroller = node.getScrollableNode?.()
         const end = scroller ? scroller.scrollHeight - scroller.clientHeight : NaN
         if (Number.isFinite(end)) node.scrollToOffset({ offset: Math.max(0, end), animated })
+        else FlatList.prototype.scrollToEnd.call(node, params)
+      }
+    } else if (node) {
+      // FlatList.scrollToEnd aims at the highest measured frame plus the
+      // average row length while the last row is unmeasured (VirtualizedList
+      // scrollToEnd, ListMetricsAggregator), so a taller new row stops short.
+      // The scroll view's own unanimated command uses the laid-out content
+      // height (ReactScrollViewManager.kt, RCTScrollViewComponentView.mm).
+      // Animated calls stay on FlatList: the native animated command targets
+      // the content height, past the last offset.
+      node.scrollToEnd = (params) => {
+        if (!params || params.animated !== false) return FlatList.prototype.scrollToEnd.call(node, params)
+        const responder = node.getScrollResponder?.()
+        if (responder && typeof responder.scrollToEnd === 'function') responder.scrollToEnd(params)
         else FlatList.prototype.scrollToEnd.call(node, params)
       }
     }
@@ -891,7 +911,7 @@ export function RefreshableList ({
             onLayout={onLayout}
             scrollEventThrottle={16}
             dataSet={{ pull: 'y' }}
-            maintainVisibleContentPosition={keepVisiblePosition ? KEEP_VISIBLE : undefined}
+            maintainVisibleContentPosition={keepVisiblePosition ? (keepRowOnly ? KEEP_ROW : KEEP_VISIBLE) : undefined}
             onViewableItemsChanged={onViewable}
             viewabilityConfig={VIEWABILITY_CONFIG}
             renderScrollComponent={renderScroll}

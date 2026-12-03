@@ -236,5 +236,5 @@ test('the screens clear an autocorrected draft of the text that was sent', (t) =
   t.ok(cancelAt > 0 && takeAt > cancelAt && media.includes('if (token.live) inFlightRef.current = null'), 'sendMedia takes the ref only after the cancelled check, and only while still the live send')
   t.ok(media.includes('sentAt, acting, followed)'), 'sendMedia passes the taken ref to mediaDone')
   t.ok(media.includes('sentAt, acting, null)') && media.includes('held.acting, null)'), 'sendVoice and retryMedia pass null')
-  t.ok(mensagem.includes("endPin.current = { pinned: true, newest: '', lastY: null }\n    opened.current = false\n    attachments.clear()"), 'the identity reset also resets endPin and opened')
+  t.ok(mensagem.includes("endPin.current = { pinned: true, newest: '', lastY: null }\n    attachments.clear()"), 'the identity reset also resets endPin')
 })

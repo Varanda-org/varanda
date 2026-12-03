@@ -101,6 +101,26 @@ test('atEnd counts the last few pixels as the end and an unmeasured frame as not
   t.absent(atEnd({ y: NaN, contentHeight: 1000, layoutHeight: 400 }))
 })
 
+test('atEnd judges the end against the last known content height', async (t) => {
+  const { atEnd, END_SLOP } = await import('../src/readPosition.js')
+  const end = { y: 600, contentHeight: 1000, layoutHeight: 400 }
+  const away = { y: 600 - END_SLOP - 1, contentHeight: 1000, layoutHeight: 400 }
+  t.ok(atEnd(end), 'at the end')
+  t.absent(atEnd(away), 'not at the end')
+  for (const [frame, side] of [[end, 'at the end'], [away, 'above the end']]) {
+    t.is(atEnd({ ...frame, known: undefined }), atEnd(frame), 'undefined, ' + side)
+    t.is(atEnd({ ...frame, known: NaN }), atEnd(frame), 'NaN, ' + side)
+    t.is(atEnd({ ...frame, known: frame.contentHeight }), atEnd(frame), 'equal, ' + side)
+    t.is(atEnd({ ...frame, known: frame.contentHeight - 1 }), atEnd(frame), 'smaller, ' + side)
+  }
+  // The anchor shift is clamped against the old content height, and the
+  // scroll frame still carries it, so that height alone reads as the end.
+  t.absent(atEnd({ y: 1472, contentHeight: 2120, layoutHeight: 648, known: 4283 }))
+  t.ok(atEnd({ y: 1472, contentHeight: 2120, layoutHeight: 648 }))
+  t.ok(atEnd({ y: 3635, contentHeight: 4283, layoutHeight: 648, known: 4283 }))
+  t.absent(atEnd({ known: 4283 }), 'unmeasured')
+})
+
 test('awayAfterFrame: only the person leaves the end, and a landing in progress stays away', async (t) => {
   const { awayAfterFrame } = await import('../src/readPosition.js')
   t.is(awayAfterFrame({ away: true, pinned: true, bottom: true }), false, 'reaching the end')

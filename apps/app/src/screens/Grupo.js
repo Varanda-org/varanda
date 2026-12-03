@@ -1702,6 +1702,8 @@ function GrupoScreen ({ group, onBack, onOpenCommunity, onOpenMember, onMessage,
   useEffect(() => {
     clearKeyboardTimers(keyboardTimers)
     away.current = false
+    // A new conversation does not inherit the previous content height.
+    scrollFrame.current.known = undefined
     userScrolled.current = false
     olderState.current = olderInitial()
     setShowJump(false)
@@ -1733,9 +1735,11 @@ function GrupoScreen ({ group, onBack, onOpenCommunity, onOpenMember, onMessage,
   }, [group, ownKey, asPage.key])
 
   const endPin = useRef({ pinned: true, newest: null, lastY: null })
-  // On the web the content size can change before FlatList measured the new
-  // row, so the first scroll uses an estimate and stops short: one more once
-  // layout settled.
+  // Both scrolls are unanimated and go to the laid-out end (RefreshableList).
+  // The second catches a row mounted after the first scroll ran: Android runs
+  // a view command before the pending mount. An animated scroll is never used
+  // here, because on Android an unanimated scroll does not cancel it and the
+  // two fight (the jump on send).
   const settleTimer = useRef(null)
   useEffect(() => () => clearTimeout(settleTimer.current), [])
   const followEnd = useCallback(() => {
@@ -1943,7 +1947,7 @@ function GrupoScreen ({ group, onBack, onOpenCommunity, onOpenMember, onMessage,
     setShowJump(away.current)
   }, [])
   const trackBottom = useCallback(({ y, contentHeight, layoutHeight }) => {
-    scrollFrame.current = { y, contentHeight, layoutHeight }
+    scrollFrame.current = { y, contentHeight, layoutHeight, known: scrollFrame.current.known }
     openRun.current.watch = false
     // A frame only updates the pin. Following the end happens on content
     // growth (onContentSizeChange): calling scrollToEnd from every frame of an
@@ -1953,7 +1957,8 @@ function GrupoScreen ({ group, onBack, onOpenCommunity, onOpenMember, onMessage,
     const older = olderStep(olderState.current, { y, userScrolled: userScrolled.current, hasNext: live.hasNext, loading: live.loading, failed: live.failed })
     olderState.current = older.state
     if (older.load && typeof live.loadOlder === 'function') live.loadOlder()
-    const bottom = atEnd({ y, contentHeight, layoutHeight })
+    // Right after an older page lands, a native frame can still carry the old content height and read as the end.
+    const bottom = atEnd({ y, contentHeight, layoutHeight, known: scrollFrame.current.known })
     const resized = lastY.current !== null && y === lastY.current
     lastY.current = y
     if (!resized || bottom) atBottom.current = bottom
@@ -1968,7 +1973,7 @@ function GrupoScreen ({ group, onBack, onOpenCommunity, onOpenMember, onMessage,
       const toEnd = () => {
         if (away.current) return
         const list = listRef.current
-        if (list && typeof list.scrollToEnd === 'function') list.scrollToEnd({ animated: true })
+        if (list && typeof list.scrollToEnd === 'function') list.scrollToEnd({ animated: false })
       }
       // Twice: on Android the keyboard padding turns on with a re-render
       // (src/ui/keyboardAvoid.js), so the list shrinks after this event and
@@ -2593,6 +2598,7 @@ function GrupoScreen ({ group, onBack, onOpenCommunity, onOpenMember, onMessage,
       watchLanding()
     },
     chatContentSize: (width, height) => {
+      scrollFrame.current.known = height
       scrollFrame.current.contentHeight = height
       watchLanding()
       // While the open heads for an unread row, growth places that
@@ -2823,6 +2829,7 @@ function GrupoScreen ({ group, onBack, onOpenCommunity, onOpenMember, onMessage,
                     // the open walk prepends its older page to a list still shorter
                     // than its view, which never scrolls: it stayed at the first 8 rows.
                     keepVisiblePosition={placed}
+                    keepRowOnly
                     onScrollFrame={trackBottom}
                     onLayout={chatLayout}
                     onContentSizeChange={chatContentSize}

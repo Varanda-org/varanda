@@ -65,9 +65,14 @@ export function readCursor (prev, { rowKeys, viewableKeys }) {
 export const END_SLOP = 48
 
 // Whether a scroll frame shows the end of the list. An unmeasured frame does not.
-export function atEnd ({ y, contentHeight, layoutHeight }) {
+// Right after an older page lands on native, the anchor shift is clamped
+// against the old content height and its scroll frame still carries that
+// height, so without `known` the frame reads as the end
+// (docs/verification/fix-android-chat-scroll.md, B2).
+export function atEnd ({ y, contentHeight, layoutHeight, known }) {
   if (![y, contentHeight, layoutHeight].every(Number.isFinite)) return false
-  return y + layoutHeight >= contentHeight - END_SLOP
+  const height = Number.isFinite(known) && known > contentHeight ? known : contentHeight
+  return y + layoutHeight >= height - END_SLOP
 }
 
 // Whether the view is away from the end after a scroll frame; the jump
