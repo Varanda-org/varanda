@@ -65,7 +65,7 @@ Ponto de leitura (B2): em todo V5 em que a linha foi mantida (Android, iOS e web
 
 ## Limites
 
-- **Android, conversa privada, página antiga:** a linha lida pode se perder, e a tela passa a mostrar a nova mensagem mais antiga. No topo (offset 0) isso aconteceu sempre (3 de 3); a ~165 dp, uma vez. O sintoma é o mesmo de antes desta correção, então não é regressão.
+- **Android, conversa privada, página antiga:** a linha lida pode se perder, e a tela passa a mostrar a nova mensagem mais antiga. No topo (offset 0) isso aconteceu sempre (3 de 3); a ~165 dp, uma vez. O sintoma é o mesmo de antes desta correção, então não é regressão. Corrigido depois na branch `fix/chat-older-page-window` (`docs/verification/fix-chat-older-page-window.md`).
   - **Causa**, medida com registros do estado da `VirtualizedList` (`@react-native/virtualized-lists` 0.83.10):
     - o quadro de rolagem que dispara a busca da página também agenda uma atualização da janela de células da lista (`_updateCellsToRender`, linhas 1909-1917);
     - a página local responde em ~7 ms, e o React processa as duas atualizações no mesmo render;
