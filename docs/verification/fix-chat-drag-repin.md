@@ -20,6 +20,13 @@ A correção está no commit c6d8136bc:
 
 ## Como foi medido
 
+- **Android:**
+  - emulador `varanda-api36` (API 36, 1080x2400), recriado depois da limpeza de disco com a aprovação de quem mantém o projeto, com o build de debug `app.varanda.debug` e o JS de um Metro na porta 8081 (`EXPO_PUBLIC_VARANDA_VITRINE=1`, cache limpo);
+  - gestos pelo `adb shell input`, sempre em x 540:
+    - arrasto parado: `input motionevent` DOWN, seis MOVE, 0,6 s parado e UP. O último MOVE chega junto com o UP, então a lista ainda corre um pouco depois de soltar;
+    - arremesso: `input swipe` de 1100 px (conversa) ou 1200 px (grupo) em 150 ms;
+    - para longe: arrasto parado de 400 px para baixo;
+  - os registros são as linhas `LOG` do Metro. Eles não dizem se o `rest` veio do fim do embalo ou do silêncio de 150 ms.
 - **iOS:**
   - simulador "iPhone 17" (iOS 26.2), app `app.varanda` reaberto com o JS de um Metro na porta 8082 (`EXPO_PUBLIC_VARANDA_VITRINE=1`, cache limpo), sem build nativo novo;
   - gestos com o `touch_path` do simulador. Um arrasto comum termina com velocidade, ou seja, com embalo e `onMomentumScrollEnd`. Para medir o caminho sem embalo (o silêncio de 150 ms), o dedo ficou parado antes de soltar: 20 pontos alternando x entre 200 e 200,5 a cada 16 ms;
@@ -32,7 +39,7 @@ A correção está no commit c6d8136bc:
     - para sair, um arrasto de 360 px;
     - para voltar, 560 px em passos de 12 px a cada 16 ms, com 120 ms parado antes de soltar;
     - o arremesso: 300 px em passos de 30 px a cada 16 ms, soltando sem pausa.
-- **Edições temporárias, desfeitas no fim** (os arquivos voltaram ao HEAD e `git diff HEAD` ficou vazio):
+- **Edições temporárias, as mesmas nas três plataformas e desfeitas no fim** (os arquivos voltaram ao HEAD e `git diff HEAD` ficou vazio):
   - `apps/app/src/vitrine/request.js`: a conversa com João Nascimento e o grupo "Passeios de bicicleta" ganharam 60 mensagens "antiga N", para a lista ter o que rolar;
   - `Mensagem.js` e `Grupo.js`:
     - um espaçador no rodapé da lista que cresce 200 px 1 s depois do último quadro de rolagem feito pela pessoa. É a linha que cresce depois de renderizar;
@@ -45,6 +52,14 @@ A correção está no commit c6d8136bc:
 
 | Plataforma | Tela | Cenário | Resultado | Números |
 |---|---|---|---|---|
+| Android | conversa | arremesso de volta ao fim | passou | a vista chegou a `end = 0` (y 2277, conteúdo 2795, lista 518); `rest` com `end = true` 168 ms depois do último quadro; o crescimento foi seguido num só quadro, y 2277 → 2477, final `end = 0` |
+| Android | conversa | arrasto parado de volta ao fim | passou | `rest` com `end = true` 132 ms depois do último quadro (y 2677, conteúdo 3195); crescimento seguido, y 2677 → 2877, final `end = 0`. Um segundo quadro veio 48 ms depois, no mesmo y, quando o conteúdo encolheu 1 px |
+| Android | conversa | arrasto para longe (duas vezes) | passou | `rest` com `end = false` (`end` -399 e -254); o crescimento não foi seguido e nenhum quadro veio depois |
+| Android | conversa | antes (`__dbNoRest`) | falhou, como esperado | de volta a `end = 0` (y 2277, conteúdo 2795); `rest` ignorado; o crescimento não foi seguido; final `end = -200` |
+| Android | grupo | arremesso de volta ao fim | passou | lista de 648; `end = 0` em y 1704 (conteúdo 2352); `rest` com `end = true` 143 ms depois do último quadro; crescimento seguido num só quadro, y 1704 → 1904, final `end = 0` |
+| Android | grupo | arrasto parado de volta ao fim | passou | `rest` com `end = true` 152 ms depois do último quadro (y 2104, conteúdo 2752); crescimento seguido num só quadro, y 2104 → 2304, final `end = 0` |
+| Android | grupo | arrasto para longe (duas vezes) | passou | `rest` com `end = false` (`end` -306 e -413); crescimento não seguido, nenhum quadro depois |
+| Android | grupo | antes (`__dbNoRest`) | falhou, como esperado | de volta a `end = 0` (y 1704, conteúdo 2352); `rest` ignorado; crescimento não seguido; final `end = -200` |
 | iOS | conversa | arremesso de volta ao fim | passou | `rest` no fim do embalo, no mesmo ms do último quadro, `end = true`; o crescimento foi seguido 38 ms depois, num só quadro, já em `end = 0` (y 2532, conteúdo 2989, lista 457) |
 | iOS | conversa | arrasto parado de volta, a 36 px do fim | passou | `rest` pelo silêncio, cerca de 580 ms depois do último quadro (o dedo ainda parado), `end = true`; crescimento seguido num só quadro, final `end = 0` |
 | iOS | conversa | arrasto para longe (-517, -426 e -126 parado) | passou | `rest` com `end = false` nos três; o crescimento não foi seguido e nenhum quadro veio depois: a vista ficou onde a pessoa deixou |
@@ -58,7 +73,7 @@ A correção está no commit c6d8136bc:
 | Web celular | conversa | arrasto para longe | passou | `rest` com `end = false`; `scrollTop` ficou em 1860; final `end = -545` |
 | Web celular | grupo | arrasto de volta e para longe | passou | lista de 614 px. De volta: `scrollTop` 1614 → 1814 numa só transição, final `end = 0` (antes: `-200`). Para longe: `scrollTop` ficou em 1269, final `end = -545` |
 
-Nenhuma rolagem animada apareceu em nenhum cenário: na web, uma só transição de `scrollTop` por crescimento; no iOS, um só quadro depois de cada `followEnd`, já no fim.
+Nenhuma rolagem animada apareceu em nenhum cenário: na web, uma só transição de `scrollTop` por crescimento; no Android e no iOS, um só quadro depois de cada `followEnd`, já no fim.
 
 Testes que falham sem a correção:
 - `apps/app/test/scrollRest.test.js` (novo, 9 testes): o redutor, com o embalo do Android, o silêncio do iOS, o dedo parado, o toque, a rolagem feita pelo app, a roda e a tecla;
@@ -74,8 +89,7 @@ Conferido tirando a correção (as fontes de `origin/main`): os quatro arquivos 
 
 ## Não executado
 
-- **Android:** o AVD `varanda-api36` foi apagado de `~/.android/avd` às 11:35 UTC de 2026-12-04, por uma limpeza de disco feita em outra sessão, antes desta medição. Recriá-lo pede a imagem do sistema e um build nativo de debug novo, e isso ficou para quem mantém o projeto decidir. A lógica do Android passa pelos mesmos eventos nativos que o iOS (`onScrollEndDrag` e `onMomentumScrollEnd`), e o Android manda o par de embalo depois de todo arrasto, mas isso não foi conferido num aparelho.
-- Aparelho físico, iPad e PWA instalado.
+- Aparelho físico (Android ou iPhone), iPad e PWA instalado.
 - Linha que cresce de verdade (foto, cartão de link, player): o crescimento foi o espaçador de 200 px.
 
 ## Limites
@@ -83,4 +97,4 @@ Conferido tirando a correção (as fontes de `origin/main`): os quatro arquivos 
 - **Crescimento durante o gesto:** uma linha que cresce com o dedo ainda na tela ou durante o embalo não é seguida. A lista só volta a seguir depois do `rest`.
 - **Re-preso dentro da folga:** um `rest` a até 48 px do fim prende de novo sem rolar. A vista só encosta no fim no próximo crescimento (iOS, arrasto parado a 36 px).
 - **Toque no fim, na web:** um toque sem arrasto ainda solta a lista, como antes desta mudança. O `rest` não conta um gesto que não moveu a lista, então o toque não a prende de novo.
-- **Simulador iOS:** o `touch_path` solta com velocidade, a não ser que o dedo fique parado antes de soltar. Os dois caminhos foram medidos (embalo e silêncio), mas com gestos sintéticos.
+- **Gestos sintéticos:** no simulador iOS, o `touch_path` solta com velocidade, a não ser que o dedo fique parado antes de soltar; os dois caminhos foram medidos (embalo e silêncio). No emulador Android, o arrasto parado do `adb` ainda corre um pouco depois de soltar, então um arrasto que solta sem nenhum embalo não foi medido lá.
