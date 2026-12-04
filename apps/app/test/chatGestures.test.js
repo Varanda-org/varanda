@@ -223,7 +223,6 @@ test('chat scrolling keeps arrivals away and hides the jump button at the end', 
     const follow = runInNewContext(src.slice(followStart, src.indexOf('  const releaseEnd =', followStart)) + '\nfollowEnd', {
       ...env,
       listRef: { current: { scrollToEnd: () => follows++ } },
-      opened: { current: true },
       settleTimer: { current: null },
       clearTimeout () {},
       setTimeout: () => 1
@@ -277,7 +276,6 @@ test('an estimate scroll that clamps at the end during the landing does not let 
     const follow = () => runInNewContext(src.slice(followStart, src.indexOf('  const releaseEnd =', followStart)) + '\nfollowEnd', {
       ...env,
       listRef: { current: { scrollToEnd: () => follows++ } },
-      opened: { current: true },
       settleTimer: { current: null },
       clearTimeout () {},
       setTimeout: () => 1
@@ -481,6 +479,7 @@ function mountKeyboardScroll (file) {
     atBottom: { current: true },
     away: { current: false },
     keyboardTimers: { current: [] },
+    scrollFrame: { current: {} },
     userScrolled: { current: false },
     olderState: { current: null },
     openRun: { current: null },
@@ -663,6 +662,7 @@ test('quote jumps settle once, preserve the pin on failure and cancel on navigat
       ...env,
       clearKeyboardTimers () {},
       keyboardTimers: { current: [] },
+      scrollFrame: { current: {} },
       peer: 'peer',
       pageKey: null,
       ownKey: 'me',
@@ -746,7 +746,6 @@ test('new own DM returns to the end while incoming messages preserve the reading
       gestureRows: [{ key: 'new', mine }],
       useEffect: (fn) => fn(),
       useCallback: (fn) => fn,
-      opened: { current: true },
       away: { current: true },
       endPin: { current: { pinned: false, newest: 'old' } },
       jumpTimer: { current: 1 },
@@ -787,7 +786,6 @@ test('DM open lands on the first unread: the first newest run skips followEnd on
       gestureRows: [{ key: 'new', mine: false }],
       useEffect: (fn) => fn(),
       useCallback: (fn) => fn,
-      opened: { current: false },
       away: { current: false },
       endPin: { current: { pinned: true, newest: '' } },
       jumpTimer: { current: null },
@@ -1188,7 +1186,7 @@ test('the chats keep the visible row in place only after the landing, so the old
     t.ok(settle.includes('setPlaced(true)'), file + ': the landing turns it on')
   }
   const list = source('ui/RefreshableList.js')
-  t.ok(list.includes('maintainVisibleContentPosition={keepVisiblePosition ? KEEP_VISIBLE : undefined}'), 'off means no maintainVisibleContentPosition at all')
+  t.ok(list.includes('maintainVisibleContentPosition={keepVisiblePosition ? (keepRowOnly ? KEEP_ROW : KEEP_VISIBLE) : undefined}'), 'off means no maintainVisibleContentPosition at all')
 })
 
 test('the end counts as shown only when the cursor reached the newest row', async (t) => {
@@ -1464,4 +1462,232 @@ test('the group list stays under a sibling cover until the unread row is placed'
   t.is(empty.trim(), 'ListEmptyComponent={GroupListEmpty}', 'the cover is not the empty slot')
   t.absent(empty.includes('curtain'))
   t.absent(empty.includes('covered'))
+})
+
+function followSource (src) {
+  const start = src.indexOf('  const followEnd =')
+  const end = src.indexOf('  const releaseEnd =', start)
+  return start > 0 && end > start ? src.slice(start, end) : ''
+}
+
+function contentSizeSource (src) {
+  const named = src.indexOf('chatContentSize: (width, height) => {')
+  if (named > 0) {
+    const end = src.indexOf('\n    }', named)
+    return src.slice(named, end + '\n    }'.length).replace('chatContentSize:', 'const chatContentSize =') + '\nchatContentSize'
+  }
+  const marker = 'onContentSizeChange={(width, height) => {'
+  const start = src.indexOf(marker)
+  const close = src.indexOf('\n              }}', start)
+  if (start < 0 || close < 0) return ''
+  const arrow = src.slice(src.indexOf('(width, height) => {', start), close + '\n              }'.length)
+  return 'const chatContentSize = ' + arrow + '\nchatContentSize'
+}
+
+function queuedScrolls () {
+  const calls = []
+  const settles = []
+  return {
+    calls,
+    settleTimer: { current: null },
+    listRef: { current: { scrollToEnd: (opts) => calls.push(opts) } },
+    clearTimeout (id) {
+      if (id !== null && id !== undefined) settles[id - 1] = null
+    },
+    setTimeout (fn) {
+      settles.push(fn)
+      return settles.length
+    },
+    flush () {
+      const before = calls.length
+      for (const fn of settles) if (typeof fn === 'function') fn()
+      return calls.length > before
+    }
+  }
+}
+
+// An own send used to scroll animated, then unanimated 50 ms later. On Android
+// the unanimated scroll does not cancel the running animator, so the view jumped.
+test('an own send follows the laid-out end without animation, then again after the row mounts', async (t) => {
+  const { pinToEnd } = await import('../src/dm-screen.js')
+  for (const file of ['Mensagem', 'Grupo']) {
+    const src = source('screens/' + file + '.js')
+    const scroll = queuedScrolls()
+    const env = {
+      useCallback: (fn) => fn,
+      useEffect: (fn) => fn(),
+      pinToEnd,
+      away: { current: false },
+      endPin: { current: { pinned: true, newest: file === 'Mensagem' ? 'old' : null, lastY: null } },
+      jumpTimer: { current: null },
+      settleTimer: scroll.settleTimer,
+      openRun: { current: { started: true, watch: false } },
+      planRef: { current: { kind: 'end' } },
+      listRef: scroll.listRef,
+      clearTimeout: scroll.clearTimeout,
+      setTimeout: scroll.setTimeout,
+      setShowJump () {},
+      loaded: true,
+      newest: 'new',
+      gestureRows: [{ key: 'new', mine: true }],
+      releaseEnd () {},
+      settleOpen () {},
+      lastId: 'w:9'
+    }
+    const followSrc = followSource(src)
+    t.ok(followSrc.includes('settleTimer.current = setTimeout('), file + ': the settle timer stays')
+    if (file === 'Mensagem') {
+      const start = src.indexOf('  useEffect(() => {\n    if (!loaded || newest')
+      const end = src.indexOf('\n\n', start)
+      t.ok(start > 0 && end > start)
+      runInNewContext(followSrc + src.slice(start, end), env)
+    } else {
+      const scrollStart = src.indexOf('  const scrollToEnd = () => {\n    clearTimeout(jumpTimer.current)\n')
+      const scrollEnd = src.indexOf('\n  // Moves the read cursor over the rows on screen', scrollStart)
+      const lastStart = src.indexOf('  useEffect(() => {\n    if (lastId === null) return')
+      const lastEnd = src.indexOf('\n\n', lastStart)
+      t.ok(scrollStart > 0 && scrollEnd > scrollStart && lastStart > 0 && lastEnd > lastStart)
+      runInNewContext(followSrc + src.slice(scrollStart, scrollEnd) + '\nscrollToEnd()\n' + src.slice(lastStart, lastEnd), env)
+    }
+    const settled = scroll.flush()
+    t.ok(settled, file + ': the settle timer scrolls again')
+    t.ok(scroll.calls.length >= 2, file + ': the first scroll and the settle both run')
+    for (const opts of scroll.calls) t.is(opts && opts.animated, false, file + ': scrollToEnd is unanimated')
+  }
+})
+
+// A short growth still counts as the end (within the slop), and it still follows.
+test('content growth while pinned follows the end without animation, including 30 px at the end', async (t) => {
+  const { atEnd } = await import('../src/readPosition.js')
+  for (const file of ['Mensagem', 'Grupo']) {
+    const src = source('screens/' + file + '.js')
+    t.ok(/scrollFrame\.current\.known = height\n\s+scrollFrame\.current\.contentHeight = height\n\s+watchLanding\(\)/.test(src), file + ': the known height is recorded above the frame height')
+    const previous = { y: 1352, contentHeight: 2000, layoutHeight: 648 }
+    t.ok(atEnd(previous), file + ': the frame before a 30 px growth is the end')
+    const scroll = queuedScrolls()
+    const frame = { current: { ...previous } }
+    const env = {
+      useCallback: (fn) => fn,
+      away: { current: false },
+      endPin: { current: { pinned: true, newest: 'old', lastY: previous.y } },
+      settleTimer: scroll.settleTimer,
+      listRef: scroll.listRef,
+      clearTimeout: scroll.clearTimeout,
+      setTimeout: scroll.setTimeout,
+      scrollFrame: frame,
+      openHeading: () => false,
+      watchLanding () {},
+      placeOpenRow () {}
+    }
+    const body = followSource(src) + '\n' + contentSizeSource(src)
+    t.ok(body.includes('chatContentSize'), file + ': the content-size handler is sliced')
+    const onContentSize = runInNewContext(body, env)
+    onContentSize(0, previous.contentHeight + 30)
+    t.is(frame.current.known, 2030, file + ': the laid-out height is the one the next frame is judged against')
+    t.is(frame.current.contentHeight, 2030)
+    t.ok(scroll.flush(), file + ': the settle scrolls again')
+    t.ok(scroll.calls.length >= 2)
+    for (const opts of scroll.calls) t.is(opts && opts.animated, false, file + ': growth follows without animation')
+  }
+})
+
+// After an older page, a native frame can still report the old content height.
+// known is the height onContentSizeChange already reported (4283 here).
+test('a stale content height after an older page does not read as the end', async (t) => {
+  const { atEnd, awayAfterFrame } = await import('../src/readPosition.js')
+  const { pinToEnd } = await import('../src/dm-screen.js')
+  const { olderInitial, olderStep } = await import('../src/olderTrigger.js')
+  const stale = { y: 1472, contentHeight: 2120, layoutHeight: 648 }
+  const landed = { y: 3635, contentHeight: 4283, layoutHeight: 648 }
+  t.ok(atEnd(stale), 'without the known height the stale frame is the end')
+  t.absent(atEnd({ ...stale, known: 4283 }), 'the known height keeps that frame away from the end')
+  t.ok(atEnd({ ...landed, known: 4283 }), 'the real end is the end')
+  for (const file of ['Mensagem', 'Grupo']) {
+    const src = source('screens/' + file + '.js')
+    t.ok(src.includes('known: scrollFrame.current.known'), file + ': trackBottom judges the end against the laid-out height')
+    const start = src.indexOf('  const trackBottom =')
+    let shown = null
+    const env = {
+      useCallback: (fn) => fn,
+      pinToEnd,
+      atEnd,
+      awayAfterFrame,
+      openHeading: () => false,
+      olderStep,
+      olderState: { current: olderInitial() },
+      userScrolled: { current: false },
+      olderLive: { current: { hasNext: false, loading: false, failed: false, loadOlder: null } },
+      scrollFrame: { current: { known: 4283 } },
+      setShowJump: (value) => { shown = value },
+      endPin: { current: { pinned: false, newest: 'z', lastY: null } },
+      lastY: { current: null },
+      atBottom: { current: false },
+      away: { current: true },
+      openRun: { current: { watch: true } }
+    }
+    const track = runInNewContext(src.slice(start, src.indexOf('  useEffect(', start)) + '\ntrackBottom', env)
+    track(stale)
+    t.ok(env.away.current, file + ': the stale frame stays away')
+    t.ok(shown, file + ': and keeps the jump button')
+    t.is(env.scrollFrame.current.known, 4283, file + ': the frame keeps the laid-out height')
+    track(landed)
+    t.absent(env.away.current, file + ': the real end clears away')
+    t.absent(shown, file + ': and hides the jump button')
+    const resetStart = src.indexOf('  useEffect(', src.indexOf('  const jumpTimer ='))
+    const resetEnd = src.indexOf('\n', src.indexOf('\n  }, [', resetStart) + 1)
+    const held = { current: { known: 5000 } }
+    runInNewContext(src.slice(resetStart, resetEnd), {
+      clearKeyboardTimers () {},
+      keyboardTimers: { current: [] },
+      away: { current: true },
+      userScrolled: { current: true },
+      olderState: { current: null },
+      olderInitial: () => ({ fresh: true }),
+      setShowJump () {},
+      setFlashKey () {},
+      setQuoteToast () {},
+      openRun: { current: null },
+      cursorRef: { current: null },
+      viewableRef: { current: [] },
+      setPlaced () {},
+      setOpenFailed () {},
+      setCursor () {},
+      shownBeforePlanRef: { current: false },
+      curtainLatchRef: { current: false },
+      openStartRef: { current: 0 },
+      setCurtainTick () {},
+      OPEN_CURTAIN_MS: 2500,
+      Date: { now: () => 0 },
+      setTimeout: () => 1,
+      clearTimeout () {},
+      openTimer: { current: null },
+      quoteTimer: { current: null },
+      jumpTimer: { current: null },
+      peer: 'peer',
+      pageKey: null,
+      ownKey: 'me',
+      group: 'group',
+      asPage: { key: null },
+      scrollFrame: held,
+      useEffect: (fn) => fn()
+    })
+    t.is(held.current.known, undefined, file + ': a new conversation drops the previous height')
+  }
+})
+
+test('chats pass keepRowOnly on the line after keepVisiblePosition', (t) => {
+  for (const file of ['Mensagem', 'Grupo']) {
+    const src = source('screens/' + file + '.js')
+    const at = src.indexOf('keepVisiblePosition={placed}\n')
+    t.ok(at >= 0, file + ': the list keeps its position only once placed')
+    const next = src.slice(at + 'keepVisiblePosition={placed}\n'.length)
+    t.ok(/^[ ]+keepRowOnly\n/.test(next), file + ': keepRowOnly is the next line')
+  }
+  t.absent(source('screens/ARua.js').includes('keepRowOnly'), 'A Rua keeps the 24 px autoscroll to the top')
+})
+
+test('neither chat animates a scroll to the end', (t) => {
+  for (const file of ['Mensagem', 'Grupo']) {
+    t.absent(source('screens/' + file + '.js').includes('scrollToEnd({ animated: true })'), file + ' never animates scrollToEnd')
+  }
 })

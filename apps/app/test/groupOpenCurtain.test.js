@@ -181,6 +181,7 @@ test('a new open drops the previous list and the scope effect keeps this render\
     runInNewContext(effect, {
       clearKeyboardTimers () {},
       keyboardTimers: { current: [] },
+      scrollFrame: { current: {} },
       away: { current: true },
       userScrolled: { current: true },
       olderState: { current: null },

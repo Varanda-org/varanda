@@ -884,7 +884,6 @@ function MensagemThread ({ peer, initial, oldPage, isTop = true, onBack, onOpenM
     setOfferOpen(false)
     // A new conversation opens at its end again, like the first open.
     endPin.current = { pinned: true, newest: '', lastY: null }
-    opened.current = false
     attachments.clear()
   }, [pageKey, cancelSave])
 
@@ -955,9 +954,6 @@ function MensagemThread ({ peer, initial, oldPage, isTop = true, onBack, onOpenM
   // The newest line sits at the bottom: show it on open and when a newer one
   // arrives; an older page loaded above leaves the position alone (loading it
   // releases the pin).
-  // `opened` turns true once a newer line arrives after the first one shown:
-  // the open itself, with its later batches, jumps without animation.
-  const opened = useRef(false)
   // All or nothing, at every render (shownRaw).
   const seedShown = blocks.loadState === 'ok' && !blocks.has(peer)
   const gestureRows = useMemo(() => threadRows(shownRaw(raw, loaded, seedShown)), [raw, loaded, seedShown])
@@ -1018,6 +1014,8 @@ function MensagemThread ({ peer, initial, oldPage, isTop = true, onBack, onOpenM
   useEffect(() => {
     clearKeyboardTimers(keyboardTimers)
     away.current = false
+    // A new conversation does not inherit the previous content height.
+    scrollFrame.current.known = undefined
     userScrolled.current = false
     olderState.current = olderInitial()
     setShowJump(false)
@@ -1058,9 +1056,11 @@ function MensagemThread ({ peer, initial, oldPage, isTop = true, onBack, onOpenM
   }, [curtainScope, ready])
 
   const endPin = useRef({ pinned: true, newest: '', lastY: null })
-  // On the web the content size can change before FlatList measured the new
-  // row, so the first scroll uses an estimate and stops short: one more,
-  // unanimated, once layout settled.
+  // Both scrolls are unanimated and go to the laid-out end (RefreshableList).
+  // The second catches a row mounted after the first scroll ran: Android runs
+  // a view command before the pending mount. An animated scroll is never used
+  // here, because on Android an unanimated scroll does not cancel it and the
+  // two fight (the jump on send).
   const settleTimer = useRef(null)
   useEffect(() => () => clearTimeout(settleTimer.current), [])
   const followEnd = useCallback(() => {
@@ -1068,7 +1068,7 @@ function MensagemThread ({ peer, initial, oldPage, isTop = true, onBack, onOpenM
     if (!endPin.current.pinned) return
     const list = listRef.current
     if (!list || typeof list.scrollToEnd !== 'function') return
-    list.scrollToEnd({ animated: opened.current })
+    list.scrollToEnd({ animated: false })
     clearTimeout(settleTimer.current)
     settleTimer.current = setTimeout(() => {
       if (away.current) return
@@ -1163,7 +1163,6 @@ function MensagemThread ({ peer, initial, oldPage, isTop = true, onBack, onOpenM
   }, [settleOpen])
   useEffect(() => {
     if (!loaded || newest === '' || newest === endPin.current.newest) return
-    opened.current = endPin.current.newest !== ''
     if (gestureRows.some((row) => row.key === newest && row.mine)) {
       clearTimeout(jumpTimer.current)
       // An own send ends a landing still on its way: the end follows it.
@@ -1278,7 +1277,7 @@ function MensagemThread ({ peer, initial, oldPage, isTop = true, onBack, onOpenM
     setShowJump(away.current)
   }, [])
   const trackBottom = useCallback(({ y, contentHeight, layoutHeight }) => {
-    scrollFrame.current = { y, contentHeight, layoutHeight }
+    scrollFrame.current = { y, contentHeight, layoutHeight, known: scrollFrame.current.known }
     openRun.current.watch = false
     // A frame only updates the pin. Following the end happens on content
     // growth (onContentSizeChange): calling scrollToEnd from every frame of an
@@ -1288,7 +1287,8 @@ function MensagemThread ({ peer, initial, oldPage, isTop = true, onBack, onOpenM
     const older = olderStep(olderState.current, { y, userScrolled: userScrolled.current, hasNext: live.hasNext, loading: live.loading, failed: live.failed })
     olderState.current = older.state
     if (older.load && typeof live.loadOlder === 'function') live.loadOlder()
-    const bottom = atEnd({ y, contentHeight, layoutHeight })
+    // Right after an older page lands, a native frame can still carry the old content height and read as the end.
+    const bottom = atEnd({ y, contentHeight, layoutHeight, known: scrollFrame.current.known })
     const resized = lastY.current !== null && y === lastY.current
     lastY.current = y
     if (!resized || bottom) atBottom.current = bottom
@@ -1303,7 +1303,7 @@ function MensagemThread ({ peer, initial, oldPage, isTop = true, onBack, onOpenM
       const toEnd = () => {
         if (away.current) return
         const list = listRef.current
-        if (list && typeof list.scrollToEnd === 'function') list.scrollToEnd({ animated: true })
+        if (list && typeof list.scrollToEnd === 'function') list.scrollToEnd({ animated: false })
       }
       // Twice: on Android the keyboard padding turns on with a re-render
       // (src/ui/keyboardAvoid.js), so the list shrinks after this event and
@@ -2215,12 +2215,14 @@ function MensagemThread ({ peer, initial, oldPage, isTop = true, onBack, onOpenM
               // open walk prepends its older page to a list still shorter than
               // its view, which never scrolls: it stayed at the first 8 rows.
               keepVisiblePosition={placed}
+              keepRowOnly
               onScrollFrame={trackBottom}
               onLayout={(e) => {
                 scrollFrame.current.layoutHeight = e.nativeEvent.layout.height
                 watchLanding()
               }}
               onContentSizeChange={(width, height) => {
+                scrollFrame.current.known = height
                 scrollFrame.current.contentHeight = height
                 watchLanding()
                 // While the open heads for an unread row, growth places that row
