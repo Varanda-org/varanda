@@ -289,6 +289,11 @@ export function pinToEnd (state, event) {
     const atEnd = measured && event.y + event.layoutHeight >= event.contentHeight - 48
     if (state.lastY !== null && event.y < state.lastY - 48 && event.opening !== true && !atEnd) next.pinned = false
     next.lastY = event.y
+  } else if (event.kind === 'rest') {
+    // The drag released the pin when it began. One that comes to rest at the
+    // end (`end`, readPosition atEnd) pins it again, so a row that grows
+    // later still shows in full.
+    if (event.end === true) next.pinned = true
   }
   return next
 }

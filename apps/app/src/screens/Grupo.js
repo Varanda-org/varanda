@@ -1965,6 +1965,13 @@ function GrupoScreen ({ group, onBack, onOpenCommunity, onOpenMember, onMessage,
     away.current = awayAfterFrame({ away: away.current, pinned: endPin.current.pinned, bottom, resized, heading: openHeading() })
     setShowJump(away.current)
   }, [])
+  // The drag's start released the pin. A scroll that comes to rest at the end
+  // pins it again, so a row that grows afterwards (a photo, a link card, a
+  // player) is followed and the view stays at the end.
+  const restEnd = useCallback(() => {
+    if (openHeading()) return
+    endPin.current = pinToEnd(endPin.current, { kind: 'rest', end: atEnd(scrollFrame.current) })
+  }, [])
   useEffect(() => {
     const sub = Keyboard.addListener('keyboardDidShow', () => {
       if (!atBottom.current) return
@@ -2834,6 +2841,7 @@ function GrupoScreen ({ group, onBack, onOpenCommunity, onOpenMember, onMessage,
                     onLayout={chatLayout}
                     onContentSizeChange={chatContentSize}
                     onUserScroll={userScroll}
+                    onScrollRest={restEnd}
                     onScrollToIndexFailed={indexFailed}
                     onViewableItemsChanged={viewable}
                   />
