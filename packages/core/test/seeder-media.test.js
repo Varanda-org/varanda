@@ -1,8 +1,9 @@
 // Media cores at the seeder (packages/core/lib/seeder.js header): a core K
-// is kept only while an admitted diary D declares it (latest MAX_MEDIA_CORES
-// media-core records) AND K's block 0 is a media header naming D. Every
-// stored core is listed in admitted.json (`media`), purged like a diary, and
-// media keys never travel on the admission channel.
+// is kept only while an admitted diary D wants it (its latest MAX_MEDIA_CORES
+// media-core records, plus at most MAX_MEDIA_KEPT older declared cores a
+// live record of D still shows) AND K's block 0 is a media header naming D.
+// Every stored core is listed in admitted.json (`media`), purged like a
+// diary, and media keys never travel on the admission channel.
 const test = require('brittle')
 const fs = require('node:fs')
 const path = require('node:path')
@@ -13,11 +14,11 @@ const { testnet, until, localSwarmOptions } = require('./helpers/net')
 const { tmpDir } = require('./helpers/tmp')
 const { Seeder } = require('../lib/seeder')
 const { createCert, createSeederCert, createModeratorCert, generateAssociationKeyPair } = require('../lib/cert')
-const { createSnapshot } = require('../lib/blocklist')
+const { createSnapshot, createHiddenList } = require('../lib/blocklist')
 const { attachBlocklist } = require('../lib/blocklist-net')
 const { createSwarm, joinAndFlush, topicFor, attachAdmission } = require('../lib/net')
-const { memberCertRecord, postRecord, postThumbsRecord, mediaCoreRecord, MEDIA_BLOCK_BYTES } = require('../lib/records')
-const { mediaHeader } = require('../lib/media')
+const { memberCertRecord, postRecord, postThumbsRecord, profileRecord, deleteRecord, mediaCoreRecord, MEDIA_BLOCK_BYTES, MAX_MEDIA_CORES } = require('../lib/records')
+const { mediaHeader, MAX_MEDIA_BOUND } = require('../lib/media')
 const { openMediaReplica } = require('../lib/store')
 const { coreCharge, STORAGE_BLOCK_OVERHEAD } = require('../lib/storage-budget')
 
@@ -460,6 +461,399 @@ test('a fifth declaration drops the oldest bound core', async (t) => {
   await until(async () => seeder._drops.size === 0 && !(m.mediaKeys[0] in readMedia(dataDir)) && !(await stored(seeder, m.mediaKeys[0])), { name: 'mais antiga purgada' })
   t.alike(seeder.mediaKeys().sort(), m.mediaKeys.slice(1).sort())
   t.alike(Object.keys(readMedia(dataDir)).sort(), m.mediaKeys.slice(1).sort())
+  t.is(events.filter((e) => e.event === 'fatal').length, 0)
+})
+
+// A photo (or link image) of one block, and a profile avatar, in `core`.
+function photoIn (core, start = 1) {
+  return { core, mime: 'image/jpeg', start, blocks: 1, bytes: 1000, sha256: 'ab'.repeat(32), width: 100, height: 100 }
+}
+
+function avatarIn (core) {
+  return { core, mime: 'image/jpeg', start: 1, blocks: 1, bytes: 1000, sha256: 'cd'.repeat(32), width: 512, height: 512 }
+}
+
+function unbound (events, key) {
+  return events.filter((e) => e.event === 'media-rejected' && e.key === key && e.reason === 'unbound').length
+}
+
+function purged (seeder, dataDir, key) {
+  return until(async () => seeder._drops.size === 0 && !seeder._media.has(key) && !(key in readMedia(dataDir)) && !(await stored(seeder, key)), { name: 'purgada ' + key.slice(0, 8) })
+}
+
+// Cores 0-3 declared, then `shows` (records showing core 0), then core 4
+// declared once the first four are bound: core 0 leaves the latest set.
+async function keptSetup (t, shows) {
+  const { bootstrap } = await testnet(t)
+  const assoc = makeAssociation()
+  const { dataDir } = prepareSeederDir(t, assoc)
+  const { seeder, events } = await startSeeder(t, bootstrap, dataDir, { associationKey: assoc.hex })
+  const m = await member(t, bootstrap, assoc, {
+    cores: 5,
+    blocks: 1,
+    declare: (diary, keys) => [...keys.slice(0, 4).map((key) => mediaCoreRecord({ key })), ...shows(keys[0])]
+  })
+  await admit(m, assoc)
+  for (const K of m.mediaKeys.slice(0, 4)) await mediaAdmitted(events, K)
+  await scanned(seeder, m)
+  await m.diary.append(mediaCoreRecord({ key: m.mediaKeys[4] }))
+  await mediaAdmitted(events, m.mediaKeys[4])
+  await scanned(seeder, m)
+  return { bootstrap, assoc, dataDir, seeder, events, m, K0: m.mediaKeys[0] }
+}
+
+async function readsK0 (t, seeder, m, K0, label) {
+  await until(() => seeder._mediaServed.get(K0)?.core.contiguousLength === 2, { name: 'mídia K0 baixada' })
+  await until(() => seeder._mediaServed.get(K0)?.headerOk === true, { name: 'cabeçalho K0 conferido' })
+  const read = await seeder.mediaRead(m.key, K0, 1, 1)
+  t.ok(read !== null, label)
+  if (read !== null) t.is((await collect(read.blocks)).length, 1)
+}
+
+test('a core out of the latest set stays bound while a live post shows it, and goes once the post is deleted', async (t) => {
+  t.timeout(120000)
+  const { dataDir, seeder, events, m, K0 } = await keptSetup(t, (K) => [postRecord({ text: 'foto', media: [photoIn(K)] })])
+  const entry = seeder._served.get(m.key)
+  t.alike(entry.kept, [{ key: K0, seq: 2 }], 'kept: shown by a live post')
+  t.alike(seeder.mediaKeys().sort(), [...m.mediaKeys].sort(), 'all five stay bound')
+  t.alike(Object.keys(readMedia(dataDir)).sort(), [...m.mediaKeys].sort(), 'all five listed')
+  t.alike(readMedia(dataDir)[K0], { diary: m.key, seq: 2 })
+  await readsK0(t, seeder, m, K0, 'the item in the kept core is served')
+  t.is(unbound(events, K0), 0, 'no unbound for K0')
+
+  // The writer deletes the post (seq 6), listing its range: nothing shows K0.
+  await m.diary.append(deleteRecord({ seq: 6, media: [{ core: K0, start: 1, blocks: 1 }] }))
+  await mediaRejected(events, K0, 'unbound')
+  await purged(seeder, dataDir, K0)
+  t.alike(seeder.mediaKeys().sort(), m.mediaKeys.slice(1).sort())
+  t.alike(Object.keys(readMedia(dataDir)).sort(), m.mediaKeys.slice(1).sort())
+  t.is(events.filter((e) => e.event === 'fatal').length, 0)
+})
+
+test('a core out of the latest set stays bound while the profile avatar shows it', async (t) => {
+  t.timeout(120000)
+  const { dataDir, seeder, events, m, K0 } = await keptSetup(t, (K) => [profileRecord({ name: 'Ana', avatar: avatarIn(K) })])
+  const entry = seeder._served.get(m.key)
+  t.alike(entry.kept, [{ key: K0, seq: 2 }], 'kept: the avatar shows it')
+  t.is(entry.avatarCore, K0)
+  t.alike(seeder.mediaKeys().sort(), [...m.mediaKeys].sort(), 'all five stay bound')
+  t.alike(Object.keys(readMedia(dataDir)).sort(), [...m.mediaKeys].sort())
+  await readsK0(t, seeder, m, K0, 'the avatar is served')
+  t.is(unbound(events, K0), 0, 'no unbound for the avatar core')
+  t.is(events.filter((e) => e.event === 'fatal').length, 0)
+})
+
+// Cores 0-7 declared, then `shows(keys)`; once all eight are bound core 8 is
+// declared: four latest plus four kept, the next older one goes.
+async function capSetup (t, shows) {
+  const { bootstrap } = await testnet(t)
+  const assoc = makeAssociation()
+  const { dataDir } = prepareSeederDir(t, assoc)
+  const { seeder, events } = await startSeeder(t, bootstrap, dataDir, { associationKey: assoc.hex })
+  const m = await member(t, bootstrap, assoc, {
+    cores: 9,
+    blocks: 1,
+    declare: (diary, keys) => [...keys.slice(0, 8).map((key) => mediaCoreRecord({ key })), ...shows(keys)]
+  })
+  await admit(m, assoc)
+  await until(() => seeder.mediaKeys().length === 8, { name: 'oito núcleos', timeoutMs: 60000 })
+  await scanned(seeder, m)
+  t.alike(seeder.mediaKeys().sort(), m.mediaKeys.slice(0, 8).sort(), 'eight bound before the ninth declaration')
+  await m.diary.append(mediaCoreRecord({ key: m.mediaKeys[8] }))
+  await mediaAdmitted(events, m.mediaKeys[8])
+  await scanned(seeder, m)
+  return { assoc, dataDir, seeder, events, m }
+}
+
+test('at most four older cores are kept: the oldest shown one goes once a ninth core is declared', async (t) => {
+  t.timeout(150000)
+  const { dataDir, seeder, events, m } = await capSetup(t, (keys) => keys.slice(0, 5).map((K) => postRecord({ text: 'foto', media: [photoIn(K)] })))
+  const K = m.mediaKeys
+  await mediaRejected(events, K[0], 'unbound')
+  await purged(seeder, dataDir, K[0])
+  const entry = seeder._served.get(m.key)
+  t.alike(entry.kept.map((c) => c.key), [K[4], K[3], K[2], K[1]], 'the newest four shown cores are kept')
+  t.alike(seeder.mediaKeys().sort(), K.slice(1).sort(), 'exactly eight bound')
+  t.alike(Object.keys(readMedia(dataDir)).sort(), K.slice(1).sort())
+  for (const k of K.slice(1)) t.is(unbound(events, k), 0)
+  t.is(events.filter((e) => e.event === 'fatal').length, 0)
+})
+
+test('the avatar core is kept first, ahead of newer cores only posts show', async (t) => {
+  t.timeout(150000)
+  const { dataDir, seeder, events, m } = await capSetup(t, (keys) => [
+    profileRecord({ name: 'Ana', avatar: avatarIn(keys[0]) }),
+    ...keys.slice(1, 6).map((K) => postRecord({ text: 'foto', media: [photoIn(K)] }))
+  ])
+  const K = m.mediaKeys
+  await mediaRejected(events, K[1], 'unbound')
+  await purged(seeder, dataDir, K[1])
+  const entry = seeder._served.get(m.key)
+  t.alike(entry.kept.map((c) => c.key), [K[0], K[4], K[3], K[2]], 'avatar first, then the newest shown cores')
+  const bound = [K[0], K[2], K[3], K[4], K[5], K[6], K[7], K[8]]
+  t.alike(seeder.mediaKeys().sort(), bound.sort(), 'the four latest, the avatar core and the three newest post cores')
+  t.alike(Object.keys(readMedia(dataDir)).sort(), bound.sort())
+  t.is(unbound(events, K[0]), 0, 'the avatar core never goes')
+  t.is(events.filter((e) => e.event === 'fatal').length, 0)
+})
+
+test('a deleted newest profile hands the avatar rank back to the surviving version', async (t) => {
+  t.timeout(150000)
+  // Seqs from 10: profile v1 (avatar in core 0), profile v2 (avatar in core
+  // 1), posts showing cores 1-5, then a delete of v2 (seq 11). Five older
+  // cores stay shown once the ninth is declared, so only the rank decides.
+  const { dataDir, seeder, events, m } = await capSetup(t, (keys) => [
+    profileRecord({ name: 'Ana', avatar: avatarIn(keys[0]) }),
+    profileRecord({ name: 'Ana', avatar: avatarIn(keys[1]) }),
+    ...keys.slice(1, 6).map((K) => postRecord({ text: 'foto', media: [photoIn(K)] })),
+    deleteRecord({ seq: 11, media: [{ core: keys[1], start: 1, blocks: 1 }] })
+  ])
+  const K = m.mediaKeys
+  const entry = seeder._served.get(m.key)
+  t.is(entry.avatarCore, K[0], 'the surviving profile names the avatar core')
+  t.alike(entry.avatars, [{ seq: 10, core: K[0] }], 'the deleted version is forgotten')
+  await mediaRejected(events, K[1], 'unbound')
+  await purged(seeder, dataDir, K[1])
+  t.alike(entry.kept.map((c) => c.key), [K[0], K[4], K[3], K[2]], 'the surviving avatar first')
+  t.ok(seeder._media.has(K[0]), 'the surviving avatar core stays bound')
+  t.is(unbound(events, K[0]), 0, 'the surviving avatar core never goes')
+  t.is(events.filter((e) => e.event === 'fatal').length, 0)
+})
+
+test('a hidden post adopted at runtime re-decides the kept cores with no diary growth', async (t) => {
+  t.timeout(150000)
+  // Posts showing cores 0-4 from seq 10: once the ninth core is declared
+  // core 0 is the fifth shown older core and goes; the post at seq 14 is the
+  // only one showing core 4.
+  const { assoc, dataDir, seeder, events, m } = await capSetup(t, (keys) => keys.slice(0, 5).map((K) => postRecord({ text: 'foto', media: [photoIn(K)] })))
+  const K = m.mediaKeys
+  await mediaRejected(events, K[0], 'unbound')
+  await purged(seeder, dataDir, K[0])
+  const entry = seeder._served.get(m.key)
+  t.alike(entry.kept.map((c) => c.key), [K[4], K[3], K[2], K[1]], 'core 0 left out before the hide')
+  const length = m.diary.length
+  const admitted = events.filter((e) => e.event === 'media-admitted' && e.key === K[0]).length
+
+  const modKp = signingKeyPair()
+  const mod = { kp: modKp, cert: createModeratorCert({ moderator: hex(modKp.publicKey), date: '2026-06-01T00:00:00.000Z' }, assoc.kp) }
+  const result = await seeder._offerHiddenList(createHiddenList({ seq: 1, hiddenPosts: [{ author: m.key, seq: 14 }] }, mod.kp, mod.cert), null)
+  t.ok(result.adopted, 'the list is adopted at runtime')
+  await until(() => unbound(events, K[4]) === 1, { name: 'núcleo 4 solto', timeoutMs: 20000 })
+  await purged(seeder, dataDir, K[4])
+  await until(() => events.filter((e) => e.event === 'media-admitted' && e.key === K[0]).length > admitted, { name: 'núcleo 0 de volta', timeoutMs: 30000 })
+  t.alike(entry.kept.map((c) => c.key), [K[3], K[2], K[1], K[0]], 'core 0 takes the freed kept slot')
+  t.ok(seeder._media.has(K[0]), 'core 0 bound again')
+  t.is(m.diary.length, length, 'no append to the diary')
+  t.is(events.filter((e) => e.event === 'fatal').length, 0)
+})
+
+test('restart: a kept core is served at start and stays after the background scan, with no re-admission', async (t) => {
+  t.timeout(150000)
+  const { bootstrap, assoc, dataDir, seeder, m, K0 } = await keptSetup(t, (K) => [postRecord({ text: 'foto', media: [photoIn(K)] })])
+  for (const K of m.mediaKeys) await until(() => seeder._mediaServed.get(K)?.core.contiguousLength === 2, { name: 'mídia baixada' })
+  const length = m.diary.length
+  await seeder.close()
+  await m.swarm.destroy()
+  await m.store.close()
+
+  let servedAtStart = null
+  const second = newSeeder(t, bootstrap, dataDir, { associationKey: assoc.hex })
+  const startPasses = second.seeder._startPasses.bind(second.seeder)
+  second.seeder._startPasses = () => {
+    servedAtStart = second.seeder._mediaServed.has(K0) && second.seeder._served.get(m.key).scanned === 1
+    startPasses()
+  }
+  second.ready = await second.seeder.start()
+  t.is(servedAtStart, true, 'the kept core is served before any block of D was scanned')
+  const entry = second.seeder._served.get(m.key)
+  await until(() => entry.scanned === length && entry.kept !== null, { name: 'varredura de fundo' })
+  t.alike(entry.kept, [{ key: K0, seq: 2 }])
+  t.alike(second.seeder.mediaKeys().sort(), [...m.mediaKeys].sort(), 'all five still bound')
+  await readsK0(t, second.seeder, m, K0, 'the kept core is readable after the scan')
+  t.is(second.events.filter((e) => e.event === 'media-admitted' || e.event === 'media-rejected').length, 0, 'no drop, no re-admission')
+  t.is(second.events.filter((e) => e.event === 'fatal').length, 0)
+})
+
+test('an undecided diary holds its bound older cores; a decided one with nothing kept drops them', async (t) => {
+  t.timeout(120000)
+  const { dataDir, seeder, events, m, K0 } = await keptSetup(t, (K) => [postRecord({ text: 'foto', media: [photoIn(K)] })])
+  const entry = seeder._served.get(m.key)
+  t.alike(entry.kept, [{ key: K0, seq: 2 }])
+
+  entry.kept = null
+  t.ok(seeder._mediaStillWanted(m.key, entry, K0), 'undecided: a bound older core is still wanted')
+  seeder._reconcileMedia(m.key, entry)
+  t.ok(seeder._media.has(K0) && !seeder._mediaDropping.has(K0), 'undecided: held')
+  t.is(unbound(events, K0), 0)
+
+  entry.kept = []
+  t.absent(seeder._mediaStillWanted(m.key, entry, K0), 'decided with nothing kept: not wanted')
+  seeder._reconcileMedia(m.key, entry)
+  await mediaRejected(events, K0, 'unbound')
+  await purged(seeder, dataDir, K0)
+  t.alike(seeder.mediaKeys().sort(), m.mediaKeys.slice(1).sort())
+  t.is(events.filter((e) => e.event === 'fatal').length, 0)
+})
+
+test('a core pushed out of the latest set while a hole hides the post showing it is held, and kept once the post is read', async (t) => {
+  t.timeout(150000)
+  const { bootstrap } = await testnet(t)
+  const assoc = makeAssociation()
+  const { dataDir } = prepareSeederDir(t, assoc)
+  const { seeder, events } = await startSeeder(t, bootstrap, dataDir, { associationKey: assoc.hex })
+  const m = await member(t, bootstrap, assoc, {
+    cores: 5,
+    blocks: 1,
+    declare: (diary, keys) => keys.slice(0, 4).map((key) => mediaCoreRecord({ key }))
+  })
+  const K0 = m.mediaKeys[0]
+  await admit(m, assoc)
+  for (const K of m.mediaKeys.slice(0, 4)) await mediaAdmitted(events, K)
+  await scanned(seeder, m)
+
+  // An unknown hole (no tombstone names it) between the fifth declaration
+  // and the post that shows K0.
+  const entry = seeder._served.get(m.key)
+  const core = entry.core
+  const gap = core.length + 1
+  const has = core.has.bind(core)
+  const get = core.get.bind(core)
+  let hidden = true
+  core.has = async (i) => (hidden && i === gap) ? false : has(i)
+  core.get = async (i, opts) => (hidden && i === gap) ? null : get(i, opts)
+  await m.diary.append([
+    mediaCoreRecord({ key: m.mediaKeys[4] }),
+    postRecord({ text: 'lacuna' }),
+    postRecord({ text: 'foto', media: [photoIn(K0)] })
+  ])
+  await until(() => core.length === gap + 2, { name: 'comprimento assinado' })
+  await mediaAdmitted(events, m.mediaKeys[4])
+  await until(() => entry.scanned === gap && !entry.scanQueued && seeder._inflight.size === 0 && seeder._mediaReserved.size === 0, { name: 'varredura parada na lacuna' })
+  t.ok(entry.latest.every((b) => b.key !== K0), 'K0 is out of the latest set')
+  t.is(entry.kept, null, 'undecided behind the hole')
+  t.is(unbound(events, K0), 0, 'no unbound while the hole hides the post')
+  t.ok(seeder._media.has(K0), 'K0 held')
+
+  hidden = false
+  seeder._onGrow(m.key, entry, core.length)
+  await scanned(seeder, m)
+  t.alike(entry.kept, [{ key: K0, seq: 2 }], 'kept once the post is read')
+  t.alike(seeder.mediaKeys().sort(), [...m.mediaKeys].sort(), 'all five bound')
+  t.alike(Object.keys(readMedia(dataDir)).sort(), [...m.mediaKeys].sort())
+  t.is(unbound(events, K0), 0)
+  t.is(events.filter((e) => e.event === 'fatal').length, 0)
+})
+
+test('an irregular diary that keeps declaring cores refused by their header keeps a bounded refused memo', async (t) => {
+  t.timeout(180000)
+  const { bootstrap } = await testnet(t)
+  const assoc = makeAssociation()
+  const { dataDir } = prepareSeederDir(t, assoc)
+  const { seeder, events } = await startSeeder(t, bootstrap, dataDir, { associationKey: assoc.hex })
+  const count = MAX_MEDIA_BOUND + 2
+  // A post showing a core it never declared makes the diary irregular for
+  // good; every core's block 0 names another diary.
+  const m = await member(t, bootstrap, assoc, {
+    cores: count,
+    blocks: 1,
+    headerFor: 'cd'.repeat(32),
+    declare: () => [postRecord({ text: 'foto', media: [photoIn('ef'.repeat(32))] })]
+  })
+  await admit(m, assoc)
+  await scanned(seeder, m)
+  const entry = seeder._served.get(m.key)
+  t.ok(entry.mediaIrregular, 'irregular')
+  for (const K of m.mediaKeys) {
+    await m.diary.append(mediaCoreRecord({ key: K }))
+    await mediaRejected(events, K, 'wrong-diary')
+    await scanned(seeder, m)
+  }
+  t.is(entry.kept, null, 'still undecided')
+  t.ok(entry.refused.size <= MAX_MEDIA_BOUND, 'the memo stays bounded: ' + entry.refused.size)
+  const latest = entry.latest.map((b) => b.key)
+  t.alike(latest.sort(), m.mediaKeys.slice(-MAX_MEDIA_CORES).sort())
+  t.ok(latest.every((k) => entry.refused.has(k)), 'the latest refused cores are remembered')
+
+  const tried = []
+  const admitMedia = seeder._admitMedia
+  seeder._admitMedia = function (diary, e, key, ...rest) {
+    tried.push(key)
+    return admitMedia.call(this, diary, e, key, ...rest)
+  }
+  seeder._retryMedia(null)
+  await scanned(seeder, m)
+  t.alike(tried, [], 'no new fetch for a remembered core')
+  t.is(seeder.mediaKeys().length, 0)
+  t.is(events.filter((e) => e.event === 'fatal').length, 0)
+})
+
+test('a kept core no peer holds is fetched once: its timeout is remembered and not retried in the same serve', async (t) => {
+  t.timeout(150000)
+  const { bootstrap } = await testnet(t)
+  const assoc = makeAssociation()
+  const { dataDir } = prepareSeederDir(t, assoc)
+  const { seeder, events } = await startSeeder(t, bootstrap, dataDir, { associationKey: assoc.hex })
+  const ghost = 'ee'.repeat(32)
+  const m = await member(t, bootstrap, assoc, {
+    cores: 4,
+    blocks: 1,
+    declare: (diary, keys) => [
+      mediaCoreRecord({ key: ghost }),
+      postRecord({ text: 'foto', media: [photoIn(ghost)] }),
+      ...keys.map((key) => mediaCoreRecord({ key }))
+    ]
+  })
+  await admit(m, assoc)
+  for (const K of m.mediaKeys) await mediaAdmitted(events, K)
+  await mediaRejected(events, ghost, 'timeout')
+  await scanned(seeder, m)
+  const entry = seeder._served.get(m.key)
+  t.alike(entry.kept, [{ key: ghost, seq: 2 }], 'the ghost core is kept')
+  t.is(entry.refused.get(ghost), 2, 'its timeout is remembered')
+
+  const tried = []
+  const reserved = seeder._admitMediaReserved
+  seeder._admitMediaReserved = function (diary, e, key, ...rest) {
+    tried.push(key)
+    return reserved.call(this, diary, e, key, ...rest)
+  }
+  seeder._retryMedia(null)
+  await m.diary.append(postRecord({ text: 'mais' }))
+  await scanned(seeder, m)
+  seeder._retryMedia(null)
+  t.absent(tried.includes(ghost), 'no new fetch for the remembered core')
+  t.is(events.filter((e) => e.event === 'media-rejected' && e.key === ghost && e.reason === 'timeout').length, 1, 'one timeout')
+  t.alike(seeder.mediaKeys().sort(), [...m.mediaKeys].sort(), 'the latest cores stay')
+  t.is(events.filter((e) => e.event === 'fatal').length, 0)
+})
+
+test('a kept core past the member\'s storage share is refused with storage-full; the diary and its latest cores stay', async (t) => {
+  t.timeout(150000)
+  const { bootstrap } = await testnet(t)
+  const assoc = makeAssociation()
+  const { dataDir } = prepareSeederDir(t, assoc)
+  const m = await member(t, bootstrap, assoc, { cores: 5, blocks: 3 })
+  const cm = coreCharge(m.media[0])
+  // The diary plus four cores, with room for the post below but not a fifth core.
+  const storageMemberCap = coreCharge(m.diary) + 4 * cm + Math.floor(cm / 2)
+  const { seeder, events } = await startSeeder(t, bootstrap, dataDir, { associationKey: assoc.hex, storageMemberCap })
+  const [K0, ...latest] = m.mediaKeys
+  await admit(m, assoc)
+  await scanned(seeder, m)
+  // A pass that stopped early may have bound K0 for a while and refused a
+  // latest core meanwhile: once K0 is gone, a new peer tries again.
+  await until(async () => seeder._drops.size === 0 && !seeder._media.has(K0), { name: 'K0 fora' })
+  seeder._retryMedia(null)
+  await until(() => latest.every((K) => seeder._media.has(K)) && seeder._inflight.size === 0 && seeder._mediaReserved.size === 0, { name: 'quatro mais recentes', timeoutMs: 30000 })
+  const from = events.length
+
+  await m.diary.append(postRecord({ text: 'foto', media: [photoIn(K0)] }))
+  await until(() => events.slice(from).find((e) => e.event === 'media-rejected' && e.key === K0 && e.reason === 'storage-full'), { name: 'K0 storage-full', timeoutMs: 30000 })
+  await scanned(seeder, m)
+  t.alike(seeder._served.get(m.key).kept, [{ key: K0, seq: 2 }], 'K0 is wanted')
+  t.is(await stored(seeder, K0), false, 'never stored')
+  t.alike(seeder.mediaKeys().sort(), [...latest].sort(), 'the four latest cores stay')
+  t.alike(seeder.admittedKeys(), [m.key], 'the diary stays')
   t.is(events.filter((e) => e.event === 'fatal').length, 0)
 })
 

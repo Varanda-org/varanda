@@ -5,17 +5,29 @@
 //
 // Media cores (lib/media.js) ride on the same invariants through a TWO-WAY
 // binding: a media core K is kept only while (1) an admitted, gated,
-// non-blocked diary D names K in one of its latest MAX_MEDIA_CORES
-// `media-core` records (the seeder scans D's own blocks for them, never
-// trusting a peer's word) AND (2) K's block 0 is a valid media header naming
-// that same D (fetched through the quarantine like a diary's block 0). Either
-// side alone admits nothing: a diary cannot pull in a core it does not own,
-// and a core cannot attach itself to a diary that never declared it. Every
-// stored media core is listed in admitted.json (`media: { K: { diary, seq } }`,
-// written by the same serialized writer) and purged exactly like a diary:
-// persisted before it is opened in the main store, purged before it leaves
-// the file, dropped with its diary, on a fork, over the media quota, or when
-// it falls out of the diary's latest set. Media keys NEVER travel on the
+// non-blocked diary D wants K AND (2) K's block 0 is a valid media header
+// naming that same D (fetched through the quarantine like a diary's block 0).
+// D wants the cores of its latest MAX_MEDIA_CORES `media-core` records, plus
+// at most MAX_MEDIA_KEPT older declared cores that a live record of D (a
+// post, profile avatar, cover, preview or listing nobody deleted or hid)
+// still shows, the avatar's first and then the newest declarations: at most
+// MAX_MEDIA_BOUND cores per diary, whatever D writes. The seeder learns both
+// from a scan of D's own blocks, never trusting a peer's word. Until a scan
+// has read D up to its signed length (a hole, a restart, growth not read
+// yet) or while D is irregular for media, the older cores already bound
+// stay (at most MAX_MEDIA_KEPT of them) and none is added: a tombstone not
+// read yet may be the one that frees a core, never the one that wants it.
+// Past that cap the cores a record read so far shows stay first, so a core
+// whose only live record sits past a hole can be dropped meanwhile; it comes
+// back (fetched again from a peer that still holds it) once the scan
+// catches up.
+// Either side alone admits nothing: a diary cannot pull in a core it does
+// not own, and a core cannot attach itself to a diary that never declared
+// it. Every stored media core is listed in admitted.json (`media: { K: {
+// diary, seq } }`, written by the same serialized writer) and purged exactly
+// like a diary: persisted before it is opened in the main store, purged
+// before it leaves the file, dropped with its diary, on a fork, over the
+// media quota, or when D no longer wants it. Media keys NEVER travel on the
 // admission channel ('varanda/admission/1'): no announce, no `have`, no new
 // message type. A new type would be a bad message for every peer from before
 // this change (they disconnect on it) and the `have` inventory is capped at
@@ -265,7 +277,7 @@ const {
   MAX_TOP_FRIENDS,
   PAGE_KEYS
 } = require('./records')
-const { validateMediaHeader, latestMediaCores } = require('./media')
+const { validateMediaHeader, latestMediaCores, keptMediaCores, MAX_MEDIA_BOUND } = require('./media')
 const { validateGroupHeader, validateWriterHeader, validateGroupRecord, groupJoins, slotWalkState, slotWalkStep, isStandaloneHeader } = require('./group')
 const { createGroupIndex } = require('./group-index')
 const { createGroupHint, createGroupHintBudget, noticeFor, noticeName, validateGroupNotice, MAX_NOTICE_RECIPIENTS } = require('./group-notice')
@@ -554,11 +566,13 @@ async function recentMomentIds (core, wanted, since, until) {
 }
 
 // Media cores whose deletion counters one diary keeps (a diary entry's
-// `media`). Only the latest MAX_MEDIA_CORES are ever bound, so twice that
-// covers every honest diary (about one core per device) with room to spare,
-// while a diary declaring thousands of keys holds at most this many cores x
-// MAX_MEDIA_BLOCKS x 2 counter entries, whatever it writes.
-const MEDIA_TRACK_MAX = 2 * MAX_MEDIA_CORES
+// `media`). At most MAX_MEDIA_BOUND are ever wanted (header comment), and
+// all of them can be pinned, so MAX_MEDIA_CORES more slots stay for the
+// cores declared since: every honest diary (about one core per device) fits
+// with room to spare, while a diary declaring thousands of keys holds at
+// most this many cores x MAX_MEDIA_BLOCKS x 2 counter entries, whatever it
+// writes.
+const MEDIA_TRACK_MAX = MAX_MEDIA_BOUND + MAX_MEDIA_CORES
 // Mentions of a name not yet verified when the push cursor passed the post,
 // kept in memory to push once the name settles (_pushHold). Oldest first out.
 const PUSH_PENDING_MAX = 1024
@@ -586,8 +600,10 @@ function mediaState (since) {
 // whose latest declaration is oldest is evicted: it falls out of the latest
 // set first. An evicted core is never tracked again in this pass (its
 // earlier ranges are lost), so mediaRead refuses it (fail closed) until a
-// recount (_recountMedia) tracks it again. `pinned` cores (the bound set,
-// at most MAX_MEDIA_CORES of the MEDIA_TRACK_MAX slots) are never evicted.
+// recount (_recountMedia) tracks it again. `pinned` cores (the wanted and
+// bound sets, at most MAX_MEDIA_BOUND of the MEDIA_TRACK_MAX slots for an
+// honest seeder state) are never evicted; when every slot is pinned the new
+// core is the one left untracked, so the map never grows past the cap.
 function trackMedia (counts, key, seq, pinned = null) {
   if (counts.media.size >= MEDIA_TRACK_MAX) {
     let oldest = null
@@ -595,6 +611,7 @@ function trackMedia (counts, key, seq, pinned = null) {
       if (pinned !== null && pinned.has(k)) continue
       if (oldest === null || state.last < counts.media.get(oldest).last) oldest = k
     }
+    if (oldest === null) return
     counts.media.delete(oldest)
   }
   counts.media.set(key, mediaState(seq))
@@ -663,13 +680,28 @@ function countShown (counts, declared, seq, r) {
   const refs = shownMedia(r)
   const counted = []
   for (const { core, start, blocks } of refs) {
-    if (!declared.has(core)) counts.mediaIrregular = true
-    const state = counts.media.get(core)
-    if (state === undefined) continue
-    mediaBump(state, start, blocks, 'live', 1)
+    if (!declared.has(core)) {
+      counts.mediaIrregular = true
+      continue
+    }
+    // Remembered for a core evicted from tracking too: coreRefs must still
+    // see it shown (it stays wanted), and its tombstone must take it back.
+    refBump(counts, core, 1)
+    mediaBump(counts.media.get(core), start, blocks, 'live', 1)
     counted.push({ core, start, blocks })
   }
   if (counted.length > 0) counts.mediaRefs.set(seq, counted)
+}
+
+// How many counted descriptors of live records show each declared core
+// (`coreRefs`, core -> count), whether or not it is tracked: what decides
+// which older cores a diary keeps (keptMediaCores). Moves with every
+// mediaRefs entry added or removed, so it stays exact without the counters.
+function refBump (counts, core, delta) {
+  if (counts.coreRefs === undefined) counts.coreRefs = new Map()
+  const n = (counts.coreRefs.get(core) || 0) + delta
+  if (n > 0) counts.coreRefs.set(core, n)
+  else counts.coreRefs.delete(core)
 }
 
 // Adds the ranges `media` of one tombstone (undefined: none) to the
@@ -718,7 +750,10 @@ function countTombstone (counts, seq, record, block) {
     const refs = counts.mediaRefs.get(shown)
     if (refs === undefined) continue
     counts.mediaRefs.delete(shown)
-    for (const r of refs) mediaBump(counts.media.get(r.core), r.start, r.blocks, 'live', -1)
+    for (const r of refs) {
+      refBump(counts, r.core, -1)
+      mediaBump(counts.media.get(r.core), r.start, r.blocks, 'live', -1)
+    }
   }
   if (counts.mediaTombs.has(target) && block !== null && block.type === 'delete') {
     const prev = validRecordCopy(block, target)
@@ -772,6 +807,35 @@ function scanCaughtUp (entry) {
   return entry.scanned >= entry.core.length
 }
 
+// Readers show the avatar of the newest surviving profile, so a delete of
+// the newest one must hand the avatar rank back to the version below it:
+// `avatars` keeps the last MAX_MEDIA_BOUND profile versions read and not
+// deleted. Once every remembered version is deleted the rank is lost
+// (avatarCore null, plain newest-first order) until a new profile is read.
+function noteAvatar (entry, seq, record) {
+  if (!Array.isArray(entry.avatars)) entry.avatars = []
+  if (entry.avatars.some((a) => a.seq === seq)) return
+  const core = record.avatar !== null && typeof record.avatar === 'object' && typeof record.avatar.core === 'string' ? record.avatar.core : null
+  const at = entry.avatars.findIndex((a) => a.seq < seq)
+  entry.avatars.splice(at === -1 ? entry.avatars.length : at, 0, { seq, core })
+  if (entry.avatars.length > MAX_MEDIA_BOUND) entry.avatars.length = MAX_MEDIA_BOUND
+  setAvatar(entry)
+}
+
+function forgetAvatar (entry, seq) {
+  if (!Array.isArray(entry.avatars)) return
+  const at = entry.avatars.findIndex((a) => a.seq === seq)
+  if (at === -1) return
+  entry.avatars.splice(at, 1)
+  setAvatar(entry)
+}
+
+function setAvatar (entry) {
+  const top = entry.avatars[0]
+  entry.avatarSeq = top === undefined ? -1 : top.seq
+  entry.avatarCore = top === undefined ? null : top.core
+}
+
 // Adds (delta 1) or takes back (delta -1) the media ranges of tombstone
 // `seq`. Only cores declared before `seq` count, which is exactly the set
 // counted when the upward scan applied it, so taking back is symmetric.
@@ -810,7 +874,10 @@ function countHidden (counts, seq, ranges) {
   const refs = counts.mediaRefs.get(seq)
   if (refs !== undefined) {
     counts.mediaRefs.delete(seq)
-    for (const r of refs) mediaBump(counts.media.get(r.core), r.start, r.blocks, 'live', -1)
+    for (const r of refs) {
+      refBump(counts, r.core, -1)
+      mediaBump(counts.media.get(r.core), r.start, r.blocks, 'live', -1)
+    }
   }
   const list = Array.isArray(ranges) ? ranges : refs
   if (counts.hiddenMedia === undefined) counts.hiddenMedia = new Map()
@@ -1957,7 +2024,9 @@ class Seeder {
   // budget over every diary, media core and group core it holds
   // (storage-budget.js; blob, DM and visit pools are bounded apart).
   // Each member gets a fair share of it (memberCapFor: a sixteenth, never
-  // less than one diary and its media at their quotas).
+  // less than one diary and its media at their quotas). That floor counts
+  // only the latest MAX_MEDIA_CORES cores, so under pressure a diary's
+  // extras (_extraMedia: the kept older cores) go first (_shedExtras).
   // storageReserve (null = reserveFor(storageBytes)) and storageMemberCap
   // (null = that fair share) are test-only.
   // certRecheckMs (= SEEDER_RECHECK_MS) and certNow (= Date.now), the period
@@ -3428,13 +3497,17 @@ class Seeder {
     setImmediate(() => this._storagePass())
   }
 
-  // First the fair shares: a member past its share sheds the roots its
-  // joins brought in, largest first, and goes itself only when its own
-  // cores still pass it (storage-budget.js capVictims). Then the budget:
-  // whole owners, roots first, then members, each the largest first, until
-  // what is served fits the budget minus its reserve (victims). Both depend
-  // only on the stored signed sizes and the admitted.json order, so start()
-  // runs the same pass and a restart picks the same victims; a crash
+  // First the fair shares: a member that its roots alone cannot bring back
+  // under its share sheds its extras (_extraMedia), oldest first, before
+  // anything else, so a kept core never costs the whole member. Then a
+  // member past its share sheds the roots its joins brought in, largest
+  // first, and goes itself only when its own cores still pass it
+  // (storage-budget.js capVictims). Then the budget: every diary's extras,
+  // largest first, then whole owners, roots first, then members, each the
+  // largest first, until what is served fits the budget minus its reserve
+  // (victims). All of it depends only on the stored signed sizes, the
+  // persisted bindings and the admitted.json order, so start() runs the
+  // same pass and a restart picks the same victims; a crash
   // mid-purge leaves a victim listed and the next start picks it again.
   // Not a moderation outcome: nothing is noted in revokedCreators, a
   // dropped root its creator bound keeps only that creator in goneRoots, as
@@ -3445,6 +3518,10 @@ class Seeder {
     if (this._closing) return
     let dropped = 0
     const memberCap = this._storage.memberCap
+    for (const { member, drop } of this._storage.capVictims()) {
+      if (!drop) continue
+      this._shedExtras(() => !this._storage.capVictims().some((v) => v.member === member && v.drop), { diary: member })
+    }
     for (const { member, bytes, roots, drop, left } of this._storage.capVictims()) {
       this.log({ event: 'warning', key: member, reason: 'storage-member-over', bytes, cap: memberCap })
       for (const root of roots) {
@@ -3460,12 +3537,22 @@ class Seeder {
         this._dropOwner(member)
       }
     }
+    let warned = false
+    const overBudget = () => {
+      if (warned) return
+      warned = true
+      const { used, budget } = this._storage.stats()
+      this.log({ event: 'warning', reason: 'storage-over-budget', used, budget })
+    }
+    if (this._storage.over() && this._extraMedia().length > 0) {
+      overBudget()
+      this._shedExtras(() => this._storage.stats().served <= this._storage.limit, { order: 'largest' })
+    }
     const order = new Map()
     for (const key of this._admitted.keys()) order.set(key, order.size)
     const victims = this._storage.victims((owner) => order.has(owner) ? order.get(owner) : -1)
     if (victims.length > 0) {
-      const { used, budget } = this._storage.stats()
-      this.log({ event: 'warning', reason: 'storage-over-budget', used, budget })
+      overBudget()
       let fromBudget = 0
       for (const { owner, bytes } of victims) {
         // A drop's cascade can free more than its owner's charge (a root no
@@ -3478,6 +3565,69 @@ class Seeder {
       dropped += fromBudget
     }
     this._storageDropped += dropped
+  }
+
+  // The extras of diary D (null: of every diary): its served bound media
+  // cores outside its latest set. Once a scan pass has decided that set
+  // (entry.latest not empty), it is the set itself: a core that just fell
+  // out of it is an extra even while the new latest core is still being
+  // fetched, so that core can take its slot or its share. Before the
+  // diary's first pass (start(), which picks its victims from the persisted
+  // bindings alone, so a restart sees the same extras) it is every core
+  // past the newest MAX_MEDIA_CORES by binding seq (ties to the smaller
+  // key).
+  _extraMedia (diary = null) {
+    const byDiary = new Map()
+    for (const [key, binding] of this._media) {
+      if (binding === null || !this._mediaServed.has(key)) continue
+      if (diary !== null && binding.diary !== diary) continue
+      let list = byDiary.get(binding.diary)
+      if (list === undefined) byDiary.set(binding.diary, (list = []))
+      list.push({ key, diary: binding.diary, seq: binding.seq })
+    }
+    const out = []
+    for (const [owner, list] of byDiary) {
+      const entry = this._served.get(owner)
+      if (entry !== undefined && Array.isArray(entry.latest) && entry.latest.length > 0) {
+        for (const x of list) if (!entry.latest.some((b) => b.key === x.key)) out.push(x)
+        continue
+      }
+      list.sort((a, b) => (b.seq - a.seq) || (a.key < b.key ? -1 : a.key > b.key ? 1 : 0))
+      for (const x of list.slice(MAX_MEDIA_CORES)) out.push(x)
+    }
+    return out
+  }
+
+  _extrasCharge (diary) {
+    let sum = 0
+    for (const { key } of this._extraMedia(diary)) sum += coreCharge(this._mediaServed.get(key).core)
+    return sum
+  }
+
+  // Drops extras (_extraMedia) with storage-full until done() holds, oldest
+  // (lowest binding seq) or largest first, ties to the smaller key. Each
+  // one is remembered as refused at its seq, so the diary does not fetch it
+  // again in this serve (no purge and download loop). `except` is never
+  // shed (the core just admitted). Returns done().
+  _shedExtras (done, { diary = null, order = 'oldest', except = null } = {}) {
+    let ok = done()
+    if (ok) return true
+    const extras = this._extraMedia(diary).filter((x) => x.key !== except)
+    for (const x of extras) x.charge = order === 'largest' ? coreCharge(this._mediaServed.get(x.key).core) : 0
+    extras.sort((a, b) => (order === 'largest' ? b.charge - a.charge : a.seq - b.seq) || (a.key < b.key ? -1 : a.key > b.key ? 1 : 0))
+    // The avatar is the most visible item, so it goes last.
+    const avatar = (x) => {
+      const e = this._served.get(x.diary)
+      return e !== undefined && typeof e.avatarCore === 'string' && e.avatarCore === x.key
+    }
+    for (const x of [...extras.filter((x) => !avatar(x)), ...extras.filter(avatar)]) {
+      if (!this._mediaServed.has(x.key)) continue
+      const entry = this._served.get(x.diary)
+      if (entry !== undefined && entry.refused instanceof Map) entry.refused.set(x.key, x.seq)
+      this._dropMedia(x.key, 'storage-full')
+      if ((ok = done())) break
+    }
+    return ok
   }
 
   // One owner out by the storage budget: a diary with what it brought, or
@@ -3496,16 +3646,20 @@ class Seeder {
     // Media scan state (header comment): `scanned` is the next block to read
     // for media-core records (block 0 is the certificate), `decls` the
     // declared cores seen so far (key -> { seq, at }, newest seq; a seq/key
-    // list, never the entries), `latest` the current binding set and
-    // `refused` the declarations whose block 0 failed the media gate (retried
-    // only when re-declared at a newer seq). Index state (header comment):
-    // `indexed` is the next block the engagement index reads, `indexPaused`
-    // that the index refused a record at that block (cap reached) and the
-    // cursor waits there until room is freed. The topic* fields are the
-    // same state for the topic search index, on its own cursor. `pushNext`
-    // is the next block the push scanner reads: set once here and only ever
-    // advanced, never by a rescan or an index rebuild, so a block is pushed
-    // at most once per serve and history at serve time never is.
+    // list, never the entries), `latest` the latest declared cores, `kept`
+    // the older ones a live record shows ([{ key, seq }], decided by the
+    // last pass that caught up on a regular diary; null while undecided,
+    // _mediaWanted) and `refused` the declarations whose block 0 failed the
+    // media gate, or whose fetch timed out outside `latest` (retried only
+    // when re-declared at a newer seq, or on the next serve). Index state
+    // (header comment): `indexed` is the next block the engagement index
+    // reads, `indexPaused` that the index refused a record at that block
+    // (cap reached) and the cursor waits there until room is freed. The
+    // topic* fields are the same state for the topic search index, on its
+    // own cursor. `pushNext` is the next block the push scanner reads: set
+    // once here and only ever advanced, never by a rescan or an index
+    // rebuild, so a block is pushed at most once per serve and history at
+    // serve time never is.
     const entry = {
       core,
       download: null,
@@ -3525,6 +3679,7 @@ class Seeder {
       scanRetries: 0, // failed passes in a row on the same block
       decls: new Map(),
       latest: [],
+      kept: null,
       refused: new Map(),
       // Group scan state: `groupDecls` the newest group-join per writer
       // (writer -> { group, on, seq, at }), `groupLive` the joins kept under
@@ -3593,7 +3748,14 @@ class Seeder {
       // `effective` its cached fold (what readers hide, for postBlock),
       // `media` tracked media core -> per-block counters (trackMedia,
       // mediaBump; at most MEDIA_TRACK_MAX cores),
-      // `mediaRefs` post/profile seq -> the counted media it shows,
+      // `mediaRefs` post/profile seq -> the counted media it shows (cores
+      // declared below it, tracked or not), `coreRefs` declared core -> how
+      // many of those descriptors show it (refBump), `avatars` the last
+      // MAX_MEDIA_BOUND profile versions scanned and not deleted, newest
+      // first, as { seq, core } (noteAvatar, forgetAvatar), and `avatarCore`
+      // the core of the avatar of the newest of them (`avatarSeq`; null
+      // without one, or once every remembered version is deleted), ranked
+      // first among kept cores,
       // `listingRoots` live listing seq -> its counted edits (countShown),
       // `mediaTombs` the tombstone seqs whose ranges are counted,
       // `mediaIrregular` that the log does something the counters cannot
@@ -3616,6 +3778,10 @@ class Seeder {
       pageGuard: null,
       media: new Map(),
       mediaRefs: new Map(),
+      coreRefs: new Map(),
+      avatars: [],
+      avatarCore: null,
+      avatarSeq: -1,
       listingRoots: new Map(),
       mediaTombs: new Set(),
       // `thumbsOf` post seq -> the previews its post-thumbs shows and
@@ -4175,6 +4341,9 @@ class Seeder {
     entry.scanQueued = false
     const core = entry.core
     const stale = () => entry.dropped || this._closing || this._served.get(key) !== entry
+    // Without it a new declaration evicts the tracked core declared longest
+    // ago, which is exactly a kept core, and mediaRead refuses an untracked one.
+    const pinned = this._mediaPinned(key, entry)
     while (!entry.dropped && !this._closing && entry.scanned < core.length) {
       const i = entry.scanned
       // Below the present length a block is local or a known hole, so it
@@ -4311,6 +4480,8 @@ class Seeder {
           entry.hiddenRanges.set(i, shownMedia(r))
           this._keepHidden(key, entry, [i])
         }
+        // A deleted version still held (noClear, a failed clear) is not shown.
+        if (r !== null && r.type === 'profile' && !entry.deleted.has(i)) noteAvatar(entry, i, r)
         countShown(entry, entry.decls, i, r)
         continue
       }
@@ -4323,7 +4494,7 @@ class Seeder {
       // declarations or tombstones. A core declared before but no longer
       // tracked was evicted and stays untracked.
       const prev = entry.decls.get(record.key)
-      countDeclaration(entry, entry.decls, record.key, i)
+      countDeclaration(entry, entry.decls, record.key, i, pinned)
       if (prev === undefined || i > prev.seq) entry.decls.set(record.key, { seq: i, at: record.at })
     }
     if (stale()) return
@@ -4353,15 +4524,30 @@ class Seeder {
     }
     const entries = [...entry.decls].map(([k, { seq, at }]) => ({ seq, record: { type: 'media-core', key: k, at } }))
     entry.latest = latestMediaCores(entries, key, MAX_MEDIA_CORES)
+    // Decided only once every tombstone and hide of the log is counted: a
+    // pass behind a hole may not have read the record that frees a core.
+    entry.kept = scanCaughtUp(entry) && !entry.mediaIrregular
+      ? keptMediaCores(entry.latest, entry.decls, entry.coreRefs || new Map(), { first: entry.avatarCore ?? null })
+      : null
+    // The memo is bounded by MAX_MEDIA_BOUND even while undecided (a diary
+    // may stay irregular for good and keep declaring cores that fail the
+    // header gate). Undecided, it keeps the cores the counts read so far
+    // would keep: a pass behind a hole then keeps the damping of the cores
+    // most likely kept (_admitMediaReserved), and a memo trimmed meanwhile
+    // costs at most one more fetch once decided.
+    const kept = entry.kept !== null
+      ? entry.kept
+      : keptMediaCores(entry.latest, entry.decls, entry.coreRefs || new Map(), { first: entry.avatarCore ?? null })
+    const memo = new Set([...entry.latest, ...kept].map((b) => b.key))
     for (const k of [...entry.refused.keys()]) {
-      if (!entry.latest.some((b) => b.key === k)) entry.refused.delete(k)
+      if (!memo.has(k)) entry.refused.delete(k)
     }
     this._reconcileMedia(key, entry)
     entry.groupLive = liveGroupJoins(entry.groupDecls, entry.groupWalks)
     this._reconcileGroups(key, entry)
     this._groupStartupScanned(key)
     if (scanCaughtUp(entry) && !entry.mediaIrregular && entry.mediaRecounts < MEDIA_TRACK_MAX &&
-      entry.latest.some((b) => !entry.media.has(b.key))) {
+      [...this._mediaWanted(key, entry).keys()].some((k) => !entry.media.has(k))) {
       await this._recountMedia(key, entry)
       if (stale()) return
     }
@@ -4551,10 +4737,11 @@ class Seeder {
     }
   }
 
-  // A bound core evicted from tracking (more than MEDIA_TRACK_MAX cores over
-  // the diary's life) and declared again by an honest member would stay
-  // refused for good: recount the media counters from block 1 with the
-  // bound set pinned, so every bound core is tracked from its first
+  // A wanted core evicted from tracking (more than MEDIA_TRACK_MAX cores over
+  // the diary's life) would stay refused for good: re-declared by an honest
+  // member, or kept because a live record still shows it. Recount the media
+  // counters from block 1 with the wanted and bound sets pinned
+  // (_mediaPinned), so every one of them is tracked from its first
   // declaration. Same rules as the scan, media state only (indexes,
   // topics and notices are left alone), local reads only. It runs on the
   // scan queue at the end of a pass, so no scan of this diary moves
@@ -4565,12 +4752,12 @@ class Seeder {
     entry.mediaRecounts++
     entry.mediaRecounting = true
     try {
-      const pinned = new Set(entry.latest.map((b) => b.key))
+      const pinned = this._mediaPinned(key, entry)
       // The live sets, read as the loop goes: a post hidden while this runs
       // counts hidden from there on, and below for the blocks already read.
       const hiddenSeqs = entry.hiddenSeqs instanceof Set ? entry.hiddenSeqs : new Set()
       const hiddenRanges = entry.hiddenRanges instanceof Map ? entry.hiddenRanges : new Map()
-      const counts = { media: new Map(), mediaRefs: new Map(), listingRoots: new Map(), mediaTombs: new Set(), thumbsOf: new Map(), thumbTombs: new Map(), hiddenSeqs, hiddenMedia: new Map(), coversOf: new Map(), mediaIrregular: false }
+      const counts = { media: new Map(), mediaRefs: new Map(), coreRefs: new Map(), listingRoots: new Map(), mediaTombs: new Set(), thumbsOf: new Map(), thumbTombs: new Map(), hiddenSeqs, hiddenMedia: new Map(), coversOf: new Map(), mediaIrregular: false }
       const declared = new Set()
       const end = entry.scanned
       const stale = () => entry.dropped || this._closing || this._served.get(key) !== entry
@@ -4615,6 +4802,7 @@ class Seeder {
       for (const seq of hiddenSeqs) hideCounted(counts, seq, end, hiddenRanges.get(seq))
       entry.media = counts.media
       entry.mediaRefs = counts.mediaRefs
+      entry.coreRefs = counts.coreRefs
       entry.listingRoots = counts.listingRoots
       entry.mediaTombs = counts.mediaTombs
       entry.thumbsOf = counts.thumbsOf
@@ -4681,6 +4869,7 @@ class Seeder {
       return true
     }
     entry.deleted.add(target)
+    forgetAvatar(entry, target)
     this._forgetRecent(entry, (r) => r.seq === target)
     if (media) countTombstone(entry, seq, record, block)
     this._index.removeRecord(key, target)
@@ -4775,6 +4964,12 @@ class Seeder {
     // Kept before any clear of the blocks they were read from.
     if (read.length > 0) await this._keepHidden(key, entry, read)
     if (stale() || fresh.size === 0 || !clear) return
+    // The hide moved coreRefs, but entry.kept is the last pass's decision:
+    // without a new pass end a core only the hidden post showed stays bound
+    // and the one that should take its kept slot stays out until the diary
+    // grows. A caught-up pass reads nothing and only runs that end. Not for
+    // `clear: false` (prepare): the first scan follows it anyway.
+    this._scanDiary(key, entry)
     if (entry.download) {
       try {
         await entry.download.update(entry.excluded)
@@ -4943,14 +5138,20 @@ class Seeder {
     this._dropUnsupportedRoots()
   }
 
-  // Brings the media cores of a diary in line with its latest set: cores
-  // that fell out of it are dropped (purge before un-listing), wanted ones
-  // not yet bound are admitted. A core bound to ANOTHER diary is left alone
-  // (its header can name only one diary; a declaration for someone else's
-  // core binds nothing).
+  // Brings the media cores of a diary in line with what it wants
+  // (_mediaWanted): a bound core it no longer wants is dropped (purge before
+  // un-listing), with 'unbound': undeclared, out of the latest set and no
+  // longer shown by a live record (decided), or past the MAX_MEDIA_KEPT
+  // older cores. Wanted ones not yet bound are admitted. A core bound to
+  // ANOTHER diary is left alone (its header can name only one diary; a
+  // declaration for someone else's core binds nothing).
   _reconcileMedia (diary, entry) {
     if (entry.dropped || !entry.gated || this._closing) return
-    const wanted = new Map(entry.latest.map(({ key, seq }) => [key, seq]))
+    const bound = []
+    for (const [k, binding] of this._media) {
+      if (binding !== null && binding.diary === diary) bound.push(k)
+    }
+    const wanted = this._mediaWanted(diary, entry, bound)
     for (const [k, binding] of [...this._media]) {
       if (binding === null || binding.diary !== diary) continue
       if (!wanted.has(k)) this._dropMedia(k, 'unbound')
@@ -4982,13 +5183,66 @@ class Seeder {
     }
   }
 
+  // The cores diary D wants, core -> declaration seq (header comment): its
+  // latest set plus the kept older cores. Decided (entry.kept, set by a
+  // pass that caught up on a regular diary) while that still holds;
+  // otherwise only the older cores already bound (`bound`, the keys whose
+  // binding names D; computed when not given) are held, referenced first,
+  // at most MAX_MEDIA_KEPT, and none is added ("referenced" by what the scan
+  // read so far: one shown only past a hole may go, and returns once the
+  // scan catches up). That covers the start before
+  // the first pass (_retryMedia waits for it, the bindings step 3b served
+  // stay), a pass stopped behind an unknown hole, growth not scanned yet,
+  // and an irregular diary (mediaRead still refuses its media). A missing
+  // coreRefs counts as empty and a missing kept as undecided.
+  _mediaWanted (diary, entry, bound = null) {
+    const wanted = new Map()
+    for (const { key, seq } of entry.latest) wanted.set(key, seq)
+    let kept
+    if (Array.isArray(entry.kept) && scanCaughtUp(entry) && !entry.mediaIrregular) {
+      kept = entry.kept
+    } else {
+      let held = bound
+      if (held === null) {
+        held = []
+        if (this._media instanceof Map) {
+          for (const [k, binding] of this._media) {
+            if (binding !== null && binding.diary === diary) held.push(k)
+          }
+        }
+      }
+      const refs = entry.coreRefs instanceof Map ? entry.coreRefs : new Map()
+      kept = keptMediaCores(entry.latest, entry.decls, refs, { held, first: entry.avatarCore ?? null })
+    }
+    for (const { key, seq } of kept) {
+      if (!wanted.has(key)) wanted.set(key, seq)
+    }
+    return wanted
+  }
+
+  // The cores whose counters a scan or a recount never evicts: the latest
+  // set, a non-null entry.kept and every core bound to D. Built from what
+  // the entry has, so a hand-made one with only `latest` works too.
+  _mediaPinned (diary, entry) {
+    const pinned = new Set()
+    if (Array.isArray(entry.latest)) for (const b of entry.latest) pinned.add(b.key)
+    if (Array.isArray(entry.kept)) for (const b of entry.kept) pinned.add(b.key)
+    if (this._media instanceof Map) {
+      for (const [k, binding] of this._media) {
+        if (binding !== null && binding.diary === diary) pinned.add(k)
+      }
+    }
+    return pinned
+  }
+
   // Whether admitting K for D still makes sense after an await: D served and
-  // gated, not blocked, still naming K in its latest set, and K not a diary
-  // (admitted, dropping or being gated as one).
+  // gated, not blocked, still wanting K (a binding written meanwhile is
+  // held while undecided), and K not a diary (admitted, dropping or being
+  // gated as one).
   _mediaStillWanted (diary, entry, key) {
     if (entry.dropped || !entry.gated || this._served.get(diary) !== entry) return false
     if (this._isBlocked(diary)) return false
-    if (!entry.latest.some((b) => b.key === key)) return false
+    if (!this._mediaWanted(diary, entry).has(key)) return false
     return !(this._admitted.has(key) || this._dropping.has(key) || this._reserved.has(key) || this._chains.has(key) || this._isGroupKey(key) || this._stubCores.has(key))
   }
 
@@ -5015,11 +5269,28 @@ class Seeder {
   // declaration is retried on D's next growth or the next peer (bounded by
   // those triggers), except a block 0 that failed the header gate, which is
   // retried only when re-declared.
+  //
+  // A core of D's latest set comes before D's extras (_extraMedia). Another
+  // diary's extra is shed only after the new core is served, so a failed
+  // attempt never costs another diary anything. D's own extras may go
+  // earlier, for D's share (below): an attempt that fails after that
+  // (persist, open, late fork, quota or unbound) has already shed them.
+  // With no free media slot a latest core reserves one over maxMedia only
+  // while the extras back the overshoot (_mediaSlot); once it is served
+  // (_admitMediaReserved) an extra gives its slot, D's first, then any
+  // diary's, oldest first. The member's share is likewise shed only after
+  // the fetch, when the charge is known: a share D's extras alone fill lets
+  // the fetch go on.
   async _admitMedia (diary, entry, key, seq) {
     if (this._closing) return
     if (!this._mediaStillWanted(diary, entry, key)) return
-    if (this._mediaServed.size + this._mediaReserved.size >= this.maxMedia) return this._rejectMedia(key, diary, 'media-full')
-    if (!this._storage.room() || !this._storage.memberRoom(diary)) return this._rejectMedia(key, diary, 'storage-full')
+    const latest = entry.latest.some((b) => b.key === key)
+    if (!this._mediaSlot(latest, this._mediaServed.size + this._mediaReserved.size)) return this._rejectMedia(key, diary, 'media-full')
+    if (!this._storage.room()) return this._rejectMedia(key, diary, 'storage-full')
+    if (!this._storage.memberRoom(diary) &&
+      !(latest && this._storage.memberUse(diary, { own: true }) - this._extrasCharge(diary) < this._storage.memberCap)) {
+      return this._rejectMedia(key, diary, 'storage-full')
+    }
     const sockets = this._peerSockets()
     if (sockets.length === 0) return this._rejectMedia(key, diary, 'no-peers')
     this._mediaReserved.add(key)
@@ -5032,6 +5303,15 @@ class Seeder {
       this._storage.unreserve(key)
       if (this._inflight.get(key) === work) this._inflight.delete(key)
     }
+  }
+
+  // Whether one more media core may take a slot when `used` are taken: one
+  // under maxMedia, or, for a latest core, one over it while each slot
+  // past the cap is backed by an extra to shed once the core is served.
+  // A kept core never goes over the cap.
+  _mediaSlot (latest, used) {
+    const over = used - this.maxMedia
+    return over < 0 || (latest && over < this._extraMedia().length)
   }
 
   async _admitMediaReserved (diary, entry, key, seq, sockets) {
@@ -5054,7 +5334,13 @@ class Seeder {
       return
     }
     if (this._closing) return
-    if (res.error) return this._rejectMedia(key, diary, 'timeout')
+    if (res.error) {
+      // A kept core nobody holds would otherwise cost a full fetch on every
+      // growth and every new peer: once per serve, or per re-declaration.
+      // A latest core keeps being retried, as its writer is likely online.
+      if (!entry.latest.some((b) => b.key === key)) entry.refused.set(key, seq)
+      return this._rejectMedia(key, diary, 'timeout')
+    }
     if (!this._mediaStillWanted(diary, entry, key)) return
     const verdict = mediaVerdict(res.raw, diary)
     if (verdict !== null) {
@@ -5065,8 +5351,16 @@ class Seeder {
     // block 0. (The fetch does not expose the fork; it is checked right
     // after the open below, before anything is served.)
     if (this._overMediaQuota(res)) return this._rejectMedia(key, diary, 'quota')
-    if (!this._storage.reserveCharge(key, coreCharge(res), diary)) return this._rejectMedia(key, diary, 'storage-full')
-    if (this._mediaServed.size >= this.maxMedia) return this._rejectMedia(key, diary, 'media-full')
+    const charge = coreCharge(res)
+    if (!this._storage.reserveCharge(key, charge, diary)) {
+      // Refused by D's share alone (the budget fits it): a latest core
+      // sheds D's extras, oldest first, but only when it fits without them.
+      const shed = entry.latest.some((b) => b.key === key) && this._storage.fits(key, charge) &&
+        this._storage.memberUse(diary, { own: true }) - this._extrasCharge(diary) + charge <= this._storage.memberCap &&
+        this._shedExtras(() => this._storage.reserveCharge(key, charge, diary), { diary })
+      if (!shed) return this._rejectMedia(key, diary, 'storage-full')
+    }
+    if (!this._mediaSlot(entry.latest.some((b) => b.key === key), this._mediaServed.size)) return this._rejectMedia(key, diary, 'media-full')
 
     // Persist the binding BEFORE the main store opens K; roll back exactly
     // like a diary admission (a stored core is purged before un-listing; a
@@ -5116,6 +5410,22 @@ class Seeder {
       return this._rejectMedia(key, diary, late)
     }
     this._serveMedia(key, diary, core, { expected: res.raw })
+    // D re-declared during the persist or the open, so K may now be only
+    // kept: a kept core never goes over the cap, so it sheds nothing and
+    // goes itself.
+    if (this._mediaServed.size > this.maxMedia && !entry.latest.some((b) => b.key === key)) {
+      this._dropMedia(key, 'media-full')
+      return
+    }
+    // Served now, so the slot it took over the cap is freed from an extra
+    // (D's first, then any diary's, oldest first, avatar last), never from
+    // K. When those extras went meanwhile (a drop or a scan between the
+    // check and here, rare) the cap cannot be restored: K itself goes.
+    const fits = () => this._mediaServed.size <= this.maxMedia
+    if (!this._shedExtras(fits, { diary, except: key }) && !this._shedExtras(fits, { except: key })) {
+      this._dropMedia(key, 'media-full')
+      return
+    }
     const served = this._mediaServed.get(key)
     if (!served || served.dropped) return
     await served.prepared
