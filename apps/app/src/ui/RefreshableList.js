@@ -52,6 +52,7 @@ import { Spinner } from './index'
 import { Icon } from './Icon'
 import { useThumbnailPrefetch } from './MediaView'
 import { NewItemsPill } from './States'
+import { keepRowThroughPrepends } from './prependGuard'
 import { EmbedRow, keptRowKeys, orphanCuts, renderScroll, rowKeyOf, rowOrder, touchedNow, useEmbedHost } from './EmbedLayer'
 import { EmbedHost, PerfListId, ScreenVisible } from './screenVisible'
 import { motion, type } from './theme'
@@ -106,6 +107,9 @@ function renderSlot (slot) {
 // read. Chats pass keepRowOnly to keep the row without that autoscroll.
 const KEEP_VISIBLE = Object.freeze({ minIndexForVisible: 0, autoscrollToTopThreshold: 24 })
 const KEEP_ROW = Object.freeze({ minIndexForVisible: 0 })
+// Chats also keep the row when the list's own window update lands in the same
+// render as the older page (../prependWindow.js).
+keepRowThroughPrepends(KEEP_ROW)
 // Fewer rows per pass than FlatList's defaults (10 first, 10 per batch, 21
 // screens): the first rows paint sooner on a slow phone, and 7 screens still
 // keep a fast fling inside rendered content.
