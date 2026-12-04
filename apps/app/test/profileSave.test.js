@@ -188,3 +188,40 @@ test('Perfil keeps the typed name and bio when the sheet closes and clears them 
   const close = src.slice(src.indexOf('if (!shown) {'), src.indexOf('const start = startFields'))
   t.ok(close.includes('textDraftRef.current = null'), 'a plain profile reported on close was saved, so the draft is cleared')
 })
+
+test('photoGoneNote: each failed condition is empty, and the help has no em dash', async (t) => {
+  const { photoGoneNote, PHOTO_GONE } = await load()
+  const { HELP } = await import('../src/help.js')
+  const ok = { missing: true, hasUpload: true, draft: undefined, known: { core: 'a' } }
+  t.is(PHOTO_GONE, 'Sua foto não está mais disponível.')
+  t.is(photoGoneNote(ok), PHOTO_GONE)
+  t.is(photoGoneNote({ ...ok, missing: false }), '')
+  t.is(photoGoneNote({ ...ok, hasUpload: false }), '')
+  t.is(photoGoneNote({ ...ok, missing: 1 }), '', 'missing must be exactly true')
+  t.is(photoGoneNote({ ...ok, hasUpload: 1 }), '', 'hasUpload must be exactly true')
+  t.is(photoGoneNote({ ...ok, draft: null }), '', 'a pending removal is not the saved photo')
+  t.is(photoGoneNote({ ...ok, draft: { encoded: 'x' } }), '', 'a new draft is not the saved photo')
+  t.is(photoGoneNote({ ...ok, known: null }), '')
+  t.is(photoGoneNote(null), '')
+  t.is(photoGoneNote(undefined), '')
+  const foto = HELP.perfilFoto
+  t.is(foto.title, 'A foto do perfil')
+  t.is(foto.paragraphs.length, 2)
+  t.is(foto.paragraphs[0], 'A foto do perfil é pública. Ela é recortada em quadrado e enviada sem dados de localização. Tirar a foto deixa de mostrá-la no app, mas a cópia enviada continua na rede.')
+  t.is(foto.paragraphs[1], 'Se aparecer o aviso de que a foto não está mais disponível, a rede deixou de guardar a cópia enviada, e ela não volta sozinha. Isso pode acontecer depois de usar muitos aparelhos ou navegadores com a mesma conta. Toque em Trocar foto para enviar a foto de novo.')
+  t.ok(foto.paragraphs[1].includes('Trocar foto'))
+  for (const text of [PHOTO_GONE, foto.paragraphs[0], foto.paragraphs[1]]) {
+    t.is(text.includes('\u2014'), false)
+  }
+})
+
+test('Perfil shows the photo-gone notice under the photo pills, from the shared sentence', (t) => {
+  const src = fs.readFileSync(path.join(__dirname, '../src/screens/Perfil.js'), 'utf8')
+  t.ok(src.includes('useAvatarMissing(ownKey, knownAvatar)'), 'reads missingAvatars for the own saved photo')
+  t.ok(src.includes('<Notice>{photoGoneNote({ missing, hasUpload, draft, known: knownAvatar })}</Notice>'), 'renders the note inside Notice')
+  const photo = src.slice(src.indexOf('<View ref={chooseRef}>'), src.indexOf('<ErrorText>{photoError}</ErrorText>'))
+  const notice = photo.indexOf('<Notice>')
+  t.ok(notice > photo.indexOf('</PhotoRow>'), 'after the pill row')
+  t.ok(notice < photo.indexOf('<HelpNote doc={HELP.perfilFoto}>'), 'before the help line')
+  t.is(src.includes('não está mais disponível'), false, 'the sentence lives only in profileSave.js')
+})

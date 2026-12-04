@@ -48,7 +48,9 @@ async function avatarUI ({ keptOnly = false, keptHit = null, distinct = false, r
   const avatar = await load()
   const { avatarColorOf } = await import('../src/format.js')
   const { stripes } = compileAvatarUI('theme.js', { 'react-native': { Platform: { select: (choices) => choices.default } } })
-  const { createMediaCache, retryDelay } = await import('../src/media/cache.js')
+  const { createMediaCache, createMissingKeys, gaveUpMissing, retryDelay } = await import('../src/media/cache.js')
+  // Fresh per harness: the module one would carry keys across tests.
+  const missing = createMissingKeys()
   const { fetchPersist, loadKept, persistMode } = await import('../src/media/keptLoad.js')
   const { createChatMedia, chatMediaKey } = await import('../src/media/chatMedia.js')
   const groupImage = await import('../src/groupImage.js')
@@ -98,6 +100,8 @@ async function avatarUI ({ keptOnly = false, keptHit = null, distinct = false, r
   let cursor = 0
   let effectCursor = 0
   let effects = []
+  // Every state set: a store change that never asks for a render is a bug.
+  let stateSets = 0
   const element = (type, props, key) => ({ type, props, key })
   const cache = createMediaCache({ max: 8, concurrency: 1, revoke () {} })
   const keptUrl = (...args) => {
@@ -134,7 +138,10 @@ async function avatarUI ({ keptOnly = false, keptHit = null, distinct = false, r
       useState (init) {
         const i = cursor++
         if (!(i in state)) state[i] = typeof init === 'function' ? init() : init
-        return [state[i], (value) => { state[i] = typeof value === 'function' ? value(state[i]) : value }]
+        return [state[i], (value) => {
+          stateSets++
+          state[i] = typeof value === 'function' ? value(state[i]) : value
+        }]
       },
       useEffect (fn, deps) {
         const i = effectCursor++
@@ -189,6 +196,8 @@ async function avatarUI ({ keptOnly = false, keptHit = null, distinct = false, r
           return cache.forget(key, url)
         }
       }),
+      gaveUpMissing,
+      missingAvatars: missing,
       retryDelay
     },
     '../media/display': display,
@@ -249,19 +258,21 @@ async function avatarUI ({ keptOnly = false, keptHit = null, distinct = false, r
     clearTimeout: (id) => timers.delete(id)
   })
   const { Avatar, avatarErrorStep } = compiled
-  const render = (props) => {
+  const renderWith = (component, props) => {
     cursor = 0
     effectCursor = 0
     effects = []
-    const tree = Avatar(props)
+    const tree = component(props)
     for (const effect of effects) effect()
     return tree
   }
+  const render = (props) => renderWith(Avatar, props)
   return {
     calls,
     store,
     keptUri,
     cache,
+    missing,
     avatarErrorStep,
     exports: compiled,
     node,
@@ -272,6 +283,9 @@ async function avatarUI ({ keptOnly = false, keptHit = null, distinct = false, r
     stripes,
     avatarColorOf,
     get pendingTimers () { return timers.size },
+    get stateSets () { return stateSets },
+    // Any component of the compiled module, with its effects run.
+    renderWith,
     // Lets the background keep (a SHA-256, then the store) finish.
     async flush () {
       for (let i = 0; i < 20; i++) await new Promise((resolve) => setImmediate(resolve))
@@ -696,6 +710,134 @@ test('Avatar: a reload whose fetch fails leaves the kept file in place and prote
   t.is(ui.calls.kept.length, 1, 'still around the kept store')
   t.is(ui.calls.keep[0] && ui.calls.keep[0][4] && ui.calls.keep[0][4].replace, true, 'and replaces the kept copy')
   t.is(retried && retried.props.source.uri, KEPT)
+})
+
+// Drives the whole retry ladder of a fetch that fails every time.
+async function failLadder (t, ui, props, key) {
+  await ui.render(props)
+  t.is(ui.missing.has(key), false, 'not after the first failure')
+  for (const delay of [2000, 5000, 15000, 30000, 60000]) {
+    t.is(ui.missing.has(key), false, 'not mid-ladder')
+    ui.advance(delay)
+    await ui.render(props)
+  }
+  t.is(ui.io.calls.length, 6, 'initial fetch plus five retries')
+  t.is(ui.pendingTimers, 0, 'the ladder is over')
+}
+
+test('Avatar: a photo still answering 404 after the whole ladder is noted as missing', async (t) => {
+  const ui = await avatarUI({ respond: (bytes) => response(bytes, 404) })
+  const props = { publicKey: AUTHOR, picture: ui.picture, persist: true }
+  const key = ui.avatar.avatarKey(AUTHOR, ui.picture)
+  await failLadder(t, ui, props, key)
+  t.is(ui.missing.has(key), true, 'noted once the last attempt failed')
+})
+
+test('Avatar: a ladder ending on a 502 or a network error, or a SHA-256 mismatch, is not noted', async (t) => {
+  const cases = [
+    ['502', (bytes) => response(bytes, 502)],
+    ['network error', () => { throw new Error('offline') }]
+  ]
+  for (const [name, respond] of cases) {
+    const ui = await avatarUI({ respond })
+    const props = { publicKey: AUTHOR, picture: ui.picture, persist: true }
+    const key = ui.avatar.avatarKey(AUTHOR, ui.picture)
+    await failLadder(t, ui, props, key)
+    t.is(ui.missing.has(key), false, name + ' is not noted')
+  }
+  // 404 for most of the ladder, a 502 on the last attempt.
+  let answers = 0
+  const mixed = await avatarUI({ respond: (bytes) => response(bytes, ++answers < 6 ? 404 : 502) })
+  const mixedProps = { publicKey: AUTHOR, picture: mixed.picture, persist: true }
+  const mixedKey = mixed.avatar.avatarKey(AUTHOR, mixed.picture)
+  await failLadder(t, mixed, mixedProps, mixedKey)
+  t.is(mixed.missing.has(mixedKey), false, 'a last 502 is not noted')
+
+  const ui = await avatarUI()
+  const picture = { ...ui.picture, sha256: 'ee'.repeat(32) }
+  const key = ui.avatar.avatarKey(AUTHOR, picture)
+  await ui.render({ publicKey: AUTHOR, picture, persist: true })
+  ui.advance(120000)
+  await ui.render({ publicKey: AUTHOR, picture, persist: true })
+  t.is(ui.io.calls.length, 1, 'a mismatch is never retried')
+  t.is(ui.missing.has(key), false, 'nor noted')
+})
+
+test('Avatar: the last 404 answering after unmount is still noted', async (t) => {
+  let answers = 0
+  let answerLast = null
+  const ui = await avatarUI({
+    respond: (bytes) => {
+      if (++answers < 6) return response(bytes, 404)
+      return new Promise((resolve) => { answerLast = () => resolve(response(bytes, 404)) })
+    }
+  })
+  const props = { publicKey: AUTHOR, picture: ui.picture, persist: true }
+  const key = ui.avatar.avatarKey(AUTHOR, ui.picture)
+  await ui.render(props)
+  for (const delay of [2000, 5000, 15000, 30000]) {
+    ui.advance(delay)
+    await ui.render(props)
+  }
+  ui.advance(60000)
+  ui.renderNow(props)
+  await ui.flush()
+  t.ok(answerLast, 'the last fetch is in flight')
+  ui.unmount()
+  answerLast()
+  await ui.flush()
+  t.is(ui.io.calls.length, 6)
+  t.is(ui.missing.has(key), true, 'noted though the mount is gone')
+  t.is(ui.pendingTimers, 0, 'and nothing is scheduled')
+})
+
+test('Avatar: a later successful load of a noted photo clears it', async (t) => {
+  let gone = true
+  const ui = await avatarUI({ respond: (bytes) => response(bytes, gone ? 404 : 200) })
+  const props = { publicKey: AUTHOR, picture: ui.picture, persist: true }
+  const key = ui.avatar.avatarKey(AUTHOR, ui.picture)
+  await failLadder(t, ui, props, key)
+  t.is(ui.missing.has(key), true)
+  gone = false
+  ui.remount()
+  const tree = await ui.render(props)
+  t.ok(tree.props.children[1], 'a new mount loads it')
+  t.is(ui.missing.has(key), false, 'and clears the note')
+})
+
+test('useAvatarMissing renders again when the photo is noted or cleared, until unmount', async (t) => {
+  const ui = await avatarUI()
+  const { useAvatarMissing } = ui.exports
+  const key = ui.avatar.avatarKey(AUTHOR, ui.picture)
+  const Sheet = ({ publicKey, picture }) => useAvatarMissing(publicKey, picture)
+  const props = { publicKey: AUTHOR, picture: ui.picture }
+  t.is(ui.renderWith(Sheet, props), false)
+  let sets = ui.stateSets
+  ui.missing.note(key)
+  t.ok(ui.stateSets > sets, 'a note asks for a render')
+  t.is(ui.renderWith(Sheet, props), true)
+  sets = ui.stateSets
+  ui.missing.clear(key)
+  t.ok(ui.stateSets > sets, 'a clear asks for a render')
+  t.is(ui.renderWith(Sheet, props), false)
+  ui.unmount()
+  sets = ui.stateSets
+  ui.missing.note(key)
+  t.is(ui.stateSets, sets, 'no render after unmount')
+})
+
+test('useAvatarMissing reads missingAvatars for a valid own photo only', async (t) => {
+  const ui = await avatarUI()
+  const { useAvatarMissing } = ui.exports
+  const key = ui.avatar.avatarKey(AUTHOR, ui.picture)
+  t.is(useAvatarMissing(AUTHOR, ui.picture), false)
+  ui.missing.note(key)
+  t.is(useAvatarMissing(AUTHOR, ui.picture), true)
+  t.is(useAvatarMissing('zz', ui.picture), false, 'not for an invalid key')
+  t.is(useAvatarMissing(AUTHOR, null), false, 'nor without a photo')
+  t.is(useAvatarMissing(AUTHOR, { ...ui.picture, width: 256 }), false, 'nor for an invalid photo')
+  ui.missing.clear(key)
+  t.is(useAvatarMissing(AUTHOR, ui.picture), false)
 })
 
 test('Avatar: during a pending reload the failed URI put back in memory is not drawn', async (t) => {

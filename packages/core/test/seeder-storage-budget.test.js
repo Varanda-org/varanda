@@ -14,7 +14,7 @@ const { tmpDir } = require('./helpers/tmp')
 const { Seeder } = require('../lib/seeder')
 const { createCert, createSeederCert, generateAssociationKeyPair } = require('../lib/cert')
 const { createSwarm, joinAndFlush, topicFor, attachAdmission } = require('../lib/net')
-const { memberCertRecord, postRecord, mediaCoreRecord, MEDIA_BLOCK_BYTES } = require('../lib/records')
+const { memberCertRecord, postRecord, profileRecord, mediaCoreRecord, MEDIA_BLOCK_BYTES } = require('../lib/records')
 const { mediaHeader } = require('../lib/media')
 const { coreCharge } = require('../lib/storage-budget')
 const groups = require('./helpers/seeder-groups')
@@ -87,9 +87,10 @@ async function startSeeder (t, bootstrap, dataDir, opts) {
 }
 
 // A member on the swarm: its diary (certificate, one post of `text`, one
-// media-core record per media core) and `cores` raw media cores, each a
-// header naming the diary plus `blocks` blocks.
-async function member (t, bootstrap, assoc, { cores = 0, blocks = 1, text = 'oi' } = {}) {
+// media-core record per media core, or the records `declare(keys)` returns)
+// and `cores` raw media cores, each a header naming the diary plus `blocks`
+// blocks.
+async function member (t, bootstrap, assoc, { cores = 0, blocks = 1, text = 'oi', declare = null } = {}) {
   const store = new Corestore(tmpDir(t, 'varanda-client-'))
   await store.ready()
   t.teardown(() => store.close(), { force: true })
@@ -106,7 +107,8 @@ async function member (t, bootstrap, assoc, { cores = 0, blocks = 1, text = 'oi'
   }
   await diary.append(memberCertRecord(validCert(assoc, key)))
   await diary.append(postRecord({ text }))
-  for (const c of media) await diary.append(mediaCoreRecord({ key: hex(c.key) }))
+  const records = declare ? declare(media.map((c) => hex(c.key))) : media.map((c) => mediaCoreRecord({ key: hex(c.key) }))
+  for (const r of records) await diary.append(r)
 
   const swarm = createSwarm(localSwarmOptions(bootstrap))
   t.teardown(() => swarm.destroy(), { force: true })
@@ -746,5 +748,328 @@ test('storage budget: a group writer past its member\'s fair share backs off wit
   t.is(seeder.indexGroup(R).complete, true, 'still final')
   t.is(seeder.indexGroupSearch('cadeiras').complete, true)
   t.is(storageWarnings(events).length + shareWarnings(events).length, 0, 'no drop')
+  t.is(events.filter((e) => e.event === 'fatal').length, 0)
+})
+
+// Kept cores (the extras past a diary's latest MAX_MEDIA_CORES) yield
+// first: the fair share floor counts only the latest cores. Each core below
+// is a header, one MEDIA_BLOCK_BYTES block and a last block of 1000 bytes.
+
+function photoIn (core) {
+  return { core, mime: 'image/jpeg', start: 2, blocks: 1, bytes: 1000, sha256: 'ab'.repeat(32), width: 100, height: 100 }
+}
+
+function avatarIn (core) {
+  return { core, mime: 'image/jpeg', start: 2, blocks: 1, bytes: 1000, sha256: 'cd'.repeat(32), width: 512, height: 512 }
+}
+
+function declareShowing (count, shows) {
+  return (keys) => [...keys.slice(0, count).map((key) => mediaCoreRecord({ key })), ...shows(keys)]
+}
+
+function mediaEvent (events, key, reason, from = 0) {
+  const pred = (e) => e.key === key && (reason === 'admitted' ? e.event === 'media-admitted' : e.event === 'media-rejected' && e.reason === reason)
+  return until(() => events.slice(from).find(pred), { name: 'media ' + reason + ' ' + key.slice(0, 8), timeoutMs: 30000 })
+}
+
+function scanned (seeder, m) {
+  return until(() => {
+    const entry = seeder._served.get(m.key)
+    return entry && entry.scanned >= m.diary.length && Array.isArray(entry.kept) && seeder._inflight.size === 0 && seeder._mediaReserved.size === 0
+  }, { name: 'diário varrido' })
+}
+
+function purgedMedia (seeder, dataDir, key) {
+  return until(async () => seeder._drops.size === 0 && !seeder._media.has(key) && !(key in (readFile(dataDir).media || {})) && !(await stored(seeder, key)), { name: 'purgada ' + key.slice(0, 8) })
+}
+
+async function admitAll (seeder, events, m, assoc, keys) {
+  await admit(m, assoc)
+  for (const K of keys) await mediaEvent(events, K, 'admitted')
+  await scanned(seeder, m)
+}
+
+function mediaStorageFull (events, from = 0) {
+  return events.slice(from).filter((e) => e.event === 'media-rejected' && e.reason === 'storage-full').map((e) => e.key)
+}
+
+test('storage budget: a latest core growing past the share sheds the kept core, never the member, and the kept core is not fetched again in this serve', async (t) => {
+  t.timeout(150000)
+  const { bootstrap } = await testnet(t)
+  const assoc = makeAssociation()
+  const { dataDir } = prepareSeederDir(t, assoc)
+  const m = await member(t, bootstrap, assoc, { cores: 5, blocks: 2, declare: declareShowing(5, (keys) => [postRecord({ text: 'foto', media: [photoIn(keys[0])] })]) })
+  const [K0, ...latest] = m.mediaKeys
+  const cd = coreCharge(m.diary)
+  const cm = coreCharge(m.media[0])
+  // The diary and its five cores fit; one more block on a latest core
+  // passes the share, and K0 alone brings it back.
+  const storageMemberCap = cd + 5 * cm + 16384
+  const { seeder, events } = await startSeeder(t, bootstrap, dataDir, { associationKey: assoc.hex, storageBytes: GIB, storageMemberCap })
+  await admitAll(seeder, events, m, assoc, m.mediaKeys)
+  t.alike(seeder._served.get(m.key).kept, [{ key: K0, seq: 2 }], 'K0 is kept')
+  await until(() => seeder.stats().storage.used === cd + 5 * cm, { name: 'tudo cobrado' })
+
+  await m.media[4].append(b4a.alloc(MEDIA_BLOCK_BYTES, 9))
+  await mediaEvent(events, K0, 'storage-full')
+  await purgedMedia(seeder, dataDir, K0)
+  t.alike(seeder.admittedKeys(), [m.key], 'the member stays')
+  t.alike(seeder.mediaKeys().sort(), [...latest].sort(), 'its four latest cores stay')
+  t.alike(mediaStorageFull(events), [K0], 'only the kept core goes')
+  t.is(storageWarnings(events).length, 0, 'no owner dropped')
+  t.is(seeder.stats().storage.dropped, 0, 'a shed core is not a dropped owner')
+  const served = seeder._served.get(m.key)
+  if (!served) return
+  t.is(served.refused.get(K0), 2, 'remembered as refused at its seq')
+
+  // New peers and new records try the wanted cores again: K0 stays out.
+  const from = events.length
+  seeder._retryMedia(null)
+  await m.diary.append(postRecord({ text: 'mais' }))
+  await scanned(seeder, m)
+  seeder._retryMedia(null)
+  await until(() => seeder._inflight.size === 0 && seeder._mediaReserved.size === 0, { name: 'nada em admissão' })
+  t.ok(seeder._mediaWanted(m.key, seeder._served.get(m.key)).has(K0), 'K0 is still wanted')
+  t.absent(seeder._media.has(K0), 'not bound again')
+  t.absent(events.slice(from).some((e) => e.key === K0), 'not fetched again')
+  t.alike(seeder.admittedKeys(), [m.key])
+  t.is(events.filter((e) => e.event === 'fatal').length, 0)
+})
+
+test('storage budget: a new declaration past the share sheds the oldest kept core and is admitted', async (t) => {
+  t.timeout(150000)
+  const { bootstrap } = await testnet(t)
+  const assoc = makeAssociation()
+  const { dataDir } = prepareSeederDir(t, assoc)
+  // K0 and K1 are both shown, so K1 is kept once K5 pushes it out of the
+  // latest set and nothing goes 'unbound'.
+  const m = await member(t, bootstrap, assoc, {
+    cores: 6,
+    blocks: 2,
+    declare: declareShowing(5, (keys) => [postRecord({ text: 'a', media: [photoIn(keys[0])] }), postRecord({ text: 'b', media: [photoIn(keys[1])] })])
+  })
+  const K = m.mediaKeys
+  const cm = coreCharge(m.media[0])
+  // The diary (with the declaration to come) and five cores fit, not six.
+  const storageMemberCap = coreCharge(m.diary) + 5 * cm + Math.floor(cm / 2)
+  const { seeder, events } = await startSeeder(t, bootstrap, dataDir, { associationKey: assoc.hex, storageBytes: GIB, storageMemberCap })
+  await admitAll(seeder, events, m, assoc, K.slice(0, 5))
+  t.alike(seeder._served.get(m.key).kept, [{ key: K[0], seq: 2 }])
+  const from = events.length
+
+  await m.diary.append(mediaCoreRecord({ key: K[5] }))
+  const outcome = await until(() => events.slice(from).find((e) => e.key === K[5] && (e.event === 'media-admitted' || e.event === 'media-rejected')), { name: 'K5 decidido', timeoutMs: 30000 })
+  t.alike([outcome.event, outcome.reason], ['media-admitted', undefined], 'K5 is admitted')
+  if (outcome.event !== 'media-admitted') return
+  await purgedMedia(seeder, dataDir, K[0])
+  await scanned(seeder, m)
+  t.alike(mediaStorageFull(events, from), [K[0]], 'the oldest kept core went, with storage-full')
+  t.alike(seeder.mediaKeys().sort(), K.slice(1).sort(), 'K1 (kept now) and the four latest stay')
+  t.is(events.slice(from).filter((e) => e.event === 'media-rejected' && e.reason === 'unbound').length, 0)
+  t.alike(seeder.admittedKeys(), [m.key])
+  t.is(storageWarnings(events).length + shareWarnings(events).length, 0, 'no drop')
+  t.is(events.filter((e) => e.event === 'fatal').length, 0)
+})
+
+test('storage budget: over the budget, a kept core goes before any member; a restart at the same sizes drops nothing more', async (t) => {
+  t.timeout(180000)
+  const { bootstrap } = await testnet(t)
+  const assoc = makeAssociation()
+  const { dataDir } = prepareSeederDir(t, assoc)
+  const a = await member(t, bootstrap, assoc, { cores: 5, blocks: 2, declare: declareShowing(5, (keys) => [postRecord({ text: 'foto', media: [photoIn(keys[0])] })]) })
+  const b = await member(t, bootstrap, assoc, { cores: 1, blocks: 2 })
+  const K0 = a.mediaKeys[0]
+  const total = coreCharge(a.diary) + 5 * coreCharge(a.media[0]) + coreCharge(b.diary) + coreCharge(b.media[0])
+  // Everything fits; one more block on b's core passes the budget, and K0
+  // alone brings it under budget - reserve.
+  const storageBytes = total + 16384
+  const storageReserve = 8192
+  const opts = { associationKey: assoc.hex, storageBytes, storageReserve }
+  const first = await startSeeder(t, bootstrap, dataDir, opts)
+  const { seeder, events } = first
+  await admitAll(seeder, events, a, assoc, a.mediaKeys)
+  await admitAll(seeder, events, b, assoc, b.mediaKeys)
+  await until(() => seeder.stats().storage.used === total, { name: 'tudo cobrado' })
+  t.is(storageWarnings(events).length, 0)
+
+  await b.media[0].append(b4a.alloc(MEDIA_BLOCK_BYTES, 9))
+  await mediaEvent(events, K0, 'storage-full')
+  await purgedMedia(seeder, dataDir, K0)
+  t.alike(storageWarnings(events).map((e) => e.key || null), [null], 'one over-budget warning, no owner')
+  t.alike(mediaStorageFull(events), [K0], 'only the kept core goes')
+  t.alike(seeder.admittedKeys().sort(), [a.key, b.key].sort(), 'both members stay')
+  t.alike(seeder.mediaKeys().sort(), [...a.mediaKeys.slice(1), b.mediaKeys[0]].sort())
+  t.is(seeder.stats().storage.dropped, 0)
+  t.ok(seeder.stats().storage.used <= storageBytes - storageReserve)
+
+  await seeder.close()
+  const second = await startSeeder(t, bootstrap, dataDir, opts)
+  t.is(storageWarnings(second.events).length, 0, 'no drop at start')
+  t.alike(second.ready.admitted.sort(), [a.key, b.key].sort())
+  t.alike(second.seeder.mediaKeys().sort(), [...a.mediaKeys.slice(1), b.mediaKeys[0]].sort())
+  // K0 is wanted again in the new serve but no longer fits: refused, and
+  // nothing is shed for it.
+  await mediaEvent(second.events, K0, 'storage-full')
+  t.alike(mediaStorageFull(second.events), [K0])
+  t.alike(second.seeder.mediaKeys().sort(), [...a.mediaKeys.slice(1), b.mediaKeys[0]].sort())
+  t.is(storageWarnings(second.events).length, 0)
+  t.is(second.seeder.stats().storage.dropped, 0)
+  t.is(second.events.filter((e) => e.event === 'fatal').length, 0)
+})
+
+test('storage budget: a latest core takes the media slot of another diary\'s kept core', async (t) => {
+  t.timeout(150000)
+  const { bootstrap } = await testnet(t)
+  const assoc = makeAssociation()
+  const { dataDir } = prepareSeederDir(t, assoc)
+  const a = await member(t, bootstrap, assoc, { cores: 5, blocks: 1, declare: declareShowing(5, (keys) => [postRecord({ text: 'foto', media: [photoIn(keys[0])] })]) })
+  const b = await member(t, bootstrap, assoc, { cores: 1, blocks: 1 })
+  const K0 = a.mediaKeys[0]
+  const { seeder, events } = await startSeeder(t, bootstrap, dataDir, { associationKey: assoc.hex, storageBytes: GIB, maxMedia: 5 })
+  await admitAll(seeder, events, a, assoc, a.mediaKeys)
+  t.alike(seeder._served.get(a.key).kept, [{ key: K0, seq: 2 }])
+
+  await admit(b, assoc)
+  await mediaEvent(events, b.mediaKeys[0], 'admitted')
+  await purgedMedia(seeder, dataDir, K0)
+  t.alike(mediaStorageFull(events), [K0], 'a\'s kept core gave its slot')
+  t.alike(seeder.mediaKeys().sort(), [...a.mediaKeys.slice(1), b.mediaKeys[0]].sort())
+  t.alike(seeder.admittedKeys().sort(), [a.key, b.key].sort())
+  t.absent(events.some((e) => e.event === 'media-rejected' && e.reason === 'media-full'), 'no media-full')
+  t.is(events.filter((e) => e.event === 'fatal').length, 0)
+})
+
+test('storage budget: a core that is only kept once served over the cap goes itself, never another diary\'s kept core', async (t) => {
+  t.timeout(150000)
+  const { bootstrap } = await testnet(t)
+  const assoc = makeAssociation()
+  const { dataDir } = prepareSeederDir(t, assoc)
+  const a = await member(t, bootstrap, assoc, { cores: 5, blocks: 1, declare: declareShowing(5, (keys) => [postRecord({ text: 'foto', media: [photoIn(keys[0])] })]) })
+  const b = await member(t, bootstrap, assoc, { cores: 1, blocks: 1 })
+  const K0 = a.mediaKeys[0]
+  const Kb = b.mediaKeys[0]
+  // Stands for b re-declaring while Kb opens: Kb leaves b's latest set and
+  // stays wanted as a kept core.
+  let moved = false
+  let seederRef = null
+  const admitHook = async (key, step) => {
+    if (step !== 'open' || key !== Kb || seederRef === null) return
+    const entry = seederRef._served.get(b.key)
+    const decl = entry.latest.find((x) => x.key === Kb)
+    entry.latest = entry.latest.filter((x) => x.key !== Kb)
+    entry.kept = [...entry.kept, decl]
+    moved = true
+  }
+  const { seeder, events } = await startSeeder(t, bootstrap, dataDir, { associationKey: assoc.hex, storageBytes: GIB, maxMedia: 5, admitHook })
+  seederRef = seeder
+  await admitAll(seeder, events, a, assoc, a.mediaKeys)
+  t.alike(seeder._served.get(a.key).kept, [{ key: K0, seq: 2 }])
+  const from = events.length
+
+  await admit(b, assoc)
+  await mediaEvent(events, Kb, 'media-full', from)
+  await until(() => seeder._inflight.size === 0 && seeder._mediaReserved.size === 0 && seeder._drops.size === 0, { name: 'nada em admissão' })
+  t.ok(moved, 'Kb left the latest set during the open')
+  t.alike(mediaStorageFull(events, from), [], 'no kept core shed for it')
+  t.ok(seeder._media.has(K0) && seeder._mediaServed.has(K0), 'a\'s kept core stays bound and served')
+  t.absent(seeder._media.has(Kb), 'Kb is not bound')
+  t.alike(seeder.mediaKeys().sort(), [...a.mediaKeys].sort())
+  t.alike(seeder.admittedKeys().sort(), [a.key, b.key].sort())
+  t.is(events.filter((e) => e.event === 'fatal').length, 0)
+})
+
+test('storage budget: a latest core whose admission fails over a full media table sheds no kept core', async (t) => {
+  t.timeout(150000)
+  const { bootstrap } = await testnet(t)
+  const assoc = makeAssociation()
+  const { dataDir } = prepareSeederDir(t, assoc)
+  const b = await member(t, bootstrap, assoc, { cores: 5, blocks: 1, declare: declareShowing(5, (keys) => [postRecord({ text: 'foto', media: [photoIn(keys[0])] })]) })
+  const a = await member(t, bootstrap, assoc, { cores: 1, blocks: 1 })
+  const K0 = b.mediaKeys[0]
+  const { seeder, events } = await startSeeder(t, bootstrap, dataDir, { associationKey: assoc.hex, storageBytes: GIB, maxMedia: 6 })
+  await admitAll(seeder, events, b, assoc, b.mediaKeys)
+  await admitAll(seeder, events, a, assoc, a.mediaKeys)
+  t.alike(seeder._served.get(b.key).kept, [{ key: K0, seq: 2 }])
+  t.is(seeder.mediaKeys().length, 6, 'every slot is taken')
+  const from = events.length
+
+  // A latest core of a whose block 0 names b: the fetch succeeds and the
+  // header gate refuses it, after the slot check let it go over the cap.
+  const bad = a.store.get({ name: 'bad' })
+  await bad.ready()
+  await bad.append(b4a.from(JSON.stringify(mediaHeader({ diary: b.key }))))
+  await bad.append(b4a.alloc(1000, 3))
+  const badKey = hex(bad.key)
+  await a.diary.append(mediaCoreRecord({ key: badKey }))
+  await mediaEvent(events, badKey, 'wrong-diary', from)
+  await until(() => seeder._inflight.size === 0 && seeder._mediaReserved.size === 0 && seeder._drops.size === 0, { name: 'nada em admissão' })
+  t.absent(mediaStorageFull(events, from).includes(K0), 'b\'s kept core was not shed')
+  t.ok(seeder._media.has(K0) && seeder._mediaServed.has(K0), 'b\'s kept core stays bound and served')
+  t.alike(seeder.mediaKeys().sort(), [...b.mediaKeys, ...a.mediaKeys].sort())
+  t.absent(seeder._media.has(badKey), 'the refused core is not bound')
+  t.alike(seeder.admittedKeys().sort(), [a.key, b.key].sort())
+  t.is(events.filter((e) => e.event === 'fatal').length, 0)
+})
+
+test('storage budget: a core that just left the latest set gives its media slot to the new latest core', async (t) => {
+  t.timeout(150000)
+  const { bootstrap } = await testnet(t)
+  const assoc = makeAssociation()
+  const { dataDir } = prepareSeederDir(t, assoc)
+  // Four cores declared, K0 shown by a post; K4 is declared later.
+  const m = await member(t, bootstrap, assoc, { cores: 5, blocks: 1, declare: declareShowing(4, (keys) => [postRecord({ text: 'foto', media: [photoIn(keys[0])] })]) })
+  const K = m.mediaKeys
+  const { seeder, events } = await startSeeder(t, bootstrap, dataDir, { associationKey: assoc.hex, storageBytes: GIB, maxMedia: 4 })
+  await admitAll(seeder, events, m, assoc, K.slice(0, 4))
+  t.alike(seeder.mediaKeys().sort(), K.slice(0, 4).sort(), 'every slot is taken')
+  const from = events.length
+
+  await m.diary.append(mediaCoreRecord({ key: K[4] }))
+  const outcome = await until(() => events.slice(from).find((e) => e.key === K[4] && (e.event === 'media-admitted' || e.event === 'media-rejected')), { name: 'K4 decidido', timeoutMs: 30000 })
+  t.alike([outcome.event, outcome.reason], ['media-admitted', undefined], 'K4 is admitted')
+  if (outcome.event !== 'media-admitted') return
+  await purgedMedia(seeder, dataDir, K[0])
+  await scanned(seeder, m)
+  t.alike(mediaStorageFull(events, from), [K[0]], 'the core that left the latest set went, with storage-full')
+  t.ok(seeder._mediaServed.has(K[4]), 'the core just admitted is never shed')
+  t.alike(seeder.mediaKeys().sort(), K.slice(1).sort())
+  t.alike(seeder.admittedKeys(), [m.key], 'the member stays')
+  t.absent(events.some((e) => e.event === 'media-rejected' && e.reason === 'media-full'), 'no media-full')
+  t.is(storageWarnings(events).length + shareWarnings(events).length, 0, 'no drop')
+  t.is(events.filter((e) => e.event === 'fatal').length, 0)
+})
+
+test('storage budget: under share pressure the avatar core is the last extra to go', async (t) => {
+  t.timeout(150000)
+  const { bootstrap } = await testnet(t)
+  const assoc = makeAssociation()
+  const { dataDir } = prepareSeederDir(t, assoc)
+  // K0 holds the avatar and has the lower seq, so the plain oldest order
+  // would shed it first; K1 only a post shows.
+  const m = await member(t, bootstrap, assoc, {
+    cores: 6,
+    blocks: 2,
+    declare: declareShowing(6, (keys) => [profileRecord({ name: 'Ana', avatar: avatarIn(keys[0]) }), postRecord({ text: 'foto', media: [photoIn(keys[1])] })])
+  })
+  const [K0, K1] = m.mediaKeys
+  const cd = coreCharge(m.diary)
+  const cm = coreCharge(m.media[0])
+  const storageMemberCap = cd + 6 * cm + 16384
+  const { seeder, events } = await startSeeder(t, bootstrap, dataDir, { associationKey: assoc.hex, storageBytes: GIB, storageMemberCap })
+  await admitAll(seeder, events, m, assoc, m.mediaKeys)
+  const entry = seeder._served.get(m.key)
+  t.is(entry.avatarCore, K0)
+  t.alike(entry.kept.map((c) => c.key).sort(), [K0, K1].sort())
+  t.ok(seeder._media.get(K0).seq < seeder._media.get(K1).seq, 'the avatar core is the older one')
+
+  await m.media[5].append(b4a.alloc(MEDIA_BLOCK_BYTES, 9))
+  const shed = await until(() => events.find((e) => e.event === 'media-rejected' && e.reason === 'storage-full' && (e.key === K0 || e.key === K1)), { name: 'extra fora', timeoutMs: 30000 })
+  t.is(shed.key, K1, 'the post-only core goes first')
+  if (shed.key !== K1) return
+  await purgedMedia(seeder, dataDir, K1)
+  t.alike(mediaStorageFull(events), [K1], 'the post-only core went')
+  t.ok(seeder._media.has(K0), 'the avatar core stays')
+  t.alike(seeder.admittedKeys(), [m.key])
+  t.is(storageWarnings(events).length, 0)
   t.is(events.filter((e) => e.event === 'fatal').length, 0)
 })

@@ -10,6 +10,9 @@ const {
   validateMediaHeader,
   mediaHeader,
   latestMediaCores,
+  MAX_MEDIA_KEPT,
+  MAX_MEDIA_BOUND,
+  keptMediaCores,
   followSet,
   hasFollowRecords,
   isOwnMediaCore
@@ -22,10 +25,18 @@ const K2 = '2'.repeat(64)
 const K3 = '3'.repeat(64)
 const K4 = '4'.repeat(64)
 const K5 = '5'.repeat(64)
+const MORE = ['6', '7', '8', '9', 'b'].map((c) => c.repeat(64))
 const AT = '2026-01-01T00:00:00.000Z'
 const DESC = { core: K1, mime: 'image/webp', start: 1, blocks: 3, bytes: 70000, sha256: 'f'.repeat(64), width: 1080, height: 1350 }
 
 const mc = (seq, key) => ({ seq, record: { type: 'media-core', key, at: AT } })
+// Declares `keys` in order (seq 1, 2, ...): the latest set, as the seeder
+// reads it, and its decls map.
+function declared (keys) {
+  const latest = latestMediaCores(keys.map((key, i) => mc(i + 1, key)), DIARY)
+  const decls = new Map(keys.map((key, i) => [key, { seq: i + 1 }]))
+  return { latest, decls }
+}
 const fo = (seq, key, on) => ({ seq, record: { type: 'follow', key, on, at: AT } })
 
 function hostileEntries () {
@@ -97,6 +108,79 @@ test('latestMediaCores: valid records, deduplicated, newest first, at most n', (
   for (const n of [-1, 1.5, '2', null]) t.alike(latestMediaCores(entries, DIARY, n), [], 'n ' + n)
 })
 
+test('keptMediaCores: referenced cores outside the latest set, newest first', (t) => {
+  t.is(MAX_MEDIA_KEPT, 4)
+  t.is(MAX_MEDIA_BOUND, 8)
+  const keys = [K1, K2, K3, K4, K5, MORE[0], MORE[1]]
+  const { latest, decls } = declared(keys)
+  t.alike(latest.map((c) => c.key), [MORE[1], MORE[0], K5, K4])
+  t.alike(keptMediaCores(latest, decls, new Map([[K1, 1], [K2, 3]])), [{ key: K2, seq: 2 }, { key: K1, seq: 1 }])
+  t.alike(keptMediaCores(latest, decls, new Map([[K1, 1], [K5, 2], [MORE[1], 1]])), [{ key: K1, seq: 1 }], 'a latest core is never kept')
+  t.alike(keptMediaCores(latest, decls, new Map()), [])
+})
+
+test('keptMediaCores: at most n, the newest outside the latest set', (t) => {
+  const keys = [K1, K2, K3, K4, K5, ...MORE]
+  const { latest, decls } = declared(keys)
+  const all = new Map(keys.map((k) => [k, 1]))
+  t.alike(keptMediaCores(latest, decls, all), [{ key: MORE[0], seq: 6 }, { key: K5, seq: 5 }, { key: K4, seq: 4 }, { key: K3, seq: 3 }])
+  t.alike(keptMediaCores(latest, decls, all, { n: 1 }), [{ key: MORE[0], seq: 6 }])
+  t.alike(keptMediaCores(latest, decls, all, { n: 0 }), [])
+  for (const n of [-1, 1.5, '2', null, NaN]) t.alike(keptMediaCores(latest, decls, all, { n }), [], 'n ' + n)
+  t.alike(keptMediaCores(latest, decls, new Set(keys)), keptMediaCores(latest, decls, all), 'a Set agrees with a Map')
+})
+
+test('keptMediaCores: a re-declared core leaves the kept list', (t) => {
+  const entries = [K1, K2, K3, K4, K5, MORE[0]].map((key, i) => mc(i + 1, key)).concat([mc(7, K1)])
+  const latest = latestMediaCores(entries, DIARY)
+  const decls = new Map([[K1, { seq: 7 }], [K2, { seq: 2 }], [K3, { seq: 3 }], [K4, { seq: 4 }], [K5, { seq: 5 }], [MORE[0], { seq: 6 }]])
+  t.ok(latest.some((c) => c.key === K1))
+  t.alike(keptMediaCores(latest, decls, new Set([K1, K2, K3])), [{ key: K3, seq: 3 }, { key: K2, seq: 2 }])
+})
+
+test('keptMediaCores: unknown keys, zero counts and bad seqs are left out', (t) => {
+  const keys = [K1, K2, K3, K4, K5, MORE[0], MORE[1]]
+  const { latest, decls } = declared(keys)
+  decls.set(K3, { seq: 3.5 })
+  const referenced = new Map([[K1, 1], [K2, 0], [K3, 1], [MORE[2], 1], [K5, -1]])
+  t.alike(keptMediaCores(latest, decls, referenced), [{ key: K1, seq: 1 }])
+  decls.set(K2, null)
+  t.alike(keptMediaCores(latest, decls, new Set([K1, K2])), [{ key: K1, seq: 1 }])
+})
+
+test('keptMediaCores: held cores, referenced first, then newest', (t) => {
+  const keys = [K1, K2, K3, K4, K5, ...MORE.slice(0, 4)]
+  const { latest, decls } = declared(keys)
+  // Outside latest: K1..K5 (seq 1..5).
+  const held = [K1, K2, K3, K4, K5]
+  t.alike(keptMediaCores(latest, decls, new Map([[K1, 1]]), { held }), [{ key: K1, seq: 1 }, { key: K5, seq: 5 }, { key: K4, seq: 4 }, { key: K3, seq: 3 }])
+  t.alike(keptMediaCores(latest, decls, new Set([K1]), { held: new Set(held) }), keptMediaCores(latest, decls, new Map([[K1, 1]]), { held }))
+  const out = keptMediaCores(latest, decls, new Map([[K5, 1]]), { held: [K1, K2, MORE[3]] })
+  t.alike(out, [{ key: K2, seq: 2 }, { key: K1, seq: 1 }], 'a referenced core that is not held is never returned')
+  t.alike(keptMediaCores(latest, decls, new Map(), { held: [] }), [])
+  t.alike(keptMediaCores(latest, decls, new Map([[K1, 1]]), { held, n: 0 }), [])
+})
+
+test('keptMediaCores: the first core takes the first slot', (t) => {
+  const keys = [K1, K2, K3, K4, K5, ...MORE.slice(0, 4)]
+  const { latest, decls } = declared(keys)
+  // Outside latest: K1..K5 (seq 1..5).
+  const referenced = new Map(keys.slice(0, 5).map((k) => [k, 1]))
+  t.alike(keptMediaCores(latest, decls, referenced, { first: K1 }), [{ key: K1, seq: 1 }, { key: K5, seq: 5 }, { key: K4, seq: 4 }, { key: K3, seq: 3 }])
+  t.alike(keptMediaCores(latest, decls, referenced, { first: K1, n: 0 }), [])
+  t.alike(keptMediaCores(latest, decls, referenced, { first: K1, n: 1 }), [{ key: K1, seq: 1 }])
+  const notReferenced = new Map([[K2, 1], [K3, 1], [K4, 1], [K5, 1]])
+  t.alike(keptMediaCores(latest, decls, notReferenced, { first: K1 }), keptMediaCores(latest, decls, notReferenced), 'an unreferenced first changes nothing')
+  t.alike(keptMediaCores(latest, decls, new Map([[K1, 1], [K2, 1]]), { held: [K1, K2, K3], first: K1 }), [{ key: K1, seq: 1 }, { key: K2, seq: 2 }, { key: K3, seq: 3 }], 'a held and referenced first goes first')
+  t.alike(keptMediaCores(latest, decls, new Map([[K2, 1]]), { held: [K1, K2, K3], first: K3 }), [{ key: K2, seq: 2 }, { key: K3, seq: 3 }, { key: K1, seq: 1 }], 'a held first nothing shows keeps its place')
+  t.alike(keptMediaCores(latest, decls, new Map([[K2, 1], [K3, 1], [K4, 1], [K5, 1]]), { held: [K1, K2, K3, K4, K5], first: K1 }), [{ key: K5, seq: 5 }, { key: K4, seq: 4 }, { key: K3, seq: 3 }, { key: K2, seq: 2 }], 'an unreferenced held first never pushes out a referenced core')
+  t.alike(keptMediaCores(latest, decls, new Map(), { held: [K2, K3], first: K1 }), [{ key: K3, seq: 3 }, { key: K2, seq: 2 }], 'a first that is not held changes nothing')
+  const inLatest = MORE[3]
+  referenced.set(inLatest, 1)
+  t.alike(keptMediaCores(latest, decls, referenced, { first: inLatest }), keptMediaCores(latest, decls, referenced), 'a first inside latest changes nothing')
+  for (const first of [null, 1, {}, 'x']) t.alike(keptMediaCores(latest, decls, referenced, { first }), keptMediaCores(latest, decls, referenced))
+})
+
 test('followSet: last op per key wins, own key ignored, sorted', (t) => {
   const own = DIARY
   const entries = [
@@ -148,5 +232,24 @@ test('hostile input never throws', (t) => {
   t.alike(followSet(hostile.concat([fo(9, K2, true)]), DIARY), [K2])
   t.ok(hasFollowRecords(hostile.concat([fo(9, K2, true)])))
   t.absent(isOwnMediaCore(new Proxy({}, { getPrototypeOf () { throw new Error('boom') } }), [K1]))
+  const { latest, decls } = declared([K1, K2, K3, K4, K5])
+  const ref = new Set([K1])
+  t.alike(keptMediaCores(latest, decls, ref), [{ key: K1, seq: 1 }])
+  const getter = {}
+  Object.defineProperty(getter, 'seq', { enumerable: true, get () { throw new Error('boom') } })
+  const boom = new Proxy([], { get () { throw new Error('boom') } })
+  const cases = [
+    [null, decls, ref],
+    [latest, null, ref],
+    [latest, Object.fromEntries(decls), ref],
+    [latest, decls, null],
+    [latest, decls, [K1]],
+    [latest, new Map([[K1, getter]]), ref],
+    [boom, decls, ref],
+    [latest, decls, ref, { held: 'x' }],
+    [latest, decls, ref, { held: boom }],
+    [latest, decls, ref, null]
+  ]
+  for (const args of cases) t.alike(keptMediaCores(...args), [])
   t.absent(isOwnMediaCore(DESC, new Proxy([], { get () { throw new Error('boom') } })))
 })

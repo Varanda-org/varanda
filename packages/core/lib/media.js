@@ -98,6 +98,65 @@ function latestMediaCores (entries, diaryHex, n = MAX_MEDIA_CORES) {
   }
 }
 
+// A seeder keeps a core that fell out of the latest set while a live record of
+// the diary still shows it, so the cores it holds per diary stay bounded.
+const MAX_MEDIA_KEPT = 4
+const MAX_MEDIA_BOUND = MAX_MEDIA_CORES + MAX_MEDIA_KEPT
+
+// The declared cores outside `latest` worth keeping, newest seq first (ties to
+// the smaller key), at most n: [{ key, seq }]. `decls` maps core hex -> { seq };
+// `referenced` is a Map core hex -> count or a Set of core hex. With `held`
+// null, the referenced candidates; with `held` (a Set or an array), only the
+// held candidates, referenced first. Each mode iterates its own input, so the
+// cost follows the referenced or held cores, never every declaration.
+function keptMediaCores (latest, decls, referenced, opts = {}) {
+  try {
+    const { held = null, n = MAX_MEDIA_KEPT, first = null } = opts
+    if (!Number.isSafeInteger(n) || n < 0) return []
+    if (!Array.isArray(latest) || !(decls instanceof Map)) return []
+    const refIsSet = referenced instanceof Set
+    if (!refIsSet && !(referenced instanceof Map)) return []
+    if (held !== null && !(held instanceof Set) && !Array.isArray(held)) return []
+    const inLatest = new Set()
+    for (const c of latest) {
+      if (c !== null && typeof c === 'object' && typeof c.key === 'string') inLatest.add(c.key)
+    }
+    const isReferenced = (key) => {
+      if (refIsSet) return referenced.has(key)
+      const count = referenced.get(key)
+      return typeof count === 'number' && count > 0
+    }
+    const picked = new Map()
+    const consider = (key) => {
+      if (typeof key !== 'string' || picked.has(key) || inLatest.has(key) || !decls.has(key)) return
+      const decl = decls.get(key)
+      if (decl === null || typeof decl !== 'object') return
+      const seq = decl.seq
+      if (!Number.isSafeInteger(seq)) return
+      if (held === null && !isReferenced(key)) return
+      picked.set(key, { key, seq, ref: held === null || isReferenced(key) })
+    }
+    if (held === null) {
+      for (const key of referenced.keys()) consider(key)
+    } else {
+      for (const key of held) consider(key)
+    }
+    const list = [...picked.values()].sort((a, b) => {
+      if (a.ref !== b.ref) return a.ref ? -1 : 1
+      if (a.seq !== b.seq) return b.seq - a.seq
+      return a.key < b.key ? -1 : a.key > b.key ? 1 : 0
+    })
+    // The avatar is the most visible item and its core is usually the oldest,
+    // so it ranks first among kept cores. Only while referenced: a held avatar
+    // core nothing shows must not push out a core a live record still shows.
+    const at = typeof first === 'string' ? list.findIndex((c) => c.key === first) : -1
+    if (at > 0 && list[at].ref) list.unshift(list.splice(at, 1)[0])
+    return list.slice(0, n).map(({ key, seq }) => ({ key, seq }))
+  } catch {
+    return []
+  }
+}
+
 // The followed keys, sorted: `follow` records replayed in seq order, the last
 // one per key wins; the own key is ignored.
 function followSet (entries, ownHex) {
@@ -156,6 +215,9 @@ module.exports = {
   validateMediaHeader,
   mediaHeader,
   latestMediaCores,
+  MAX_MEDIA_KEPT,
+  MAX_MEDIA_BOUND,
+  keptMediaCores,
   followSet,
   followRecordKeys,
   hasFollowRecords,

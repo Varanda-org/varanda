@@ -10,7 +10,11 @@
 // 512x512), and only a blob: URL (web) or a cache file:// URI (native, from
 // ../media/display) is ever drawn. Retryable failures retry on the
 // ladder of ../media/cache.js while mounted; any final failure leaves the
-// initials. A fetched image that does not render is loaded once more per
+// initials. A photo still answering 404 after the whole ladder is noted in
+// missingAvatars (cleared by a later load of the same key, a kept copy
+// included), so Editar perfil can say the own photo is gone when the ladder
+// ran in another Avatar of the same key, such as the profile header, while
+// the sheet was closed (useAvatarMissing). A fetched image that does not render is loaded once more per
 // mount (avatarErrorStep), then leaves the initials. localUri (a blob: URL
 // the editor just made) is drawn as is. Without a hosted node nothing is fetched.
 // persist is false for authors the device does not follow (cache: 'no-store'
@@ -42,7 +46,7 @@ import { useHosted, useMemberKey, useNodeHandle } from '../node'
 import { validPrivateGroupImage } from '../groupImage'
 import { avatarColorOf } from '../format'
 import { avatarKey, fetchAvatarBytes, validAvatar } from '../media/avatar'
-import { createMediaCache, onRevokedRanges, retryDelay } from '../media/cache'
+import { createMediaCache, gaveUpMissing, missingAvatars, onRevokedRanges, retryDelay } from '../media/cache'
 import { revokeUrl, urlFromBytes } from '../media/display'
 import * as display from '../media/display'
 import { chatMediaKey, onChatMediaReturn, pinChatMedia, sourceFor } from '../media/chatMedia'
@@ -146,6 +150,9 @@ function useAvatarUrl (publicKey, picture, persist) {
   useEffect(() => {
     if (!key) return
     if (autoRef.current.key !== key) autoRef.current = { key, done: 0 }
+    // This load's own count: a late answer after a key change must not read
+    // the next key's ladder.
+    const auto = autoRef.current
     let alive = true
     let timer = null
     const pending = refreshRef.current
@@ -185,13 +192,16 @@ function useAvatarUrl (publicKey, picture, persist) {
     cache.get(key, load).then(
       (url) => {
         if (refreshRef.current !== null && refreshRef.current.key === key) refreshRef.current = null
+        missingAvatars.clear(key)
         if (alive) setResult({ key, url })
       },
       (err) => {
-        if (!alive) return
-        const delay = retryDelay(err, autoRef.current.done)
-        if (delay === null) return
-        autoRef.current.done++
+        const delay = retryDelay(err, auto.done)
+        // Before the alive check: the last 404 may answer after this mount
+        // went, and the sheet still needs to know.
+        if (delay === null && gaveUpMissing(err, auto.done)) missingAvatars.note(key)
+        if (!alive || delay === null) return
+        auto.done++
         timer = setTimeout(() => { if (alive) setAttempt((n) => n + 1) }, delay)
       }
     )
@@ -216,6 +226,17 @@ function useAvatarUrl (publicKey, picture, persist) {
     setAttempt((n) => n + 1)
   }
   return { url: key !== null && result.key === key && isShownUrl(result.url) ? result.url : null, key, reload: key !== null ? reload : null }
+}
+
+// -> true while the photo of (publicKey, picture) is in missingAvatars. A
+// store subscription, not a per-mount flag: the ladder runs in whichever
+// Avatar of the same key stays mounted (the profile header, say), and may
+// end while this screen is closed.
+export function useAvatarMissing (publicKey, picture) {
+  const key = typeof publicKey === 'string' && /^[0-9a-f]{64}$/i.test(publicKey) && validAvatar(picture) ? avatarKey(publicKey, picture) : null
+  const [, setVersion] = useState(0)
+  useEffect(() => missingAvatars.subscribe(() => setVersion((n) => n + 1)), [])
+  return key !== null && missingAvatars.has(key)
 }
 
 const HEX64 = /^[0-9a-f]{64}$/
