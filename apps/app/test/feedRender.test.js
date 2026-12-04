@@ -371,8 +371,9 @@ test('only the photo viewer zooms and drags to close', (t) => {
 test('RefreshableList treats web keyboard scrolls and mouse presses as user gestures', (t) => {
   const src = read('ui/RefreshableList.js')
   const start = src.indexOf("node.addEventListener('wheel', onWheel, { passive: true })")
-  const effect = src.slice(src.lastIndexOf('useEffect(', start), src.indexOf('}, [distance, progress, notifyUserScroll])', start))
-  t.ok(effect.length > 0, 'the web wheel effect is found')
+  const end = src.indexOf('}, [distance, progress, notifyUserScroll, gestureStep])', start)
+  const effect = src.slice(src.lastIndexOf('useEffect(', start), end)
+  t.ok(start > 0 && end > start, 'the web wheel effect is found')
   for (const [name, fn] of [['keydown', 'onKeyDown'], ['mousedown', 'onMouseDown']]) {
     t.ok(effect.includes(`node.addEventListener('${name}', ${fn}, { passive: true })`), name + ' is listened to')
     t.ok(effect.includes(`node.removeEventListener('${name}', ${fn}, { passive: true })`), name + ' is removed on cleanup')
@@ -380,7 +381,12 @@ test('RefreshableList treats web keyboard scrolls and mouse presses as user gest
   const keys = effect.slice(effect.indexOf('const onKeyDown'), effect.indexOf('const onMouseDown'))
   for (const key of ["'ArrowUp'", "'PageUp'", "'Home'", 'e.shiftKey']) t.ok(keys.includes(key), key + ' leaves the end')
   t.ok(keys.includes('notifyUserScroll()'), 'a key notifies the gesture')
-  t.ok(effect.includes('const onMouseDown = () => notifyUserScroll()'), 'a press notifies the gesture')
+  const press = effect.slice(effect.indexOf('const onMouseDown'), effect.indexOf('const onMouseUp'))
+  t.ok(press.includes('notifyUserScroll()'), 'a press notifies the gesture')
+  t.ok(press.includes("gestureStep('hold')"), 'a press holds the gesture until the button comes up')
+  t.ok(effect.includes("const onMouseUp = () => gestureStep('release')"), 'the button coming up releases it')
+  t.ok(effect.includes("view.addEventListener('mouseup', onMouseUp, { passive: true })"), 'the release is heard outside the list')
+  t.ok(effect.includes("view.removeEventListener('mouseup', onMouseUp, { passive: true })"), 'the release listener is removed on cleanup')
   t.ok(effect.includes("node.removeEventListener('wheel', onWheel, { passive: true })"), 'the wheel listener stays')
 })
 

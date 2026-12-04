@@ -240,6 +240,102 @@ test('chat scrolling keeps arrivals away and hides the jump button at the end', 
   }
 })
 
+test('a drag that comes to rest at the end pins it again, so a row that grows later is followed', async (t) => {
+  const { atEnd, awayAfterFrame } = await import('../src/readPosition.js')
+  const { pinToEnd } = await import('../src/dm-screen.js')
+  const { olderInitial, olderStep } = await import('../src/olderTrigger.js')
+  for (const file of ['Grupo', 'Mensagem']) {
+    const src = source('screens/' + file + '.js')
+    let heading = false
+    const env = {
+      useCallback: (fn) => fn,
+      pinToEnd,
+      atEnd,
+      awayAfterFrame,
+      openHeading: () => heading,
+      olderStep,
+      olderState: { current: olderInitial() },
+      userScrolled: { current: false },
+      olderLive: { current: { hasNext: false, loading: false, failed: false, loadOlder: null } },
+      clearKeyboardTimers () {},
+      keyboardTimers: { current: [] },
+      openRun: { current: { started: false, watch: false } },
+      settleOpen () {},
+      scrollFrame: { current: {} },
+      setShowJump () {},
+      endPin: { current: { pinned: true, newest: 'b', lastY: null } },
+      lastY: { current: null },
+      atBottom: { current: true },
+      away: { current: false },
+      latestKeyRef: { current: 'b' }
+    }
+    env.releaseEnd = () => { env.endPin.current = pinToEnd(env.endPin.current, { kind: 'user' }) }
+    const start = src.indexOf('  const userScroll =')
+    const { track, scroll, rest } = runInNewContext(src.slice(start, src.indexOf('  useEffect(', start)) + '\n;({ track: trackBottom, scroll: userScroll, rest: restEnd })', env)
+    let follows = 0
+    const followStart = src.indexOf('  const followEnd =')
+    const follow = runInNewContext(src.slice(followStart, src.indexOf('  const releaseEnd =', followStart)) + '\nfollowEnd', {
+      ...env,
+      listRef: { current: { scrollToEnd: () => follows++ } },
+      settleTimer: { current: null },
+      clearTimeout () {},
+      setTimeout: () => 1
+    })
+    let content = 1600
+    const frame = (y) => track({ y, contentHeight: content, layoutHeight: 400 })
+    // onContentSizeChange: a photo, a card or a player in the last row loads.
+    const grow = (by) => {
+      content += by
+      env.scrollFrame.current.known = content
+      env.scrollFrame.current.contentHeight = content
+      follow()
+    }
+    frame(1200)
+    scroll()
+    t.absent(env.endPin.current.pinned, file + ' the drag releases the pin when it begins')
+    frame(900)
+    frame(500)
+    t.ok(env.away.current)
+    frame(900)
+    frame(1200)
+    t.absent(env.away.current, file + ' back at the end')
+    t.absent(env.endPin.current.pinned, file + ' still released until the drag comes to rest')
+    rest()
+    t.ok(env.endPin.current.pinned, file + ' the rest at the end pins it again')
+    grow(200)
+    t.is(follows, 1, file + ' the row that grew is followed to the end')
+
+    // A drag that comes to rest away from the end stays released.
+    frame(1400)
+    scroll()
+    frame(1000)
+    frame(700)
+    rest()
+    t.absent(env.endPin.current.pinned, file + ' a rest away from the end keeps the release')
+    grow(200)
+    t.is(follows, 1, file + ' nothing pulls the reader down')
+    t.ok(env.away.current)
+
+    // An older page grew the list above a frame that still carries the old
+    // height: by the known height the view is not at the end.
+    frame(content - 400)
+    scroll()
+    env.scrollFrame.current.known = content + 1500
+    rest()
+    t.absent(env.endPin.current.pinned, file + ' a stale frame is not the end')
+
+    // The opening still heads for an unread row: its clamp is not the end.
+    heading = true
+    env.scrollFrame.current.known = content
+    frame(content - 400)
+    rest()
+    t.absent(env.endPin.current.pinned, file + ' no pin while the landing is on its way')
+    heading = false
+    rest()
+    t.ok(env.endPin.current.pinned)
+  }
+})
+
 test('an estimate scroll that clamps at the end during the landing does not let a new row pull the view down', async (t) => {
   const { atEnd, awayAfterFrame } = await import('../src/readPosition.js')
   const { pinToEnd } = await import('../src/dm-screen.js')

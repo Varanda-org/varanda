@@ -48,6 +48,7 @@ import { useNodeHandle } from '../node'
 import { beginRenderPhase, bootMark, bootMarkOnce, createFrameStats, endRenderPhase, frameLine, frameSummary, monotonicNow, onRenderProfile, perfEnabled, perfOn, rowStatsLine } from '../perfMarks'
 import { SETTLE_MS, claimScroll, createScrollDriver, scrollWanted } from '../perfScroll'
 import { anchorShift, isPrepend, pickAnchor } from '../webAnchor'
+import { NO_GESTURE, restStep } from '../scrollRest'
 import { Spinner } from './index'
 import { Icon } from './Icon'
 import { useThumbnailPrefetch } from './MediaView'
@@ -200,6 +201,7 @@ export function RefreshableList ({
   onLayout: onListLayout,
   onUserScroll,
   onDragState,
+  onScrollRest,
   onScrollToIndexFailed,
   onViewableItemsChanged,
   mediaPersistOf
@@ -254,6 +256,29 @@ export function RefreshableList ({
   userScroll.current = onUserScroll
   const notifyUserScroll = useCallback(() => {
     if (typeof userScroll.current === 'function') userScroll.current()
+  }, [])
+  // A person's scroll that came to rest (src/scrollRest.js), for lists that
+  // ask. Native feeds it the scroll view's drag and momentum events; the web
+  // has none, so its touch, mouse, wheel and key handlers stand in.
+  const scrollRest = useRef(onScrollRest)
+  scrollRest.current = onScrollRest
+  const gesture = useRef(NO_GESTURE)
+  const restTimer = useRef(null)
+  const gestureStep = useCallback((kind) => {
+    if (typeof scrollRest.current !== 'function') return
+    const r = restStep(gesture.current, { kind, now: Date.now() })
+    gesture.current = r.state
+    if (r.wait !== null || r.state.phase !== 'coast') {
+      clearTimeout(restTimer.current)
+      restTimer.current = null
+    }
+    if (r.wait !== null) {
+      restTimer.current = setTimeout(() => {
+        restTimer.current = null
+        gestureStep('tick')
+      }, r.wait)
+    }
+    if (r.rest) scrollRest.current()
   }, [])
   // Dev perf only: the first rows mark and the scripted scroll (src/perfScroll).
   const profiled = (node) => perfOn && perfId ? <PerfListId.Provider value={perfId}><Profiler id={'list:' + perfId} onRender={onRenderProfile}>{node}</Profiler></PerfListId.Provider> : node
@@ -515,6 +540,8 @@ export function RefreshableList ({
       layoutTimer.current = null
       if (unstartedTimer.current) clearTimeout(unstartedTimer.current)
       unstartedTimer.current = null
+      clearTimeout(restTimer.current)
+      restTimer.current = null
       if (anim.current) anim.current.stop()
     }
   }, [])
@@ -585,6 +612,7 @@ export function RefreshableList ({
     const onWheel = (e) => {
       // A pinch zoom (ctrlKey) or a touch pull in progress is not a wheel pull.
       if (e.ctrlKey || touch.current !== null) return
+      gestureStep('nudge')
       const now = Date.now()
       if (!userTouch.current && (userWheelAt.current === null || now - userWheelAt.current > WHEEL_DECAY_MS)) notifyUserScroll()
       userWheelAt.current = now
@@ -611,19 +639,29 @@ export function RefreshableList ({
     // A keyboard scroll moves in small smooth steps that never look like a
     // move up to the frame heuristic, and a scrollbar drag has no wheel.
     const onKeyDown = (e) => {
+      gestureStep('nudge')
       if (e.key === 'ArrowUp' || e.key === 'PageUp' || e.key === 'Home' || (e.key === ' ' && e.shiftKey)) notifyUserScroll()
     }
-    const onMouseDown = () => notifyUserScroll()
+    // A scrollbar drag holds the gesture until the button comes up, which can
+    // happen outside the list.
+    const onMouseDown = () => {
+      notifyUserScroll()
+      gestureStep('hold')
+    }
+    const onMouseUp = () => gestureStep('release')
+    const view = node.ownerDocument ? node.ownerDocument.defaultView : null
     node.addEventListener('wheel', onWheel, { passive: true })
     node.addEventListener('keydown', onKeyDown, { passive: true })
     node.addEventListener('mousedown', onMouseDown, { passive: true })
+    if (view) view.addEventListener('mouseup', onMouseUp, { passive: true })
     return () => {
       node.removeEventListener('wheel', onWheel, { passive: true })
       node.removeEventListener('keydown', onKeyDown, { passive: true })
       node.removeEventListener('mousedown', onMouseDown, { passive: true })
+      if (view) view.removeEventListener('mouseup', onMouseUp, { passive: true })
       reset()
     }
-  }, [distance, progress, notifyUserScroll])
+  }, [distance, progress, notifyUserScroll, gestureStep])
 
   // A ref, so a new callback each render does not rebuild onScroll.
   const scrollFrame = useRef(onScrollFrame)
@@ -662,6 +700,7 @@ export function RefreshableList ({
   const onScroll = useCallback((e) => {
     const ne = e.nativeEvent
     if (FRAMES_PERF) sampleFrames()
+    gestureStep('frame')
     if (typeof scrollFrame.current === 'function') {
       scrollFrame.current({ y: ne.contentOffset.y, contentHeight: ne.contentSize.height, layoutHeight: ne.layoutMeasurement.height })
     }
@@ -675,7 +714,7 @@ export function RefreshableList ({
       dry.current = 0
       setPaused(false)
     }
-  }, [check, paused, sampleFrames])
+  }, [check, paused, sampleFrames, gestureStep])
   const contentSizeChange = useRef(onContentSizeChange)
   contentSizeChange.current = onContentSizeChange
   // Short lists never scroll: their end reach comes from laying them out.
@@ -828,13 +867,34 @@ export function RefreshableList ({
   dragState.current = onDragState
   const dragBegin = useCallback(() => dragState.current?.(true), [])
   const dragEnd = useCallback(() => dragState.current?.(false), [])
-  const touchStartDrag = useCallback((e) => { onTouchStart(e); dragBegin() }, [onTouchStart, dragBegin])
+  const touchStartDrag = useCallback((e) => {
+    onTouchStart(e)
+    dragBegin()
+    gestureStep('hold')
+  }, [onTouchStart, dragBegin, gestureStep])
   const touchEndDrag = useCallback((e) => {
     onTouchEnd(e)
-    if (!e.nativeEvent.touches || e.nativeEvent.touches.length === 0) dragEnd()
-  }, [onTouchEnd, dragEnd])
-  const touchCancelDrag = useCallback(() => { onTouchCancel(); dragEnd() }, [onTouchCancel, dragEnd])
-  const nativeDragBegin = useCallback(() => { notifyUserScroll(); dragBegin() }, [notifyUserScroll, dragBegin])
+    if (!e.nativeEvent.touches || e.nativeEvent.touches.length === 0) {
+      dragEnd()
+      gestureStep('release')
+    }
+  }, [onTouchEnd, dragEnd, gestureStep])
+  const touchCancelDrag = useCallback(() => {
+    onTouchCancel()
+    dragEnd()
+    gestureStep('release')
+  }, [onTouchCancel, dragEnd, gestureStep])
+  const nativeDragBegin = useCallback(() => {
+    notifyUserScroll()
+    dragBegin()
+    gestureStep('hold')
+  }, [notifyUserScroll, dragBegin, gestureStep])
+  const nativeDragEnd = useCallback(() => {
+    dragEnd()
+    gestureStep('release')
+  }, [dragEnd, gestureStep])
+  const coastBegin = useCallback(() => gestureStep('coast'), [gestureStep])
+  const coastEnd = useCallback(() => gestureStep('settled'), [gestureStep])
 
   // The caller's footer (spinner, end text, error with retry), then, only
   // while paused after dry pages, a note and the by-hand 'carregar mais'.
@@ -910,7 +970,9 @@ export function RefreshableList ({
             keyboardShouldPersistTaps='handled'
             onScroll={onScroll}
             onScrollBeginDrag={web ? undefined : nativeDragBegin}
-            onScrollEndDrag={web ? undefined : dragEnd}
+            onScrollEndDrag={web ? undefined : nativeDragEnd}
+            onMomentumScrollBegin={coastBegin}
+            onMomentumScrollEnd={coastEnd}
             onContentSizeChange={handleContentSizeChange}
             onLayout={onLayout}
             scrollEventThrottle={16}
