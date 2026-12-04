@@ -3935,6 +3935,38 @@ test('update.sh: conferir_env accepts an empty or 64-hex VARANDA_CDN_SECRET, ref
   }
 })
 
+// Bash ranges follow the locale (see deploy.test.js): conferir_env runs its
+// checks under the first locale here where [0-9] matches other digits.
+test('update.sh: conferir_env refuses accented letters and digits of other scripts whatever the locale', (t) => {
+  if (!hasBash(t)) return
+  const loose = ['en_US.UTF-8', 'pt_BR.UTF-8'].find((l) =>
+    spawnSync('bash', ['-c', '[[ ١ =~ ^[0-9]$ ]]'], { env: { ...process.env, LC_ALL: l } }).status === 0)
+  if (loose === undefined) {
+    t.comment('no locale where [0-9] matches other digits: skipping')
+    return
+  }
+  const s = server(t)
+  s.write('etc/update.conf', 'VARANDA_UPDATE=auto\nVARANDA_PROFILE=full\n')
+  const check = (extra) => {
+    s.write('etc/varanda.env', FULL_ENV + extra)
+    return s.run('export LC_ALL=' + loose + '\n' + MAIN + 'comecar teste\nconferir_env')
+  }
+  t.is(check('').status, 0, 'the base env passes under ' + loose)
+  for (const [name, value] of [
+    ['VARANDA_DOMAIN', 'app.exemplé.org'],
+    ['VARANDA_ASSOCIATION', H('a', 63) + '٣'],
+    ['VARANDA_MAX_MEMBERS', '١٢'],
+    ['VARANDA_TRUSTED_PROXIES', '١٠.0.0.0/8'],
+    ['VARANDA_CDN_SECRET', H('a', 63) + '٣'],
+    ['VARANDA_FEIRA_ORIGIN', 'https://feirá.exemplo.org'],
+    ['VARANDA_MAX_EXTERNAL', '١٢']
+  ]) {
+    const res = check(name + '=' + value + '\n')
+    t.is(res.status, 1, name + ' refused under ' + loose)
+    t.ok(res.log.includes(name), name + ': names the variable')
+  }
+})
+
 // docker compose reads the env file with its own parser, which also takes
 // `export NAME=value` and `NAME: value`; the sed reader of conferir_env_web sees
 // neither, would validate nothing and Caddy would get the raw text.

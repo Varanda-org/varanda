@@ -299,6 +299,11 @@ conferir_antes() {
     log "falta deploy/seeder/.env (copie de .env.example e defina VARANDA_DOMAIN)"
     exit 1
   fi
+  # As faixas das conferências abaixo ([a-z], [0-9]) seguem o locale: em
+  # pt_BR.UTF-8 e en_US.UTF-8 o bash aceita nelas letras acentuadas e
+  # algarismos de outras escritas, e um limite como ١٢ ainda passaria pelo
+  # [ -lt ], que falha sem recusar. Em C, só os caracteres ASCII.
+  local LC_ALL=C
   # Lido, nunca executado: só a última linha VARANDA_DOMAIN=, sem aspas.
   domain=$(sed -n 's/^VARANDA_DOMAIN=//p' "$env_file" | tail -n 1 | tr -d '\r"'"'")
   if ! [[ $domain =~ $domain_re ]]; then
