@@ -209,6 +209,9 @@ test('a standalone root purged at a restart keeps its header record for its memb
   for (const key of [S, V, WS, WV, k.MIX, k.NOKEY, k.WM, k.WN]) await admitted(first.events, key)
   await downloaded(first.seeder, S, 2)
   await downloaded(first.seeder, WS, 2)
+  // group-admitted comes before block 0 is stored, and a writer core
+  // without it is dropped as 'no-header' at the restart.
+  for (const key of [WV, k.WM, k.WN]) await downloaded(first.seeder, key, 1)
   await until(() => [S, V, k.MIX, k.NOKEY].every((g) => g in (readFile(dataDir).groupHeaders || {})), { name: 'registros gravados' })
   await first.seeder.close()
   // Nobody holds the roots any more, so no join fetches and records one again.
