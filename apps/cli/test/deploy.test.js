@@ -3,6 +3,7 @@ const fs = require('node:fs')
 const os = require('node:os')
 const path = require('node:path')
 const { spawnSync } = require('node:child_process')
+const { looseLocale } = require('./helpers/loose-locale')
 
 const repoRoot = path.resolve(__dirname, '../../..')
 const WORKFLOW = path.join(repoRoot, '.github/workflows/deploy.yml')
@@ -641,6 +642,47 @@ test('deploy.sh: conferir_antes rejects a bad or out-of-range seeder limit and a
   t.is(run("VARANDA_MAX_EXTERNAL='300'\n").status, 1, 'a quoted value is refused')
   t.is(run('VARANDA_MAX_EXTERNAL=300 # vagas\n').status, 0, 'an unquoted value with a trailing comment passes')
   t.is(run('VARANDA_MAX_EXTERNAL = 4097\n').status, 1, 'spaces around = do not hide an out-of-range value')
+})
+
+// Under the locale of helpers/loose-locale.js, [a-z] and [0-9] also match
+// accented letters and digits of other scripts, and `[ ١٢ -lt 1 ]` fails
+// without refusing.
+test('deploy.sh: conferir_antes refuses accented letters and digits of other scripts whatever the locale', (t) => {
+  if (!hasBash(t)) return
+  if (looseLocale === undefined) {
+    t.comment('no locale where [0-9] matches other digits: skipping')
+    return
+  }
+  const src = fs.readFileSync(SCRIPT, 'utf8')
+  const fn = src.match(/^conferir_antes\(\) \{\n[\s\S]*?^\}\n/m)
+  const res = src.match(/^(domain_re|origem_re|assoc_re|moderator_re|limite_re|limites_conta)=.*$/mg)
+  t.ok(fn && res && res.length === 6, 'function and patterns located')
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'varanda-deploy-locale-'))
+  t.teardown(() => fs.rmSync(dir, { recursive: true, force: true }))
+  fs.mkdirSync(path.join(dir, 'deploy/seeder'), { recursive: true })
+  const envFile = path.join(dir, 'deploy/seeder/.env')
+  const base = 'VARANDA_DOMAIN=app.exemplo.org\nVARANDA_ASSOCIATION=' + 'a'.repeat(64) +
+    '\nVARANDA_GOOGLE_CLIENT_ID=id\nVARANDA_GOOGLE_CLIENT_SECRET=segredo-ultra\n'
+  const run = (extra) => {
+    fs.writeFileSync(envFile, base + extra)
+    const script = 'set -u\nexport LC_ALL=' + looseLocale + '\nroot=' + JSON.stringify(dir) + '\ntarget=x\n' + res.join('\n') + '\n' +
+      'log() { printf "%s\\n" "$*" >&2; }\ngit() { return 0; }\n' + SOURCE_WELL_KNOWN + fn[0] + 'conferir_antes\n'
+    return spawnSync('bash', ['-c', script], { encoding: 'utf8' })
+  }
+  t.is(run('').status, 0, 'the base .env passes under ' + looseLocale)
+  for (const [name, value] of [
+    ['VARANDA_DOMAIN', 'app.exemplé.org'],
+    ['VARANDA_ASSOCIATION', 'a'.repeat(63) + '٣'],
+    ['VARANDA_MAX_MEMBERS', '١٢'],
+    ['VARANDA_FEIRA_ORIGIN', 'https://feirá.exemplo.org'],
+    ['VARANDA_TRUSTED_PROXIES', '١٠.0.0.0/8'],
+    ['VARANDA_CDN_SECRET', 'a'.repeat(63) + '٣'],
+    ['VARANDA_MAX_EXTERNAL', '١٢']
+  ]) {
+    const r = run(name + '=' + value + '\n')
+    t.is(r.status, 1, name + ' refused under ' + looseLocale)
+    t.ok(r.stderr.includes(name), name + ': names the variable')
+  }
 })
 
 test('deploy.sh: conferir_antes checks VARANDA_STATS_EMAILS against the moderators and VARANDA_SEEDER_HEALTH stays on loopback', (t) => {

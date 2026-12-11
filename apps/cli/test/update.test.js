@@ -12,6 +12,7 @@ const os = require('node:os')
 const path = require('node:path')
 const crypto = require('node:crypto')
 const { spawnSync } = require('node:child_process')
+const { looseLocale } = require('./helpers/loose-locale')
 
 const repoRoot = path.resolve(__dirname, '../../..')
 const SEEDER = path.join(repoRoot, 'deploy/seeder')
@@ -3932,6 +3933,36 @@ test('update.sh: conferir_env accepts an empty or 64-hex VARANDA_CDN_SECRET, ref
     t.is(res.status, 1, 'a malformed secret is refused')
     t.ok(res.log.includes('VARANDA_CDN_SECRET inválido em ' + s.p('etc/varanda.env')), 'says which variable')
     t.absent((res.log + res.out).includes(SECRET_A.slice(1, 40)), 'and never prints the value')
+  }
+})
+
+// conferir_env runs its checks under a locale where [0-9] matches other
+// digits (helpers/loose-locale.js).
+test('update.sh: conferir_env refuses accented letters and digits of other scripts whatever the locale', (t) => {
+  if (!hasBash(t)) return
+  if (looseLocale === undefined) {
+    t.comment('no locale where [0-9] matches other digits: skipping')
+    return
+  }
+  const s = server(t)
+  s.write('etc/update.conf', 'VARANDA_UPDATE=auto\nVARANDA_PROFILE=full\n')
+  const check = (extra) => {
+    s.write('etc/varanda.env', FULL_ENV + extra)
+    return s.run('export LC_ALL=' + looseLocale + '\n' + MAIN + 'comecar teste\nconferir_env')
+  }
+  t.is(check('').status, 0, 'the base env passes under ' + looseLocale)
+  for (const [name, value] of [
+    ['VARANDA_DOMAIN', 'app.exemplé.org'],
+    ['VARANDA_ASSOCIATION', H('a', 63) + '٣'],
+    ['VARANDA_MAX_MEMBERS', '١٢'],
+    ['VARANDA_TRUSTED_PROXIES', '١٠.0.0.0/8'],
+    ['VARANDA_CDN_SECRET', H('a', 63) + '٣'],
+    ['VARANDA_FEIRA_ORIGIN', 'https://feirá.exemplo.org'],
+    ['VARANDA_MAX_EXTERNAL', '١٢']
+  ]) {
+    const res = check(name + '=' + value + '\n')
+    t.is(res.status, 1, name + ' refused under ' + looseLocale)
+    t.ok(res.log.includes(name), name + ': names the variable')
   }
 })
 
