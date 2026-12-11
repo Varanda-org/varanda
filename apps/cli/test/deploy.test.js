@@ -3,6 +3,7 @@ const fs = require('node:fs')
 const os = require('node:os')
 const path = require('node:path')
 const { spawnSync } = require('node:child_process')
+const { looseLocale } = require('./helpers/loose-locale')
 
 const repoRoot = path.resolve(__dirname, '../../..')
 const WORKFLOW = path.join(repoRoot, '.github/workflows/deploy.yml')
@@ -1158,6 +1159,31 @@ test('deploy.sh: VARANDA_ANDROID_STORE_BUILD publishes app-release.json in the s
   t.is(unset.status, 0, 'the line removed passes: ' + unset.stderr)
   t.absent(fs.existsSync(release), 'unset removes app-release.json')
   t.ok(fs.existsSync(path.join(wk, 'assetlinks.json')), 'assetlinks.json kept')
+})
+
+// The checks run under a locale where [0-9] matches other digits
+// (helpers/loose-locale.js).
+test('well-known.sh refuses digits of other scripts whatever the locale', (t) => {
+  if (!hasBash(t)) return
+  if (looseLocale === undefined) {
+    t.comment('no locale where [0-9] matches other digits: skipping')
+    return
+  }
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'varanda-locale-'))
+  t.teardown(() => fs.rmSync(dir, { recursive: true, force: true }))
+  const envFile = path.join(dir, '.env')
+  const cases = [
+    ['VARANDA_ANDROID_STORE_BUILD', '١٢'],
+    ['VARANDA_ANDROID_CERT_SHA256', '١A' + FAKE_CERT.slice(2)],
+    ['VARANDA_IOS_APP_ID', 'ABCDE1234١.app.varanda']
+  ]
+  for (const [name, value] of cases) {
+    fs.writeFileSync(envFile, name + '=' + value + '\n')
+    const r = spawnSync('bash', ['-c', 'set -Eeuo pipefail\nlog() { printf "%s\\n" "$*" >&2; }\n' + SOURCE_WELL_KNOWN +
+      'ler_associacoes ' + JSON.stringify(envFile) + '\n'], { encoding: 'utf8', env: { ...process.env, LC_ALL: looseLocale } })
+    t.is(r.status, 1, name + ' refused under ' + looseLocale)
+    t.ok(r.stderr.includes(name + ' inválido em deploy/seeder/.env'), name + ': names the variable')
+  }
 })
 
 // The same all-or-nothing rule as the associations, on the already-deployed
