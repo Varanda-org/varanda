@@ -14,7 +14,7 @@ A CI roda em `C.UTF-8`, então o caso `١٢` de `STORE_BAD` (`apps/cli/test/depl
 ## O que muda
 
 - `ler_associacoes` declara `local LC_ALL=C`. As conferências da função passam a valer byte a byte. Ao sair da função, o locale de quem chamou volta.
-- Teste novo, `well-known.sh refuses digits of other scripts whatever the locale`: roda `ler_associacoes` com `LC_ALL` no primeiro locale da máquina em que `[0-9]` casa `١` (`en_US.UTF-8` ou `pt_BR.UTF-8`). Com cada uma das três variáveis contendo um algarismo arábico-índico, a função tem de retornar 1 e nomear a variável. Se nenhum desses locales existir, o teste avisa e não confere nada.
+- Teste novo, `well-known.sh refuses digits of other scripts whatever the locale`: roda `ler_associacoes` com `LC_ALL` no primeiro locale da máquina em que `[0-9]` casa `١` (`en_US.UTF-8` ou `pt_BR.UTF-8`), escolhido pela sonda de `apps/cli/test/helpers/loose-locale.js`. Com cada uma das três variáveis contendo um algarismo arábico-índico, a função tem de retornar 1 e nomear a variável. Se nenhum desses locales existir, o teste avisa e não confere nada.
 
 ## Como verificar
 

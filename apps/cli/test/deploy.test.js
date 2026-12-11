@@ -3,6 +3,7 @@ const fs = require('node:fs')
 const os = require('node:os')
 const path = require('node:path')
 const { spawnSync } = require('node:child_process')
+const { looseLocale } = require('./helpers/loose-locale')
 
 const repoRoot = path.resolve(__dirname, '../../..')
 const WORKFLOW = path.join(repoRoot, '.github/workflows/deploy.yml')
@@ -1160,14 +1161,11 @@ test('deploy.sh: VARANDA_ANDROID_STORE_BUILD publishes app-release.json in the s
   t.ok(fs.existsSync(path.join(wk, 'assetlinks.json')), 'assetlinks.json kept')
 })
 
-// Bash ranges follow the locale: under glibc's en_US.UTF-8 and pt_BR.UTF-8,
-// [0-9] also matches digits of other scripts, while C.UTF-8 (the CI default)
-// does not. The checks run under the first locale here that shows it.
+// The checks run under a locale where [0-9] matches other digits
+// (helpers/loose-locale.js).
 test('well-known.sh refuses digits of other scripts whatever the locale', (t) => {
   if (!hasBash(t)) return
-  const loose = ['en_US.UTF-8', 'pt_BR.UTF-8'].find((l) =>
-    spawnSync('bash', ['-c', '[[ ١ =~ ^[0-9]$ ]]'], { env: { ...process.env, LC_ALL: l } }).status === 0)
-  if (loose === undefined) {
+  if (looseLocale === undefined) {
     t.comment('no locale where [0-9] matches other digits: skipping')
     return
   }
@@ -1182,8 +1180,8 @@ test('well-known.sh refuses digits of other scripts whatever the locale', (t) =>
   for (const [name, value] of cases) {
     fs.writeFileSync(envFile, name + '=' + value + '\n')
     const r = spawnSync('bash', ['-c', 'set -Eeuo pipefail\nlog() { printf "%s\\n" "$*" >&2; }\n' + SOURCE_WELL_KNOWN +
-      'ler_associacoes ' + JSON.stringify(envFile) + '\n'], { encoding: 'utf8', env: { ...process.env, LC_ALL: loose } })
-    t.is(r.status, 1, name + ' refused under ' + loose)
+      'ler_associacoes ' + JSON.stringify(envFile) + '\n'], { encoding: 'utf8', env: { ...process.env, LC_ALL: looseLocale } })
+    t.is(r.status, 1, name + ' refused under ' + looseLocale)
     t.ok(r.stderr.includes(name + ' inválido em deploy/seeder/.env'), name + ': names the variable')
   }
 })
