@@ -12,6 +12,7 @@ const os = require('node:os')
 const path = require('node:path')
 const crypto = require('node:crypto')
 const { spawnSync } = require('node:child_process')
+const { looseLocale } = require('./helpers/loose-locale')
 
 const repoRoot = path.resolve(__dirname, '../../..')
 const SEEDER = path.join(repoRoot, 'deploy/seeder')
@@ -3935,13 +3936,11 @@ test('update.sh: conferir_env accepts an empty or 64-hex VARANDA_CDN_SECRET, ref
   }
 })
 
-// Bash ranges follow the locale (see deploy.test.js): conferir_env runs its
-// checks under the first locale here where [0-9] matches other digits.
+// conferir_env runs its checks under a locale where [0-9] matches other
+// digits (helpers/loose-locale.js).
 test('update.sh: conferir_env refuses accented letters and digits of other scripts whatever the locale', (t) => {
   if (!hasBash(t)) return
-  const loose = ['en_US.UTF-8', 'pt_BR.UTF-8'].find((l) =>
-    spawnSync('bash', ['-c', '[[ ١ =~ ^[0-9]$ ]]'], { env: { ...process.env, LC_ALL: l } }).status === 0)
-  if (loose === undefined) {
+  if (looseLocale === undefined) {
     t.comment('no locale where [0-9] matches other digits: skipping')
     return
   }
@@ -3949,9 +3948,9 @@ test('update.sh: conferir_env refuses accented letters and digits of other scrip
   s.write('etc/update.conf', 'VARANDA_UPDATE=auto\nVARANDA_PROFILE=full\n')
   const check = (extra) => {
     s.write('etc/varanda.env', FULL_ENV + extra)
-    return s.run('export LC_ALL=' + loose + '\n' + MAIN + 'comecar teste\nconferir_env')
+    return s.run('export LC_ALL=' + looseLocale + '\n' + MAIN + 'comecar teste\nconferir_env')
   }
-  t.is(check('').status, 0, 'the base env passes under ' + loose)
+  t.is(check('').status, 0, 'the base env passes under ' + looseLocale)
   for (const [name, value] of [
     ['VARANDA_DOMAIN', 'app.exemplé.org'],
     ['VARANDA_ASSOCIATION', H('a', 63) + '٣'],
@@ -3962,7 +3961,7 @@ test('update.sh: conferir_env refuses accented letters and digits of other scrip
     ['VARANDA_MAX_EXTERNAL', '١٢']
   ]) {
     const res = check(name + '=' + value + '\n')
-    t.is(res.status, 1, name + ' refused under ' + loose)
+    t.is(res.status, 1, name + ' refused under ' + looseLocale)
     t.ok(res.log.includes(name), name + ': names the variable')
   }
 })

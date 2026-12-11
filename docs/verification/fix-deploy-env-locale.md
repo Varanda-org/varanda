@@ -23,7 +23,7 @@ O mesmo acontecia com `VARANDA_DOMAIN` (letra acentuada), `VARANDA_ASSOCIATION`,
 
 ## Testes
 
-Um teste novo em cada arquivo roda a função num locale em que `[0-9]` casa `١` (`en_US.UTF-8` ou `pt_BR.UTF-8`, o primeiro que a máquina tiver; sem nenhum, o teste avisa e não confere nada). A CI roda em `C.UTF-8`, onde o problema não aparece, por isso o locale é forçado.
+Um teste novo em cada arquivo roda a função num locale em que `[0-9]` casa `١` (`en_US.UTF-8` ou `pt_BR.UTF-8`, o primeiro que a máquina tiver, escolhido pela sonda de `apps/cli/test/helpers/loose-locale.js`, a mesma do teste de `ler_associacoes`; sem nenhum, o teste avisa e não confere nada). A CI roda em `C.UTF-8`, onde o problema não aparece, por isso o locale é forçado.
 
 - `apps/cli/test/deploy.test.js`, `deploy.sh: conferir_antes refuses accented letters and digits of other scripts whatever the locale`.
 - `apps/cli/test/update.test.js`, `update.sh: conferir_env refuses accented letters and digits of other scripts whatever the locale`.

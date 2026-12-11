@@ -3,6 +3,7 @@ const fs = require('node:fs')
 const os = require('node:os')
 const path = require('node:path')
 const { spawnSync } = require('node:child_process')
+const { looseLocale } = require('./helpers/loose-locale')
 
 const repoRoot = path.resolve(__dirname, '../../..')
 const WORKFLOW = path.join(repoRoot, '.github/workflows/deploy.yml')
@@ -643,16 +644,12 @@ test('deploy.sh: conferir_antes rejects a bad or out-of-range seeder limit and a
   t.is(run('VARANDA_MAX_EXTERNAL = 4097\n').status, 1, 'spaces around = do not hide an out-of-range value')
 })
 
-// Bash ranges follow the locale: under glibc's en_US.UTF-8 and pt_BR.UTF-8,
-// [a-z] and [0-9] also match accented letters and digits of other scripts,
-// and `[ ١٢ -lt 1 ]` fails without refusing. C.UTF-8, the CI default, shows
-// none of it, so the checks run under the first locale here that does.
-const LOOSE_LOCALE = ['en_US.UTF-8', 'pt_BR.UTF-8'].find((l) =>
-  spawnSync('bash', ['-c', '[[ ١ =~ ^[0-9]$ ]]'], { env: { ...process.env, LC_ALL: l } }).status === 0)
-
+// Under the locale of helpers/loose-locale.js, [a-z] and [0-9] also match
+// accented letters and digits of other scripts, and `[ ١٢ -lt 1 ]` fails
+// without refusing.
 test('deploy.sh: conferir_antes refuses accented letters and digits of other scripts whatever the locale', (t) => {
   if (!hasBash(t)) return
-  if (LOOSE_LOCALE === undefined) {
+  if (looseLocale === undefined) {
     t.comment('no locale where [0-9] matches other digits: skipping')
     return
   }
@@ -668,11 +665,11 @@ test('deploy.sh: conferir_antes refuses accented letters and digits of other scr
     '\nVARANDA_GOOGLE_CLIENT_ID=id\nVARANDA_GOOGLE_CLIENT_SECRET=segredo-ultra\n'
   const run = (extra) => {
     fs.writeFileSync(envFile, base + extra)
-    const script = 'set -u\nexport LC_ALL=' + LOOSE_LOCALE + '\nroot=' + JSON.stringify(dir) + '\ntarget=x\n' + res.join('\n') + '\n' +
+    const script = 'set -u\nexport LC_ALL=' + looseLocale + '\nroot=' + JSON.stringify(dir) + '\ntarget=x\n' + res.join('\n') + '\n' +
       'log() { printf "%s\\n" "$*" >&2; }\ngit() { return 0; }\n' + SOURCE_WELL_KNOWN + fn[0] + 'conferir_antes\n'
     return spawnSync('bash', ['-c', script], { encoding: 'utf8' })
   }
-  t.is(run('').status, 0, 'the base .env passes under ' + LOOSE_LOCALE)
+  t.is(run('').status, 0, 'the base .env passes under ' + looseLocale)
   for (const [name, value] of [
     ['VARANDA_DOMAIN', 'app.exemplé.org'],
     ['VARANDA_ASSOCIATION', 'a'.repeat(63) + '٣'],
@@ -683,7 +680,7 @@ test('deploy.sh: conferir_antes refuses accented letters and digits of other scr
     ['VARANDA_MAX_EXTERNAL', '١٢']
   ]) {
     const r = run(name + '=' + value + '\n')
-    t.is(r.status, 1, name + ' refused under ' + LOOSE_LOCALE)
+    t.is(r.status, 1, name + ' refused under ' + looseLocale)
     t.ok(r.stderr.includes(name), name + ': names the variable')
   }
 })
