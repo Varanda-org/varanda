@@ -119,11 +119,29 @@ export function mainRequest (order, step) {
 // The underlay load: the thumbnail only while the full size is not at hand
 // (no memory or kept hit when the tile mounted) and not loaded yet, kept
 // while it shows under a full size still fading in, dropped once that fade
-// ended. -> the descriptor to request, or null.
-export function underRequest ({ underlay, fullAtHand, fullOk, underShown, faded }) {
-  if (!underlay || fullAtHand === true || faded === true) return null
+// ended. A full size that did not draw brings the thumbnail back.
+export function underRequest ({ underlay, fullAtHand, fullOk, underShown, faded, lost }) {
+  if (!underlay) return null
+  if (lost === true) return underlay
+  if (fullAtHand === true || faded === true) return null
   if (fullOk === true && underShown !== true) return null
   return underlay
+}
+
+// -> the tile state once its full size failed to draw: the thumbnail's own
+// state while it can still show, else 'error'. A kept-only tile fetches
+// nothing, so a thumbnail that is not kept never arrives.
+export function lostView ({ under, state, broken, keptOnly }) {
+  if (under !== true || broken === true || (keptOnly === true && state !== 'ok')) return 'error'
+  if (state === 'held') return 'held'
+  if (state === 'ok' || state === 'loading') return 'loading'
+  return 'error'
+}
+
+// A late bitmap callback must not change the tile after its URL changes.
+export function markLost (lost, which, url, current) {
+  if (typeof url !== 'string' || url === '' || url !== current || lost[which] === url) return lost
+  return { ...lost, [which]: url }
 }
 
 // -> true when a load error ends the load at once, with no retry ladder:

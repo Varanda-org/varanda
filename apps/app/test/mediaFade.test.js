@@ -84,7 +84,7 @@ test('no setValue call happens in the MediaView render body', (t) => {
 
 // Runs the fade helper and FadingPhoto with a stand-in Animated, so the load
 // handler itself has to bring the photo to full opacity.
-function loadFadingPhoto () {
+function loadFadingPhoto ({ collectEffects = false } = {}) {
   const { transformSync } = require('@babel/core')
   const body = src.slice(src.indexOf('function startImageFade'), src.indexOf('export function MediaView'))
   const code = transformSync(body, {
@@ -93,9 +93,11 @@ function loadFadingPhoto () {
     plugins: [[require.resolve('@babel/plugin-transform-react-jsx'), { runtime: 'classic' }]]
   }).code
   const timings = []
+  const effects = []
   class Value {
     constructor (v) { this.value = v }
     setValue (v) { this.value = v }
+    stopAnimation (callback) { callback(this.value) }
     interpolate (config) { return { interpolate: config, of: this } }
   }
   const Animated = {
@@ -116,12 +118,12 @@ function loadFadingPhoto () {
     useStyles: () => ({}),
     makeStyles: () => ({}),
     useRef: (init) => ({ current: init }),
-    useEffect: () => {},
+    useEffect: (effect) => { if (collectEffects) effects.push(effect) },
     useMemo: (make) => make()
   }
   // eslint-disable-next-line no-new-func
   const FadingPhoto = new Function(...Object.keys(deps), code + '\nreturn FadingPhoto')(...Object.values(deps))
-  return { FadingPhoto, timings }
+  return { FadingPhoto, timings, effects }
 }
 
 function findType (node, type) {
@@ -150,6 +152,30 @@ test('loading the bitmap brings the photo to full opacity', (t) => {
   still.props.onLoad()
   t.is(reduced.timings.length, 0, 'reduced motion never times a fade')
   t.is(still.props.style[1].opacity.value, 1, 'and stays visible after load')
+})
+
+test('a bitmap error reaches the caller without starting a fade', (t) => {
+  const { FadingPhoto, timings } = loadFadingPhoto()
+  let errors = 0
+  const onError = () => { errors++ }
+  const image = findType(FadingPhoto({ url: 'blob:a', fit: 'cover', reduceMotion: false, onError }), 'Animated.Image')
+  t.is(image.props.onError, onError, 'the image gets the error handler')
+  image.props.onError()
+  t.is(errors, 1)
+  t.is(timings.length, 0, 'an error does not start a fade')
+  t.is(image.props.style[1].opacity.value, 0, 'the failed bitmap stays hidden')
+})
+
+test('reduced motion keeps the underlay until the bitmap loads', (t) => {
+  const { FadingPhoto, effects } = loadFadingPhoto({ collectEffects: true })
+  let shown = 0
+  const onShown = () => { shown++ }
+  const image = findType(FadingPhoto({ url: 'blob:a', fit: 'cover', reduceMotion: true, onShown }), 'Animated.Image')
+  t.ok(effects.length > 0, 'effects are collected')
+  for (const effect of effects) effect()
+  t.is(shown, 0, 'the effect cannot clear the underlay before load')
+  image.props.onLoad()
+  t.is(shown, 1, 'load clears the underlay once')
 })
 
 // Strings stay, so a quote inside a comment never hides the code after it.
