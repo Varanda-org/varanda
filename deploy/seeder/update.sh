@@ -730,6 +730,10 @@ verificar() {
 conferir_env_web() {
   local google_id google_secret moderators item itens=0 nome limite entrada min max stats mods_lc stats_itens=0 saude saude_re triagem proxies_ok oct hex itens_proxy ip prefixo esquerda direita grupos dois_pontos
   local por_semana='' sorteio='' feira_semana=''
+  # O mesmo locale C de conferir_antes em deploy.sh: as faixas ([a-z], [0-9])
+  # das conferências não aceitam letras acentuadas nem algarismos de outras
+  # escritas.
+  local LC_ALL=C
   domain=$(sed -n 's/^VARANDA_DOMAIN=//p' "$env_file" | tail -n 1 | tr -d '\r"'"'")
   if ! [[ $domain =~ $domain_re ]]; then
     log "VARANDA_DOMAIN ausente ou inválido em $env_file"
@@ -930,6 +934,8 @@ conferir_env_web() {
 # derrubaria o semeador só depois da troca, e a volta usa o mesmo arquivo.
 conferir_env_semeador() {
   local origem_feira origem_publicacao faixa limite minimo maximo valor
+  # O locale C de conferir_env_web, pelo mesmo motivo.
+  local LC_ALL=C
   origem_feira=$(sed -n 's/^[[:space:]]*VARANDA_FEIRA_ORIGIN[[:space:]]*=//p' "$env_file" | tail -n 1 | tr -d '\r' |
     sed 's/[[:space:]]#.*$//; s/^[[:space:]]*//; s/[[:space:]]*$//')
   if [ -n "$origem_feira" ] && ! [[ $origem_feira =~ $origem_re ]]; then
