@@ -42,6 +42,10 @@ tem_item_repetido() {
 # Google Play serve a todos; vazio apaga o app-release.json, sem aviso.
 ler_associacoes() {
   local env_file=$1
+  # As faixas das conferências ([0-9], [A-F]) seguem o locale: em pt_BR.UTF-8
+  # e en_US.UTF-8 o bash aceita nelas algarismos de outras escritas (١٢), que
+  # iriam para um JSON servido publicamente. Em C, só os caracteres ASCII.
+  local LC_ALL=C
   android_cert=''
   ios_app_id=''
   android_store_build=''
