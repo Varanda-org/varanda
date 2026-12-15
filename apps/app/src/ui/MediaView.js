@@ -45,7 +45,7 @@ import { fetchMedia, validDescriptor } from '../media/fetch'
 import { nativeSubtle } from '../media/hash'
 import { perfEnabled } from '../perfMarks'
 import { createMediaCache, mediaKey, onRevokedRanges, retryDelay } from '../media/cache'
-import { currentStep, errorIsFinal, failStep, firstKept, mainRequest, rowVariants, thumbBoundsOk, underRequest, underlayFor } from '../media/variant'
+import { currentStep, errorIsFinal, failStep, firstKept, lostView, mainRequest, markLost, rowVariants, thumbBoundsOk, underRequest, underlayFor } from '../media/variant'
 import { createThumbnailPrefetch } from '../media/prefetch'
 import { prefetchLoad } from '../media/prefetchLoad'
 import { ScreenCovered, ScreenVisible } from './screenVisible'
@@ -338,6 +338,7 @@ function FadingPhoto ({ url, fit, dark, reduceMotion, bare = false, onError, onS
   const styles = useStyles(makeStyles)
   const opacity = useRef(new Animated.Value(reduceMotion ? 1 : 0)).current
   const fadeRun = useRef(null)
+  const loadedRef = useRef(false)
   const shownRef = useRef(onShown)
   shownRef.current = onShown
   const shown = () => { if (typeof shownRef.current === 'function') shownRef.current() }
@@ -348,8 +349,8 @@ function FadingPhoto ({ url, fit, dark, reduceMotion, bare = false, onError, onS
     // Natively the stop syncs the JS value to the mid-fade opacity through a
     // callback, so 1 is set after it, not before.
     opacity.stopAnimation(() => opacity.setValue(1))
-    // A stopped fade never reports its end, so the underlay goes now.
-    shown()
+    // A stopped fade never reports its end. Keep the underlay until the bitmap loads.
+    if (loadedRef.current) shown()
   }, [reduceMotion, opacity])
   useEffect(() => () => {
     if (fadeRun.current) fadeRun.current.stop()
@@ -358,6 +359,7 @@ function FadingPhoto ({ url, fit, dark, reduceMotion, bare = false, onError, onS
   // viewer is not framed by the loading tint.
   const cover = useMemo(() => opacity.interpolate({ inputRange: [0, 1], outputRange: [1, 0] }), [opacity])
   const reveal = () => {
+    loadedRef.current = true
     if (fadeRun.current) fadeRun.current.stop()
     fadeRun.current = startImageFade(opacity, reduceMotion, shown)
   }
@@ -377,6 +379,8 @@ function FadingPhoto ({ url, fit, dark, reduceMotion, bare = false, onError, onS
   )
 }
 
+const LOST_NONE = { full: '', under: '' }
+
 // tapRetry false: a failed photo stays a plain image (no retry button of its
 // own), for a parent control that owns the press, such as a Mural tile; the
 // automatic retries still run. backdrop true: a contained photo sits over a
@@ -386,8 +390,9 @@ function FadingPhoto ({ url, fit, dark, reduceMotion, bare = false, onError, onS
 // allows it for the tile's measured width, and the full size once if the
 // thumbnail fails (its hash check, a 404 or a bitmap that does not decode).
 // A wider tile loads the full size over its thumbnail (underlayFor), which
-// shows meanwhile and unmounts once the full size has faded in; it is never
-// requested when the full size is already at hand. A viewer passes no thumbs.
+// shows meanwhile and unmounts once the full size has faded in. If the full
+// size is already at hand, the thumbnail loads only if that bitmap fails to
+// draw. A viewer passes no thumbs.
 export function MediaView ({ author, descriptor, uri, label = 'foto', fit = 'cover', style, onPress, dark, persist = true, tapRetry = true, backdrop = false, tabIndex, postMedia, thumbs, index = 0 }) {
   const styles = useStyles(makeStyles)
   const { colors } = useTheme()
@@ -399,6 +404,7 @@ export function MediaView ({ author, descriptor, uri, label = 'foto', fit = 'cov
   const order = variants ? rowVariants({ media: postMedia, thumbs, index, widthPx, dpr }) : null
   const orderKey = order === null ? '' : order.map((d) => (validDescriptor(d) ? mediaKey(d) : '')).join('|')
   const [fallback, setFallback] = useState({ key: '', step: 0 })
+  const [lost, setLost] = useState(LOST_NONE)
   const keep = persistMode(persist)
   // Kept-only cold start fetches nothing, so it shows whichever step is kept.
   const keptOnly = useContext(KeptOnlyContext) === true
@@ -416,24 +422,50 @@ export function MediaView ({ author, descriptor, uri, label = 'foto', fit = 'cov
   const [underSeen, setUnderSeen] = useState('')
   const [fadedUrl, setFadedUrl] = useState('')
   const fullOk = fetched.state === 'ok'
-  const under = local ? null : underRequest({ underlay, fullAtHand, fullOk, underShown: underKey !== '' && underSeen === underKey, faded: fullOk && fadedUrl === fetched.url })
+  const drawn = local
+    ? (isShownUrl(uri) ? uri : '')
+    : (fullOk && typeof fetched.url === 'string' ? fetched.url : '')
+  const drawnRef = useRef('')
+  drawnRef.current = drawn
+  const fullLost = !thumbStep && drawn !== '' && lost.full === drawn
+  const under = local ? null : underRequest({ underlay, fullAtHand, fullOk, underShown: underKey !== '' && underSeen === underKey, faded: fullOk && fadedUrl === fetched.url, lost: fullLost })
   const below = useMedia(author, under, keep, true)
-  const showUnder = under !== null && below.state === 'ok'
+  const underRef = useRef('')
+  underRef.current = typeof below.url === 'string' ? below.url : ''
+  const underBroken = below.state === 'ok' && lost.under !== '' && lost.under === below.url
+  const showUnder = under !== null && below.state === 'ok' && !underBroken
   useEffect(() => { if (showUnder) setUnderSeen(underKey) }, [showUnder, underKey])
   useEffect(() => {
     if (!variants || order === null || fetched.state !== 'error') return
     setFallback((f) => failStep(f, orderKey, order, step))
   }, [variants, orderKey, step, fetched.state])
-  const broken = thumbStep ? () => setFallback((f) => failStep(f, orderKey, order, step)) : undefined
+  const drawnNow = drawn
+  const broken = thumbStep
+    ? () => setFallback((f) => failStep(f, orderKey, order, step))
+    : () => setLost((l) => markLost(l, 'full', drawnNow, drawnRef.current))
+  const lostState = fullLost ? lostView({ under: under !== null, state: below.state, broken: underBroken, keptOnly }) : null
+  const again = () => {
+    if (lostState === 'held') {
+      if (typeof below.retry === 'function') below.retry()
+      return
+    }
+    if (!local && validDescriptor(active)) cache.forget(mediaKey(active), drawn)
+    if (underBroken && under !== null) cache.forget(mediaKey(under), below.url)
+    setLost(LOST_NONE)
+    if (typeof below.retry === 'function') below.retry()
+    if (typeof fetched.retry === 'function') fetched.retry()
+  }
   const measure = (event) => {
     const w = event.nativeEvent.layout.width
     if (w > 0 && w !== widthPx) setWidthPx(w)
   }
-  const { state, url, retry } = local
-    ? { state: isShownUrl(uri) ? 'ok' : 'error', url: isShownUrl(uri) ? uri : null, retry: undefined }
-    : waiting && fetched.state !== 'off'
-      ? { state: 'loading', url: null, retry: undefined }
-      : fetched
+  const { state, url, retry } = fullLost
+    ? { state: lostState, url: null, retry: again }
+    : local
+      ? { state: isShownUrl(uri) ? 'ok' : 'error', url: isShownUrl(uri) ? uri : null, retry: undefined }
+      : waiting && fetched.state !== 'off'
+        ? { state: 'loading', url: null, retry: undefined }
+        : fetched
   const failed = state === 'error'
   // A held full size over a thumbnail already on the device shows that
   // thumbnail, and a tap opens the viewer as usual.
@@ -457,7 +489,7 @@ export function MediaView ({ author, descriptor, uri, label = 'foto', fit = 'cov
     inner = (
       <>
         {state === 'ok' && backdrop && <MediaBackdrop url={url} />}
-        {showUnder && <FadingPhoto key={'under:' + below.url} url={below.url} fit={fit} dark={dark} reduceMotion={reduceMotion} />}
+        {showUnder && <FadingPhoto key={'under:' + below.url} url={below.url} fit={fit} dark={dark} reduceMotion={reduceMotion} onError={() => setLost((l) => markLost(l, 'under', below.url, underRef.current))} />}
         {state === 'ok' && <FadingPhoto key={url} url={url} fit={fit} dark={dark} reduceMotion={reduceMotion} bare={showUnder} onError={broken} onShown={showUnder ? () => setFadedUrl(url) : undefined} />}
       </>
     )

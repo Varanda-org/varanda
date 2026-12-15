@@ -256,6 +256,63 @@ test('the underlay is requested only while the full size is not at hand', async 
   t.is(underRequest({ ...base, underlay: null }), null, 'no thumbnail, no request')
 })
 
+test('a full size that did not draw brings the underlay back', async (t) => {
+  const { underRequest } = await load()
+  const request = { underlay: thumb, lost: true }
+  t.is(underRequest({ ...request, fullAtHand: true }), thumb, 'even with a full-size cache hit')
+  t.is(underRequest({ ...request, fullOk: true, underShown: false }), thumb, 'even if the underlay never showed')
+  t.is(underRequest({ ...request, faded: true }), thumb, 'even after the fade')
+  t.is(underRequest({ ...request, underlay: null }), null, 'a missing thumbnail cannot come back')
+  t.is(underRequest({ underlay: thumb, fullAtHand: true }), null, 'a normal cache hit still skips the underlay')
+  t.is(underRequest({ underlay: thumb, fullOk: true, underShown: true }), thumb, 'a normal fade still keeps the underlay')
+})
+
+test('a full-size decode failure shows the thumbnail, hold or error tile', async (t) => {
+  const { lostView } = await load()
+  const cases = [
+    [{ under: false, state: 'ok' }, 'error'],
+    [{ state: 'ok', broken: true }, 'error'],
+    [{ state: 'held' }, 'held'],
+    [{ state: 'ok' }, 'loading'],
+    [{ state: 'loading' }, 'loading'],
+    [{ state: 'error' }, 'error'],
+    [{ state: 'off' }, 'error'],
+    [{ state: 'loading', keptOnly: true }, 'error'],
+    [{ state: 'ok', keptOnly: true }, 'loading']
+  ]
+  for (const [options, state] of cases) {
+    t.is(lostView({ under: true, ...options }), state, JSON.stringify(options))
+  }
+})
+
+test('a bitmap failure is recorded only for the current URL', async (t) => {
+  const { markLost } = await load()
+  const lost = Object.freeze({ full: '', under: '' })
+  const next = markLost(lost, 'full', 'blob:a', 'blob:a')
+  t.alike(next, { full: 'blob:a', under: '' }, 'the current full size is marked lost')
+  t.is(markLost(lost, 'full', 'blob:a', 'blob:b'), lost, 'a late failure from A cannot mark B')
+  t.is(markLost(next, 'full', '', ''), next, 'no URL to mark')
+  t.is(markLost(next, 'full', 'blob:a', 'blob:a'), next, 'the same failure leaves state alone')
+})
+
+test('MediaView wiring: a decode failure restores the underlay and only a retry forgets URLs', (t) => {
+  const fs = require('fs')
+  const path = require('path')
+  const view = fs.readFileSync(path.join(__dirname, '../src/ui/MediaView.js'), 'utf8')
+  t.ok(view.includes('lost: fullLost'), 'the underlay request knows the full size did not draw')
+  t.ok(view.includes('lostView({'), 'the fallback uses the thumbnail state')
+  const broken = view.match(/^ {2}const broken = [\s\S]*?(?=\n {2}const )/m)?.[0] ?? ''
+  t.ok(broken.includes("markLost(l, 'full', drawnNow, drawnRef.current)") && !broken.endsWith(': undefined'), 'the full size has an error handler')
+  const again = view.match(/^ {2}const again = \(\) => \{([\s\S]*?)\n {2}\}/m)?.[1] ?? ''
+  const forgets = (source) => source.split('cache.forget(').length - 1
+  t.ok(forgets(again) === 2 && forgets(view) === forgets(again), 'only again may forget the two URLs')
+  const held = again.match(/if \(lostState === 'held'\) \{\s*if \(typeof below\.retry === 'function'\) below\.retry\(\)\s*return\s*\}/)
+  t.ok(held && held.index < again.indexOf('cache.forget('), 'a held thumbnail retries before any URL is forgotten')
+  const underPhoto = view.match(/<FadingPhoto key=\{'under:' \+ below\.url\}[^\n]*/)?.[0] ?? ''
+  t.ok(underPhoto.includes('onError='), 'the underlay has an error handler too')
+  t.ok(view.includes('drawnRef.current = drawn'), 'the full-size error handler sees the current URL')
+})
+
 test('a thumbnail under the key of any photo of the post is never used', async (t) => {
   const { pickVariant, underlayFor } = await load()
   const other = { ...full, start: 5, sha256: 'd'.repeat(64), width: 600, height: 400, bytes: 30000, blocks: 1 }
