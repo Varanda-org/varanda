@@ -2146,9 +2146,20 @@ function MensagemThread ({ peer, initial, oldPage, isTop = true, onBack, onOpenM
     )
   }
 
+  // Only a tap reads again: an older page that failed asks for that page, any
+  // other failed read refreshes the conversation.
+  const readFailure = loadError
+    ? (
+      <View style={styles.pad}>
+        <ErrorText>{loadError}</ErrorText>
+        <Pill label='Tentar de novo' onPress={() => (olderErr.current ? loadOlder() : refreshAll())} pending={loadingMore || refreshing} />
+      </View>
+      )
+    : null
+
   let empty = null
   if (!loaded) empty = <Skeleton />
-  else if (loadError) empty = <View style={styles.pad}><ErrorText>{loadError}</ErrorText></View>
+  else if (loadError) empty = readFailure
   else empty = <EmptyState icon='conversas' title='Nenhuma mensagem' body={old !== null ? undefined : 'Escreva a primeira.'} />
 
   const covered = openCurtain({ placed, planKind: plan === null ? null : plan.kind, hint: unreadHint === true, elapsedMs: Date.now() - openStartRef.current, shownBeforePlan: shownBeforePlanRef.current })
@@ -2206,7 +2217,14 @@ function MensagemThread ({ peer, initial, oldPage, isTop = true, onBack, onOpenM
                   </View>
                   )
                 : null}
-              ListHeaderComponent={next ? <View style={styles.pad}><Pill label='mensagens anteriores' onPress={loadOlder} pending={loadingMore} /></View> : null}
+              ListHeaderComponent={next || (readFailure !== null && rows.length > 0)
+                ? (
+                  <View>
+                    {rows.length > 0 ? readFailure : null}
+                    {next && !(loadError && olderErr.current) ? <View style={styles.pad}><Pill label='mensagens anteriores' onPress={loadOlder} pending={loadingMore} /></View> : null}
+                  </View>
+                  )
+                : null}
               ListEmptyComponent={
                 <View>
                   {empty}

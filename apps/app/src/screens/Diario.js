@@ -720,12 +720,15 @@ function DiarioList ({ active, refresh, onSettings, onReply, onPublish, onOpenTh
   // refresh and pull, and again when a group changes: the tab stays mounted
   // while the person joins, creates or leaves a community elsewhere.
   const [communities, setCommunities] = useState([])
+  const [communitiesFailed, setCommunitiesFailed] = useState(false)
+  const [communitiesTry, setCommunitiesTry] = useState(0)
   const groupVersions = node.groupVersions
   const communitiesVersions = useRef(groupVersions)
   useEffect(() => {
     let alive = true
     if (node.hosted !== true) {
       setCommunities([])
+      setCommunitiesFailed(false)
       return
     }
     if (!active) return
@@ -733,13 +736,17 @@ function DiarioList ({ active, refresh, onSettings, onReply, onPublish, onOpenTh
     const delay = groupVersions !== communitiesVersions.current ? COMMUNITIES_DELAY_MS : 0
     communitiesVersions.current = groupVersions
     const timer = setTimeout(() => {
-      request('community.list', {}).then((res) => { if (alive) setCommunities(communitiesOf(res)) }, () => {})
+      request('community.list', {}).then((res) => {
+        if (!alive) return
+        setCommunities(communitiesOf(res))
+        setCommunitiesFailed(false)
+      }, () => { if (alive) setCommunitiesFailed(true) })
     }, delay)
     return () => {
       alive = false
       clearTimeout(timer)
     }
-  }, [node.hosted, request, refresh, pulls, active, groupVersions])
+  }, [node.hosted, request, refresh, pulls, active, groupVersions, communitiesTry])
   // What anyone sees on this profile, read on the same signals as the
   // communities. Away from the tab the last version stands, so leaving it
   // costs no read; coming back reads again.
@@ -1154,7 +1161,7 @@ function DiarioList ({ active, refresh, onSettings, onReply, onPublish, onOpenTh
           tabs={
             <View>
               {node.hosted === true ? <ReminderBanner now={now} onOpenThread={onOpenThread} /> : null}
-              <CommunitiesBox items={communities} title='Suas comunidades' onOpen={typeof onOpenCommunity === 'function' ? onOpenCommunity : undefined} />
+              <CommunitiesBox items={communities} title='Suas comunidades' failed={communitiesFailed} onRetry={() => setCommunitiesTry((n) => n + 1)} onOpen={typeof onOpenCommunity === 'function' ? onOpenCommunity : undefined} />
               {publicGroups.hidden || typeof onOpenGroup !== 'function'
                 ? null
                 : <PublicGroupsBox items={publicGroups.rows} title='Seus grupos públicos' note='Qualquer pessoa vê isto no seu perfil.' onOpen={onOpenGroup} />}
