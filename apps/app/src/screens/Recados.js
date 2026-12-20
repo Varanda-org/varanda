@@ -84,7 +84,7 @@ async function ownerFollows (request, owner, self, alive) {
   return hit.record.type === 'follow' && hit.record.on === true && hit.record.key === self
 }
 
-function Composer ({ state, onText, onSend, onChecked, label, placeholder }) {
+function Composer ({ state, onText, onSend, onChecked, label, placeholder, autoFocus = false }) {
   const styles = useStyles(makeStyles)
   const { colors } = useTheme()
   const view = composerView(state)
@@ -99,6 +99,7 @@ function Composer ({ state, onText, onSend, onChecked, label, placeholder }) {
         editable={!state.sending && !state.needsCheck}
         placeholder={placeholder}
         placeholderTextColor={colors.placeholder}
+        autoFocus={autoFocus}
         accessibilityLabel={label}
       />
       <Text style={[styles.counter, view.over && styles.counterOver]} accessibilityLabel={counterA11y(view.count)}>{view.counter}</Text>
@@ -188,7 +189,7 @@ export default function Recados ({ entry, ownKey, onBack, onOpenMember, onReport
       onOk(true)
     } catch (err) {
       setState(sendFailed(next, err))
-      onOk(false, err)
+      onOk(false)
     }
   }
   const sendComposer = () => submit(composer, setComposer, (ok) => {
@@ -196,14 +197,10 @@ export default function Recados ({ entry, ownKey, onBack, onOpenMember, onReport
     if (typeof onToast === 'function') onToast(SENT_TOAST)
     load(false)
   })
-  const sendReply = () => submit(reply, setReply, (ok, err) => {
-    if (ok) {
-      setReply(null)
-      if (typeof onToast === 'function') onToast(SENT_TOAST)
-    } else if (err && err.uncertain === true) {
-      setReply(null)
-      if (typeof onToast === 'function') onToast(NOTICES.uncertain)
-    }
+  const sendReply = () => submit(reply, setReply, (ok) => {
+    if (!ok) return
+    setReply(null)
+    if (typeof onToast === 'function') onToast(SENT_TOAST)
   })
 
   const openReply = (row) => {
@@ -321,6 +318,7 @@ export default function Recados ({ entry, ownKey, onBack, onOpenMember, onReport
       <Sheet
         open={reply !== null}
         onClose={reply && reply.sending ? () => {} : () => setReply(null)}
+        dismissable={!(reply && reply.sending)}
         title={REPLY_TITLE}
       >
         <KeyboardAvoidingView behavior={Platform.OS === 'ios' ? 'padding' : undefined} style={styles.flex}>
@@ -334,6 +332,7 @@ export default function Recados ({ entry, ownKey, onBack, onOpenMember, onReport
                   onChecked={() => setReply((s) => markChecked(s))}
                   label={'Responder a ' + writerName({ author: reply.to })}
                   placeholder={COMPOSE_PLACEHOLDER}
+                  autoFocus
                 />
                 )
               : null}

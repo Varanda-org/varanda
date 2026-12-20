@@ -415,7 +415,8 @@ export function ChatComposer ({
   onCancelAttachments,
   progress = null,
   onVoice = null,
-  linkDraft = null
+  linkDraft = null,
+  focusSignal
 }) {
   const styles = useStyles(makeStyles)
   // The composer sits at the bottom of a stacked screen (no tab bar under it),
@@ -446,6 +447,10 @@ export function ChatComposer ({
   // changes, so a fixed height never grew there. Their laid out height says
   // when the field is full and scrolls.
   const inputRef = useRef(null)
+  // Also on mount: the signal can come before the field is on screen.
+  useEffect(() => {
+    if (focusSignal !== undefined && inputRef.current) inputRef.current.focus()
+  }, [focusSignal])
   useLayoutEffect(() => {
     if (text === '') setHeight(MIN_HEIGHT)
     const measured = measureField(inputRef.current, MIN_HEIGHT, MAX_HEIGHT)
