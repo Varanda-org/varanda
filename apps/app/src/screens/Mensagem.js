@@ -480,6 +480,8 @@ function MensagemThread ({ peer, initial, oldPage, isTop = true, onBack, onOpenM
   // A post the person came from (privateReply.js): a chip apart from the
   // draft, turned into text only by composeText when Enviar is pressed.
   const [context, setContext] = useState(null)
+  // Set when the person came to answer a moment: the field opens focused.
+  const [focusSignal, setFocusSignal] = useState(undefined)
   // The chip as it is now, for a send that lands later.
   const contextRef = useRef(null)
   // The composer's own text of a send in flight, so an autocorrect of its last word in the same tick is cleared too.
@@ -495,6 +497,7 @@ function MensagemThread ({ peer, initial, oldPage, isTop = true, onBack, onOpenM
     usedIntents.current.add(intent.id)
     if (String(intent.peer).toLowerCase() === String(peer).toLowerCase()) {
       if (intent.context) setContext(intent.context)
+      if (intent.context && intent.context.kind === 'moment') setFocusSignal(intent.id)
       if (intent.offer) {
         setIntentListing(intent.offer)
         setOfferOpen(true)
@@ -2142,6 +2145,7 @@ function MensagemThread ({ peer, initial, oldPage, isTop = true, onBack, onOpenM
         ownKey={ownKey}
         linkDraft={linkDraft}
         max={budget}
+        focusSignal={focusSignal}
       />
     )
   }

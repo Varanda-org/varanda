@@ -4,6 +4,7 @@ const test = require('brittle')
 const { readFileSync } = require('node:fs')
 const { join } = require('node:path')
 const load = () => import('../src/scraps.js')
+const recados = readFileSync(join(__dirname, '../src/screens/Recados.js'), 'utf8')
 
 const OWNER = 'a1'.repeat(32)
 const ME = 'b2'.repeat(32)
@@ -503,4 +504,60 @@ test('the module names no RPC method, has no em dash and imports nothing', (t) =
   t.absent(src.includes(String.fromCharCode(0x2014)), 'no em dash')
   t.absent(/^import /m.test(src), 'no imports')
   t.absent(/mural/i.test(src), 'never the word mural')
+})
+
+// The reply handlers of the screen, run with the real model.
+async function replying (request) {
+  const model = await load()
+  const { refusalOf } = await import('../src/wordCheck.js')
+  const start = recados.indexOf('  const submit = async')
+  const body = recados.slice(start, recados.indexOf('  const openReply =', start))
+  const state = { reply: model.setText(model.initialComposer(OWNER), 'obrigada!'), toasts: [], requests: 0 }
+  const ctx = {
+    ...model,
+    refusalOf,
+    requestRef: { current: async () => { state.requests++; return request() } },
+    composer: null,
+    setComposer: () => {},
+    load: () => {},
+    reply: state.reply,
+    setReply: (v) => { state.reply = v },
+    onToast: (text) => state.toasts.push(text),
+    SENT_TOAST: 'enviado'
+  }
+  // eslint-disable-next-line no-new-func
+  await new Function(...Object.keys(ctx), body + '\nreturn sendReply')(...Object.values(ctx))()
+  return { state, NOTICES: model.NOTICES }
+}
+
+test('a reply whose send is uncertain stays open with its text and asks for a check', async (t) => {
+  const { state, NOTICES } = await replying(async () => { throw Object.assign(new Error('sem resposta'), { uncertain: true }) })
+  t.ok(state.reply !== null, 'the sheet stays open')
+  t.is(state.reply && state.reply.text, 'obrigada!')
+  t.is(state.reply && state.reply.needsCheck, true)
+  t.is(state.reply && state.reply.notice, NOTICES.uncertain)
+  t.is(state.requests, 1, 'never sent again by itself')
+  t.alike(state.toasts, [])
+})
+
+test('a reply that went through closes the sheet', async (t) => {
+  const { state } = await replying(async () => ({ seq: 1 }))
+  t.is(state.reply, null)
+  t.alike(state.toasts, ['enviado'])
+})
+
+test('the reply sheet cannot be swiped away while sending and opens focused', (t) => {
+  const sheet = recados.slice(recados.indexOf('open={reply !== null}'), recados.indexOf('</Sheet>', recados.indexOf('open={reply !== null}')))
+  t.ok(sheet.includes('dismissable={!(reply && reply.sending)}'))
+  t.ok(/\n\s+autoFocus\n/.test(sheet))
+  t.is(recados.split(/\n\s+autoFocus\n/).length - 1, 1, 'the composer of the page itself does not take the keyboard')
+})
+
+test('answering a moment opens the conversation with the field focused', (t) => {
+  const read = (f) => readFileSync(join(__dirname, '../src', f), 'utf8')
+  const screen = read('screens/Mensagem.js')
+  const composer = read('ui/ChatComposer.js')
+  t.ok(screen.includes("if (intent.context && intent.context.kind === 'moment') setFocusSignal(intent.id)"), 'only for a moment')
+  t.ok(screen.includes('focusSignal={focusSignal}'))
+  t.ok(/if \(focusSignal !== undefined && inputRef\.current\) inputRef\.current\.focus\(\)\n {2}\}, \[focusSignal\]\)/.test(composer))
 })
