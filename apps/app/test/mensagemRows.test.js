@@ -3,6 +3,7 @@
 const test = require('brittle')
 const { readFileSync } = require('node:fs')
 const { join } = require('node:path')
+const { transformSync } = require('@babel/core')
 
 const src = readFileSync(join(__dirname, '../src/screens/Mensagem.js'), 'utf8')
 const groupSrc = readFileSync(join(__dirname, '../src/screens/Grupo.js'), 'utf8')
@@ -101,4 +102,62 @@ test('the Mensagens novas line is fixed text inside the target row, not a data r
   t.ok(marker.test(groupSrc), 'Grupo renders one labelled Divider in the marker')
   t.ok(src.includes('newMark={item.key === openKey}'))
   t.ok(src.includes('data={rows}'), 'no extra row is added to the list data')
+})
+
+// The list header of the screen, run with the given state.
+function listHeader ({ loadError = '', older = false, next = null, rows = [{}] }) {
+  const calls = []
+  const failure = src.slice(src.indexOf('  const readFailure = loadError'), src.indexOf('  let empty = null'))
+  const from = src.indexOf('ListHeaderComponent={') + 'ListHeaderComponent={'.length
+  const header = src.slice(from, src.indexOf('}\n              ListEmptyComponent=', from))
+  const { code } = transformSync(failure + '\nreturn ' + header, {
+    babelrc: false,
+    configFile: false,
+    parserOpts: { allowReturnOutsideFunction: true },
+    plugins: [[require.resolve('@babel/plugin-transform-react-jsx'), { runtime: 'classic', pragma: 'h' }]]
+  })
+  const ctx = {
+    h: (type, props, ...children) => ({ type, props: props || {}, children }),
+    View: 'View',
+    ErrorText: 'ErrorText',
+    Pill: 'Pill',
+    styles: {},
+    loadError,
+    olderErr: { current: older },
+    next,
+    rows,
+    loadingMore: false,
+    refreshing: false,
+    loadOlder: () => calls.push('older'),
+    refreshAll: () => calls.push('refresh')
+  }
+  const tree = new Function(...Object.keys(ctx), code)(...Object.values(ctx)) // eslint-disable-line no-new-func
+  const found = { errors: [], pills: [], calls }
+  const walk = (n) => {
+    if (n === null || typeof n !== 'object') return
+    if (n.type === 'ErrorText') found.errors.push(n.children[0])
+    if (n.type === 'Pill') found.pills.push(n.props)
+    n.children.forEach(walk)
+  }
+  walk(tree)
+  return found
+}
+
+test('a failed read shows above the messages with a retry by tap', (t) => {
+  const labels = (r) => r.pills.map((p) => p.label)
+  t.alike(labels(listHeader({})), [])
+  t.alike(labels(listHeader({ next: 'c' })), ['mensagens anteriores'])
+  const older = listHeader({ loadError: 'Falhou.', older: true, next: 'c' })
+  t.alike(older.errors, ['Falhou.'])
+  t.alike(labels(older), ['Tentar de novo'])
+  t.alike(older.calls, [], 'nothing retries by itself')
+  older.pills[0].onPress()
+  t.alike(older.calls, ['older'])
+  const refresh = listHeader({ loadError: 'Falhou.', next: 'c' })
+  t.alike(labels(refresh), ['Tentar de novo', 'mensagens anteriores'])
+  refresh.pills[0].onPress()
+  t.alike(refresh.calls, ['refresh'])
+  t.alike(listHeader({ loadError: 'Falhou.' }).errors, ['Falhou.'], 'with no older page too')
+  t.alike(listHeader({ loadError: 'Falhou.', rows: [] }).errors, [], 'an empty list shows it in its own place')
+  t.ok(src.includes('else if (loadError) empty = readFailure'))
 })

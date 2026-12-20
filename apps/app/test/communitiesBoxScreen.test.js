@@ -3,6 +3,7 @@
 const test = require('brittle')
 const fs = require('fs')
 const path = require('path')
+const { transformSync } = require('@babel/core')
 
 const read = (f) => fs.readFileSync(path.join(__dirname, '..', 'src', f), 'utf8')
 const diario = read('screens/Diario.js')
@@ -35,9 +36,11 @@ test('Diario re-reads its communities on activation and on group changes', (t) =
   const effect = diario.slice(start, diario.indexOf('// Replaces the rows with the newest page', start))
   t.ok(effect.includes('const groupVersions = node.groupVersions'), 'group version signal')
   t.ok(effect.includes('if (!active) return'), 'reads only while active')
-  t.ok(/\}, \[node\.hosted, request, refresh, pulls, active, groupVersions\]\)/.test(effect), 'deps include active and groupVersions')
+  t.ok(/\}, \[node\.hosted, request, refresh, pulls, active, groupVersions, communitiesTry\]\)/.test(effect), 'deps include active, groupVersions and the retry')
   t.ok(effect.includes('clearTimeout(timer)'), 'coalesced reads are cancelled')
-  t.ok(effect.includes('() => {})'), 'errors swallowed')
+  t.ok(effect.includes('() => { if (alive) setCommunitiesFailed(true) })'), 'a failed read is told')
+  t.ok(effect.includes('setCommunitiesFailed(false)'), 'a good read clears the failure')
+  t.ok(diario.includes('failed={communitiesFailed} onRetry={() => setCommunitiesTry((n) => n + 1)}'), 'the box retries by tap')
 })
 
 test('Membro shows only the communities in common, never the full list', (t) => {
@@ -150,4 +153,55 @@ test('a community chip wraps a long name instead of cutting it', (t) => {
   const src = require('fs').readFileSync(require('path').join(__dirname, '..', 'src', 'ui', 'CommunitiesBox.js'), 'utf8')
   t.absent(src.includes('maxWidth: 280'), 'no narrow fixed cap')
   t.ok(src.includes('width - 2 * space.lg') && src.includes('<Text style={styles.chipText} numberOfLines={2}>'), 'nearly full width, two lines')
+})
+
+function renderBox (props) {
+  const element = (type, props) => ({ type, props })
+  const modules = {
+    react: { useState: (v) => [v, () => {}] },
+    'react/jsx-runtime': { jsx: element, jsxs: element, Fragment: 'Fragment' },
+    'react-native': { ScrollView: 'ScrollView', StyleSheet: { create: (s) => s }, Text: 'Text', View: 'View', useWindowDimensions: () => ({ width: 390 }) },
+    '@varanda/rpc': { displayText: (s) => s },
+    '../groupImage': { pictureProps: () => ({ picture: null }) },
+    './Avatar': { Avatar: 'Avatar' },
+    './index': { ErrorText: 'ErrorText' },
+    './Icon': { Icon: 'Icon' },
+    './Pill': { Pill: 'Pill' },
+    './PressScale': { PressScale: 'PressScale' },
+    './Sheet': { Sheet: 'Sheet' },
+    './ThemeProvider': { useStyles: (make) => make({}), useTheme: () => ({ colors: {} }) },
+    './theme': { layout: {}, radius: {}, space: {}, type: {} }
+  }
+  const { code } = transformSync(box, {
+    babelrc: false,
+    configFile: false,
+    plugins: [[require.resolve('@babel/plugin-transform-react-jsx'), { runtime: 'automatic' }], require.resolve('@babel/plugin-transform-modules-commonjs')]
+  })
+  const exports = {}
+  new Function('exports', 'require', code)(exports, (name) => modules[name]) // eslint-disable-line no-new-func
+  return { exports, tree: exports.CommunitiesBox(props) }
+}
+
+function all (node, type, out = []) {
+  if (Array.isArray(node)) node.forEach((n) => all(n, type, out))
+  else if (node !== null && typeof node === 'object') {
+    if (node.type === type) out.push(node)
+    if (node.props) all(node.props.children, type, out)
+  }
+  return out
+}
+
+test('the box tells a failed read from no communities and keeps the last list', (t) => {
+  t.is(renderBox({ items: [], title: 'Suas comunidades' }).tree, null, 'none: nothing')
+  let taps = 0
+  const { exports, tree } = renderBox({ items: [], title: 'Suas comunidades', failed: true, onRetry: () => taps++ })
+  t.is(all(tree, 'ErrorText')[0].props.children, exports.COMMUNITIES_FAILED)
+  const [pill] = all(tree, 'Pill')
+  t.is(pill.props.label, 'Tentar de novo')
+  t.is(taps, 0, 'nothing retries by itself')
+  pill.props.onPress()
+  t.is(taps, 1)
+  const kept = renderBox({ items: [{ community: key(1), name: 'Horta' }], title: 'Suas comunidades', failed: true }).tree
+  t.is(all(kept, 'ErrorText').length, 0)
+  t.is(all(kept, 'PressScale').length > 0, true, 'a list already read stays')
 })

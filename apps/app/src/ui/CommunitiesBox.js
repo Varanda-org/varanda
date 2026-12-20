@@ -1,6 +1,7 @@
 // CommunitiesBox: a titled strip of community chips under the profile actions
 // (like highlights), with 'Ver todas (N)' opening a sheet with every one when
-// there are more than fit. Hidden when empty. items: [{ community, name }];
+// there are more than fit. Hidden when empty, unless `failed` says the read
+// itself failed: then a short line with a retry by tap. items: [{ community, name }];
 // names are peer text, so they pass through displayText here.
 
 import { useState } from 'react'
@@ -8,13 +9,16 @@ import { ScrollView, StyleSheet, Text, useWindowDimensions, View } from 'react-n
 import { displayText } from '@varanda/rpc'
 import { pictureProps } from '../groupImage'
 import { Avatar } from './Avatar'
+import { ErrorText } from './index'
 import { Icon } from './Icon'
+import { Pill } from './Pill'
 import { PressScale } from './PressScale'
 import { Sheet } from './Sheet'
 import { useStyles, useTheme } from './ThemeProvider'
 import { layout, radius, space, type } from './theme'
 
 export const STRIP_MAX = 8
+export const COMMUNITIES_FAILED = 'Não deu para carregar as comunidades.'
 
 // A community with no valid image keeps the people icon it always had.
 function Mark ({ item, size, color }) {
@@ -23,12 +27,23 @@ function Mark ({ item, size, color }) {
   return <Avatar name={item.name} publicKey={item.community} {...picture} size={size} shape='square' />
 }
 
-export function CommunitiesBox ({ items, total, title, onOpen, onAll }) {
+export function CommunitiesBox ({ items, total, title, onOpen, onAll, failed = false, onRetry }) {
   const styles = useStyles(makeStyles)
   const { colors } = useTheme()
   const { width } = useWindowDimensions()
   const [all, setAll] = useState(false)
   const list = Array.isArray(items) ? items : []
+  if (list.length === 0 && failed) {
+    return (
+      <View style={styles.wrap}>
+        <Text style={styles.title} accessibilityRole='header'>{title}</Text>
+        <View style={styles.failed}>
+          <ErrorText>{COMMUNITIES_FAILED}</ErrorText>
+          <Pill label='Tentar de novo' onPress={onRetry} />
+        </View>
+      </View>
+    )
+  }
   if (list.length === 0) return null
   const count = Number.isInteger(total) && total > list.length ? total : list.length
   const open = (item) => {
@@ -103,6 +118,7 @@ const makeStyles = (colors) => StyleSheet.create({
   wrap: { paddingTop: space.md, paddingBottom: space.sm, gap: space.xs },
   title: { ...type.section, color: colors.soft, paddingHorizontal: space.lg },
   row: { paddingHorizontal: space.lg, gap: space.sm, alignItems: 'center' },
+  failed: { paddingHorizontal: space.lg, gap: space.sm, alignItems: 'flex-start' },
   hit: { minHeight: layout.hit, justifyContent: 'center' },
   pressed: { opacity: 0.6 },
   chip: {
