@@ -1728,12 +1728,13 @@ function ConversaList ({ entry, ownKey, me, onBack, onReply, onQuote, onReport, 
   const expandReply = async (draft, target = replyTarget || rootTarget, attach) => {
     if (typeof onReply !== 'function' || !target) return false
     // Publicar signs a new reply: only this bar resends the held bytes.
-    if (heldRetry(actingPageKey(), target.ref, draft) !== null) setNote(RESEND_NOTE)
+    if (heldRetry(actingPageKey(), target.ref, draft.trimEnd()) !== null) setNote(RESEND_NOTE)
     const accepted = await onReply(attach ? { ...target, draft, attach } : { ...target, draft })
     if (accepted === true && replyDraft.current.focal === focal && replyDraft.current.text === draft) replyDraft.current.text = ''
     return accepted
   }
-  const sendReply = async (text) => {
+  const sendReply = async (typed) => {
+    const text = typed.trimEnd()
     if (sendingRef.current || !target) return false
     const refusal = refusalOf(text)
     // The identity can change while the service answers: this send stays the page it started as.
@@ -1758,7 +1759,7 @@ function ConversaList ({ entry, ownKey, me, onBack, onReply, onQuote, onReport, 
       setNote(refusal)
       return false
     }
-    if (plan.kind === 'expand') return expandReply(text, target)
+    if (plan.kind === 'expand') return expandReply(typed, target)
     sendingRef.current = true
     setSending(true)
     setNote('')
@@ -1813,12 +1814,12 @@ function ConversaList ({ entry, ownKey, me, onBack, onReply, onQuote, onReport, 
       if (!result.ok) ownSeqRef.current = null
       const item = sent ? { kind: 'post', ...sent, at, text, replyTo: parseRef(target.ref), ...identityOf(names, sent.author) } : null
       if (item && holder !== null && cacheEpoch === cacheGeneration()) cacheOwnReply(holder, item)
-      if (result.ok && replyDraft.current.focal === focal && replyDraft.current.text === text) replyDraft.current.text = ''
+      if (result.ok && replyDraft.current.focal === focal && replyDraft.current.text === typed) replyDraft.current.text = ''
       if (result.ok && typeof onPublished === 'function') onPublished('quick-reply', target.ref)
       if (item && cacheEpoch === cacheGeneration()) announceOwnReply({ ...item, gen: cacheEpoch }, ownReplies)
       if (session !== sessionRef.current) return result.ok
       // A page has no outbox gate: a refusal stays on the bar.
-      if (pageKey === null && result.gated) return expandReply(text, target)
+      if (pageKey === null && result.gated) return expandReply(typed, target)
       if (!result.ok) {
         setNote(result.refused || (result.error && result.error.uncertain === true
           ? (typeof result.retry === 'function' && actingPageKey() === pageKey && barTargetRef.current === target.ref

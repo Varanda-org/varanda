@@ -30,3 +30,19 @@ test('each date and time cell uses a themed underline with focus and invalid sta
   t.ok(src.includes('const real = fieldsToMs(f) !== null') && src.includes('inputOff: { borderBottomColor: colors.danger }'))
   t.ok(src.includes('style={[styles.input, { width: spec.width }, !disabled && focused === spec.key && styles.inputFocused, !real && styles.inputOff]}'), 'invalid color takes precedence over focus')
 })
+
+// Lifted from the component source, which Node cannot load (JSX).
+function loadDayChips () {
+  const start = src.indexOf('function nextWeekday (')
+  const body = src.slice(start, src.indexOf('export const TIME_CHIPS', start)).replace('export function', 'function')
+  return new Function('DAY_MS', body + '\nreturn dayChips')(24 * 60 * 60 * 1000) // eslint-disable-line no-new-func
+}
+
+test('the day chips never repeat a date, whatever the day of the week', (t) => {
+  const dayChips = loadDayChips()
+  const chipsOn = (day) => dayChips(new Date(2026, 10, day, 15, 30).getTime()).map((c) => c.label + ' ' + c.date.getDate())
+  t.alike(chipsOn(28), ['Hoje 28', 'Amanhã 29'], 'saturday')
+  t.alike(chipsOn(29), ['Hoje 29', 'Amanhã 30', 'Sábado 5'], 'sunday')
+  t.alike(chipsOn(27), ['Hoje 27', 'Amanhã 28', 'Domingo 29'], 'friday')
+  t.alike(chipsOn(25), ['Hoje 25', 'Amanhã 26', 'Sábado 28', 'Domingo 29'], 'wednesday')
+})
