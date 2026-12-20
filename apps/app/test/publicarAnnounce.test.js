@@ -106,3 +106,47 @@ test('a Page reply names the Página as its author: its answer carries no ref', 
   published(sent, reply, [], null, null, fresh(reply, author, answer, seqOf, null, 2, parseRef))
   t.alike(calls[0], ['announce', { author, seq: 9, replyTo: { author: target, seq: 3 }, text: sent, media: undefined, gen: 2 }, 'publicar'], 'the open thread hears it')
 })
+
+test('Publicar clears the draft it sent, trailing spaces included, and keeps a later edit', async (t) => {
+  const start = source.indexOf('  const published = (sent, sentReply')
+  const line = source.slice(start, source.indexOf('\n  // Keeps the post', start)).match(/setText\((\(current\) => .*)\)\n/)[1]
+  const clear = new Function('sent', 'return ' + line)(sent) // eslint-disable-line no-new-func
+  t.is(clear(sent), '')
+  t.is(clear(sent + ' \n'), '')
+  t.is(clear(sent + ' e mais'), sent + ' e mais')
+})
+
+test('Publicar sends a poll and an event without the spaces at the end', async (t) => {
+  for (const [name, until, draft] of [
+    ['sendPoll', '\n  // An event post:', { poll: { options: ['a', 'b'] } }],
+    ['sendEvent', '\n  const send = async', { event: { title: 'x' } }]
+  ]) {
+    const start = source.indexOf('  const ' + name + ' = async')
+    const calls = []
+    const ctx = {
+      text: 'Vamos?  \n',
+      hasText: true,
+      pollDraft: {},
+      eventDraft: {},
+      editorPoll: () => ({ ok: true, ...draft }),
+      eventEditorEvent: () => ({ ok: true, ...draft }),
+      setCheckError: () => {},
+      POLL_NEEDS_TEXT: '',
+      EVENT_NEEDS_TEXT: '',
+      action: { run: async (fn) => ({ ok: true, value: await fn() }) },
+      node: { request: async (method, params) => { calls.push([method, params.text]); return { seq: 1 } } },
+      confirm: () => {},
+      seqOf: (v) => v.seq,
+      published: (text) => calls.push(['published', text])
+    }
+    // eslint-disable-next-line no-new-func
+    await new Function(...Object.keys(ctx), source.slice(start, source.indexOf(until, start)) + '\nreturn ' + name)(...Object.values(ctx))()
+    t.alike(calls, [['post.create', 'Vamos?'], ['published', 'Vamos?']], name)
+  }
+})
+
+test('every Publicar path freezes the text without the spaces at the end', (t) => {
+  t.is(source.split('const sent = text.trimEnd()').length - 1, 4, 'post, page, poll and event')
+  t.absent(/const sent = text\n/.test(source))
+  t.ok(source.includes("const hasText = text.trimEnd() !== ''"), 'spaces alone are no text')
+})

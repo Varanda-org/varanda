@@ -154,7 +154,7 @@ test('Conversa quick sends retain uncertain drafts and delegate expansion accept
   t.ok(src.includes('const pageKey = actingPageKey()'))
   t.ok(src.includes('quickReplyPlan({ text, nodeReady: full, actingAsPage: pageKey !== null, hasLink: hasLink(text), refusal })'))
   t.ok(src.includes('const refusal = refusalOf(text)'))
-  t.ok(src.includes('if (pageKey === null && result.gated) return expandReply(text, target)'))
+  t.ok(src.includes('if (pageKey === null && result.gated) return expandReply(typed, target)'))
   t.ok(src.includes("import { quickReplyPlan, replyFloor, sendPageTextReply, sendTextReply } from '../replySend'"))
   t.ok(src.includes("import { announceOwnReply, announceOwnReplyGone, onOwnReply } from '../ownReply'"))
   t.ok(src.includes('if (item && cacheEpoch === cacheGeneration()) announceOwnReply({ ...item, gen: cacheEpoch }, ownReplies)'), 'a quick reply reaches the other screens')
@@ -308,6 +308,14 @@ test('Conversa send handler: uncertain and plain failures keep text, with one mu
     t.is(state.loads.length, 0)
     t.is(state.busy, false)
   }
+})
+
+test('Conversa send handler: spaces at the end are not sent and the kept draft still clears', async (t) => {
+  const { send, state, context } = await sending()
+  context.replyDraft.current = { focal, text: 'minha resposta \n' }
+  t.is(await send('minha resposta \n'), true)
+  t.alike(state.requests.filter((r) => r.method === 'post.reply').map((r) => r.params.text), ['minha resposta'])
+  t.is(context.replyDraft.current.text, '')
 })
 
 test('Conversa send handler: refusal and links never mutate', async (t) => {

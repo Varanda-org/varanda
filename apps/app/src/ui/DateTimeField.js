@@ -47,16 +47,18 @@ function nextWeekday (from, weekday) {
   return new Date(base.getTime() + ahead * DAY_MS + 12 * 60 * 60 * 1000)
 }
 
-// The day chips: [{ label, date }] where date holds the local day.
+// The day chips: [{ label, date }] where date holds the local day. A weekday
+// that is today or tomorrow has that chip already, so each date shows once.
 export function dayChips (now = Date.now()) {
   const n = new Date(now)
   const today = new Date(n.getFullYear(), n.getMonth(), n.getDate(), 12)
-  return [
+  const chips = [
     { label: 'Hoje', date: today },
     { label: 'Amanhã', date: new Date(today.getTime() + DAY_MS) },
     { label: 'Sábado', date: nextWeekday(n, 6) },
     { label: 'Domingo', date: nextWeekday(n, 0) }
   ]
+  return chips.filter((c, i) => chips.findIndex((o) => o.date.toDateString() === c.date.toDateString()) === i)
 }
 
 export const TIME_CHIPS = Object.freeze([[9, 0], [12, 0], [19, 0], [20, 0]])

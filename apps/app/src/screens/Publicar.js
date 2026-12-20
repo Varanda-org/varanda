@@ -1171,6 +1171,8 @@ export default function Publicar ({ open, reply: replyProp, quote = null, moment
   }
 
   const len = countChars(text)
+  // Spaces at the end are never sent, so they alone are no text.
+  const hasText = text.trimEnd() !== ''
   const hasVideo = video.state.phase !== 'empty'
   const preparingVideo = video.state.phase === 'preparing'
   const hasMedia = items.length > 0 || hasVideo
@@ -1277,8 +1279,8 @@ export default function Publicar ({ open, reply: replyProp, quote = null, moment
   // A post waiting for its retry only needs the network: its bytes are signed.
   const valid = locked
     ? node.online !== false
-    : len <= MAX_TEXT && !quoteOffline && !pageOffline && (quote ? len >= 1 : true) &&
-      (hasMedia ? mediaReady && mediaOnline && (hasVideo ? canVideo : (media !== null || asPage !== null)) : len >= 1)
+    : len <= MAX_TEXT && !quoteOffline && !pageOffline && (quote ? hasText : true) &&
+      (hasMedia ? mediaReady && mediaOnline && (hasVideo ? canVideo : (media !== null || asPage !== null)) : hasText)
 
   const patch = (id, fields) => {
     setItems((list) => list.map((item) => (item.id === id ? { ...item, ...fields } : item)))
@@ -2018,9 +2020,9 @@ export default function Publicar ({ open, reply: replyProp, quote = null, moment
     }, 0)
   }
 
-  // Clears only what was sent (an edit made meanwhile stays) and tells the
-  // shell, which shows the toast and clears the reply or quote if it still
-  // matches.
+  // Clears only what was sent (an edit made meanwhile stays; `sent` has no
+  // spaces at the end) and tells the shell, which shows the toast and clears
+  // the reply or quote if it still matches.
   const published = (sent, sentReply, sentIds = [], sentQuote = null, web = null, own = null) => {
     tap('success')
     setPollDraft(null)
@@ -2030,7 +2032,7 @@ export default function Publicar ({ open, reply: replyProp, quote = null, moment
     // composer in the same commit (an OS share arriving right after).
     setWebShare(false)
     musicTried.current.clear()
-    setText((current) => (current === sent ? '' : current))
+    setText((current) => (current.trimEnd() === sent ? '' : current))
     if (video.draft.state.file && sentIds.includes(video.draft.state.file)) video.draft.clear()
     if (sentIds.length > 0) removeItems(sentIds)
     if (sentQuote) return onPublished('quote', sentQuote.ref)
@@ -2061,7 +2063,7 @@ export default function Publicar ({ open, reply: replyProp, quote = null, moment
     } finally {
       queueingRef.current = false
     }
-    setText((current) => (current === sent ? '' : current))
+    setText((current) => (current.trimEnd() === sent ? '' : current))
     if (mountedRef.current && openRef.current && closesRef.current === closes) {
       onPublished(sentReply ? 'queued-reply' : 'queued-post', sentReply ? sentReply.ref : null)
     }
@@ -2114,7 +2116,7 @@ export default function Publicar ({ open, reply: replyProp, quote = null, moment
       return
     }
     if (page === null) return
-    const sent = text
+    const sent = text.trimEnd()
     const sentReply = reply
     const sentQuote = quote
     if (sentQuote && countChars(sent) < 1) return
@@ -2181,13 +2183,13 @@ export default function Publicar ({ open, reply: replyProp, quote = null, moment
     if (pollDraft !== null) {
       const built = editorPoll(pollDraft)
       if (!built.ok) return { error: built.error }
-      if (countChars(text) < 1) return { error: POLL_NEEDS_TEXT }
+      if (!hasText) return { error: POLL_NEEDS_TEXT }
       return { poll: built.poll.options }
     }
     if (eventDraft !== null) {
       const built = eventEditorEvent(eventDraft)
       if (!built.ok) return { error: built.error }
-      if (countChars(text) < 1) return { error: EVENT_NEEDS_TEXT }
+      if (!hasText) return { error: EVENT_NEEDS_TEXT }
       return { event: built.event }
     }
     return {}
@@ -2322,8 +2324,8 @@ export default function Publicar ({ open, reply: replyProp, quote = null, moment
     const built = editorPoll(pollDraft)
     if (!built.ok) { setCheckError(built.error); return }
     // The poll post needs its question; Send is enabled by photos alone.
-    if (countChars(text) < 1) { setCheckError(POLL_NEEDS_TEXT); return }
-    const sent = text
+    if (!hasText) { setCheckError(POLL_NEEDS_TEXT); return }
+    const sent = text.trimEnd()
     const r = await action.run(() => node.request('post.create', { text: sent, poll: built.poll.options }))
     if (r.ok) {
       confirm(seqOf(r.value))
@@ -2335,8 +2337,8 @@ export default function Publicar ({ open, reply: replyProp, quote = null, moment
   const sendEvent = async () => {
     const built = eventEditorEvent(eventDraft)
     if (!built.ok) { setCheckError(built.error); return }
-    if (countChars(text) < 1) { setCheckError(EVENT_NEEDS_TEXT); return }
-    const sent = text
+    if (!hasText) { setCheckError(EVENT_NEEDS_TEXT); return }
+    const sent = text.trimEnd()
     const r = await action.run(() => node.request('post.create', { text: sent, event: built.event }))
     if (r.ok) {
       confirm(seqOf(r.value))
@@ -2372,7 +2374,7 @@ export default function Publicar ({ open, reply: replyProp, quote = null, moment
     }
     // Never a new signature while a signed post waits for its retry.
     if (pageRetryRef.current !== null || asPage !== null) return sendAsPage()
-    const sent = text
+    const sent = text.trimEnd()
     const sentReply = reply
     const sentQuote = quote
     // A reply or quote never shares, even in the render before the reset
