@@ -563,3 +563,12 @@ test('install card texts are plain strings without em dashes', async (t) => {
     t.absent(text.includes('—'))
   }
 })
+
+test('isIos: iPhone, iPad and an iPad that says it is a Mac, in any browser', async (t) => {
+  const { isIos } = await load()
+  t.ok(isIos({ userAgent: 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_4 like Mac OS X) CriOS/124.0' }))
+  t.ok(isIos({ userAgent: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)', platform: 'MacIntel', maxTouchPoints: 5 }))
+  t.absent(isIos({ userAgent: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)', platform: 'MacIntel', maxTouchPoints: 0 }))
+  t.absent(isIos({ userAgent: 'Mozilla/5.0 (Linux; Android 14; wv) Chrome/124.0 Mobile Safari/537.36' }))
+  for (const value of [undefined, null, {}]) t.absent(isIos(value))
+})

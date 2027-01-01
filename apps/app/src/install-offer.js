@@ -10,14 +10,20 @@ function read (arg, key) {
   try { return arg && typeof arg === 'object' ? arg[key] : undefined } catch {}
 }
 
+const iosAgent = (userAgent, platform, touches) => /iPhone|iPod|iPad/.test(userAgent) ||
+  ((platform === 'MacIntel' || userAgent.includes('Macintosh')) && typeof touches === 'number' && touches > 1)
+
+export function isIos (arg) {
+  return iosAgent(String(read(arg, 'userAgent')), read(arg, 'platform'), read(arg, 'maxTouchPoints'))
+}
+
 export function deviceOf (arg) {
   const rawAgent = read(arg, 'userAgent')
   const rawPlatform = read(arg, 'platform')
   const userAgent = typeof rawAgent === 'string' ? rawAgent : ''
   const platform = typeof rawPlatform === 'string' ? rawPlatform : ''
   const touches = read(arg, 'maxTouchPoints')
-  const ios = /iPhone|iPod|iPad/.test(userAgent) ||
-    ((platform === 'MacIntel' || userAgent.includes('Macintosh')) && typeof touches === 'number' && touches > 1)
+  const ios = iosAgent(userAgent, platform, touches)
   return {
     handheld: read(arg, 'mobileHint') === true || ios || (userAgent.includes('Android') && userAgent.includes('Mobile')),
     iosSafari: ios && userAgent.includes('Safari/') && !/CriOS|FxiOS|EdgiOS|OPiOS|DuckDuckGo|GSA\/|FBAN|FBAV|Instagram|Line\//.test(userAgent),

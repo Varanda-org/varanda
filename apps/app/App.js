@@ -2087,7 +2087,7 @@ function Member () {
   // it, and read again when the connection returns (a read made offline has no
   // key). A lock drops the view even when Ajustes filled it before the tabs.
   const pushMember = node.hosted === true && termsOk && !setupStep && step === 'pronto' && pkStatus !== null && typeof pkStatus.publicKey === 'string' ? pkStatus.publicKey : null
-  useEffect(() => { if (pushMember !== null && node.online !== false) readPush(pushMember) }, [pushMember, node.online])
+  useEffect(() => { if (pushMember !== null && node.online !== false) readPush(pushMember, node) }, [pushMember, node.online])
   useEffect(() => { if (locked) readPush(null) }, [locked])
 
   // Offered once, right after a signup on this page load: the setup's

@@ -44,13 +44,14 @@ test('Identidade: reset and create-anyway turn push off before replacing the ide
 const base = { support: 'ok', key: 'k', permission: 'default', subscribed: false, registered: false, swUpToDate: true }
 
 test('pushRowView: hidden without a member, a key or browser support', async (t) => {
-  const { pushRowView, PUSH_UNSUPPORTED } = await import('../src/push-state.js')
+  const { pushRowView, PUSH_UNSUPPORTED, PUSH_UNSUPPORTED_IOS } = await import('../src/push-state.js')
   t.is(pushRowView({ push: null }).row, false)
   t.is(pushRowView({ push: { ...base, key: null } }).row, false, 'no key: row hidden')
   t.is(pushRowView({ push: { ...base, support: 'not-hosted' } }).row, false)
   const un = pushRowView({ push: { ...base, support: 'unsupported' } })
   t.is(un.row, false)
   t.is(un.note, PUSH_UNSUPPORTED)
+  t.is(pushRowView({ push: { support: 'unsupported', ios: true, key: null, registered: null } }).note, PUSH_UNSUPPORTED_IOS)
 })
 
 test('pushRowView: Ligados only when browser and service agree, Desligados otherwise, none when unknown', async (t) => {
