@@ -23,6 +23,7 @@ import { useSafeAreaInsets } from 'react-native-safe-area-context'
 import { sha256 } from '@noble/hashes/sha2.js'
 import rpc from '@varanda/rpc'
 import { useNode } from '../node'
+import { photoBlockText } from '../accountGate'
 import { actAs, pagesMedia, pagesOrigin, pagesStart } from '../pages'
 import { memberKeyOf } from './Conversa'
 import { KeyboardForm } from './Perfil'
@@ -51,6 +52,7 @@ const { feira, MAX_TEXT } = rpc
 
 const MAX_LOAD_PAGES = 5
 const UNDO_MS = 8000
+const NEW_PHOTOS_NOT_HOSTED = 'Fotos novas só podem ser publicadas na versão web.'
 const NOT_OWNER = 'Só quem publicou este anúncio pode editá-lo.'
 
 const hexOf = (bytes) => Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('')
@@ -314,7 +316,7 @@ export default function AnuncioEditar ({ author, seq, me = null, actingPage = nu
 
   const uploadOne = (p, to) => {
     if (to.kind === 'page') return uploadForPage(to.page, p)
-    if (media === null) throw new Error('mídia disponível só na versão web')
+    if (media === null) throw new Error(photoBlockText(nodeRef.current, NEW_PHOTOS_NOT_HOSTED))
     const { encoded } = p
     return media.upload({ bytes: encoded.bytes, mime: encoded.mime, width: encoded.width, height: encoded.height })
   }
@@ -446,7 +448,7 @@ export default function AnuncioEditar ({ author, seq, me = null, actingPage = nu
               )
             : null}
           {photos.length === 0 && model.media.length > 0 ? <Soft>Sem fotos: o anúncio fica sem nenhuma foto.</Soft> : null}
-          {!canAttach && online && media === null && !asPage ? <Soft>Fotos novas só podem ser publicadas na versão web.</Soft> : null}
+          {!canAttach && online && media === null && !asPage ? <Soft>{photoBlockText(node, NEW_PHOTOS_NOT_HOSTED)}</Soft> : null}
           {note !== '' ? <Soft>{note}</Soft> : null}
 
           {error !== '' && field === '' && !conflict && pending !== null ? <ErrorText>{error}</ErrorText> : null}

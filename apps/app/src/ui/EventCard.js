@@ -25,6 +25,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { Pressable, StyleSheet, Text, View } from 'react-native'
 import { displayText } from '@varanda/rpc'
+import { cardBlockText } from '../accountGate'
 import { useNode } from '../node'
 import { pageGroupChoiceOp, pageGroupErrorText } from '../groups'
 import { pagePickOf } from '../pageVote'
@@ -58,6 +59,7 @@ const FAILED = 'Não deu para registrar a resposta. Tente de novo.'
 const VOTERS_FAILED = 'Não deu para ver quem vai agora.'
 const NO_VOTERS = 'Ninguém conferido ainda.'
 const NOT_HOSTED = 'Para responder, use a versão web do Varanda.'
+const INVALID = 'Não dá para responder a este evento.'
 const CLAIM = 'A contagem vem do semeador e pode estar incompleta.'
 const REMINDER_NOTE = 'O lembrete aparece no seu Diário nas 24 horas antes do evento. Fica só neste aparelho.'
 const REMINDER_FULL = 'Você já tem muitos lembretes. Tire algum para criar outro.'
@@ -98,6 +100,7 @@ export function EventCard ({ author, seq, event, group = null, writer = null, to
   const grouped = group !== null && HEX64.test(String(group)) && HEX64.test(String(writer))
   const valid = HEX64.test(key) && Number.isSafeInteger(seq) && seq > 0
   const hosted = node.hosted === true && valid
+  const blocked = cardBlockText({ hosted: node.hosted, valid, notHosted: NOT_HOSTED, invalid: INVALID })
   const page = choicePage(useActing())
   const ref = pickRef(grouped ? writer : key, seq)
   const online = node.online !== false
@@ -326,7 +329,7 @@ export function EventCard ({ author, seq, event, group = null, writer = null, to
           </View>
           )
         : null}
-      {!hosted ? <Text style={styles.note}>{NOT_HOSTED}</Text> : null}
+      {blocked !== null ? <Text style={styles.note}>{blocked}</Text> : null}
       {hosted && online && !past && pick === null && known ? <Text style={styles.note}>{page !== null ? choiceNotice(page, NOTICE, PAGE_RSVP_NOTICE) : NOTICE}</Text> : null}
       {page !== null && unread && hosted && online ? <Text style={styles.note} accessibilityLiveRegion='polite'>{PAGE_PICK_UNREAD}</Text> : null}
       {hosted && online && total ? <Text style={styles.note}>{total + (grouped ? '' : '. ' + CLAIM)}</Text> : null}

@@ -36,6 +36,7 @@ import { AppState, Image, Pressable, ScrollView, StyleSheet, Text, View } from '
 import { displayText } from '@varanda/rpc'
 import { useNode } from '../node'
 import { accountStatus } from '../account'
+import { accountBlock, accountBlockText } from '../accountGate'
 import { ANEXO_AUDIO_NOTICE, ANEXO_AUDIO_TOO_BIG, ANEXO_AUDIO_UNAVAILABLE, ANEXO_NOTICE, ANEXO_TOO_BIG, ANEXO_UNAVAILABLE, NOT_LINKED_MESSAGE, REASONS, TEXT_MAX, anexoRef, isAudioItem, listingTarget, prepareAnexo, submitDmReport, submitListingReport, submitReport, validateReportText, wellFormed } from '../report'
 import { createChatMedia } from '../media/chatMedia'
 import { revokeUrl, urlFromBytes } from '../media/display'
@@ -76,6 +77,7 @@ export default function Denunciar ({ open, target, onClose, onSent }) {
   const styles = useStyles(makeStyles)
   const node = useNode()
   const hosted = node.hosted === true && node.passkey !== null
+  const block = accountBlock(node)
   const member = hosted && node.passkey.status ? node.passkey.status.publicKey : null
   const [status, setStatus] = useState(null)
   const [statusError, setStatusError] = useState('')
@@ -231,8 +233,8 @@ export default function Denunciar ({ open, target, onClose, onSent }) {
 
   let body
   let footer = null
-  if (!hosted) {
-    body = <Soft>{NOT_HOSTED_MESSAGE}</Soft>
+  if (block !== null) {
+    body = <Soft>{accountBlockText(block, { goal: 'denunciar', notHosted: NOT_HOSTED_MESSAGE })}</Soft>
   } else if (statusError) {
     body = <ErrorText>{statusError}</ErrorText>
   } else if (status === null) {

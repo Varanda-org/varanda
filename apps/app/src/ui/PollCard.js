@@ -14,6 +14,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { Pressable, StyleSheet, Text, View } from 'react-native'
 import { displayText } from '@varanda/rpc'
+import { cardBlockText } from '../accountGate'
 import { useNode } from '../node'
 import { useNames } from '../names'
 import { fetchPoll, fetchPollVoters } from '../indexClient'
@@ -32,6 +33,7 @@ const VOTE_FAILED = 'Não deu para registrar o voto. Tente de novo.'
 const VOTERS_FAILED = 'Não deu para ver quem votou agora.'
 const NO_VOTERS = 'Ninguém conferido nesta opção.'
 const NOT_HOSTED = 'Para votar, use a versão web do Varanda.'
+const INVALID = 'Não dá para votar nesta publicação.'
 
 const isObject = (v) => !!v && typeof v === 'object' && !Array.isArray(v)
 
@@ -43,6 +45,7 @@ export function PollCard ({ author, seq, poll }) {
   const key = typeof author === 'string' ? author.toLowerCase() : ''
   const valid = HEX64.test(key) && Number.isSafeInteger(seq) && seq > 0
   const hosted = node.hosted === true && valid
+  const blocked = cardBlockText({ hosted: node.hosted, valid, notHosted: NOT_HOSTED, invalid: INVALID })
   const page = choicePage(useActing())
   const ref = pickRef(key, seq)
   const { request } = node
@@ -182,7 +185,7 @@ export function PollCard ({ author, seq, poll }) {
       ))}
       {card.notice !== null && hosted ? <Text style={styles.note}>{choiceNotice(page, card.notice, PAGE_VOTE_NOTICE)}</Text> : null}
       {page !== null && unread && hosted && online ? <Text style={styles.note} accessibilityLiveRegion='polite'>{PAGE_PICK_UNREAD}</Text> : null}
-      {!hosted ? <Text style={styles.note}>{NOT_HOSTED}</Text> : null}
+      {blocked !== null ? <Text style={styles.note}>{blocked}</Text> : null}
       {hosted && online
         ? <Text style={styles.note}>{(card.totalLabel ? card.totalLabel + '. ' : '') + card.totalsNote + (card.claimed && card.incomplete ? ' ' + 'A contagem pode estar incompleta.' : '')}</Text>
         : null}
