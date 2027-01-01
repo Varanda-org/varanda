@@ -7,6 +7,7 @@
 
 import { hostedPage } from './configStore'
 import { webMode } from './client/mode'
+import { isIos } from './install-offer'
 import { pushFinish, pushStart } from './account'
 import { applicationServerKey, parseLaunch, parseMessage, pushSupport, stripLaunch, subscriptionJsonOf } from './push-state'
 
@@ -112,7 +113,7 @@ function endpointOf (sub) {
 // permission prompt needs. Never asks for permission.
 export async function getPushState () {
   const support = pushSupportNow()
-  if (support !== 'ok') return { support }
+  if (support !== 'ok') return { support, ios: isIos(globalThis.navigator) }
   const out = { support, permission: permissionNow(), subscribed: false, registration: null, subscription: null, endpoint: null, p256dh: null, auth: null, swUpToDate: false }
   try {
     const reg = await within(sw().ready, READY_MS)

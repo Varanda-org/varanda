@@ -23,7 +23,8 @@ export function pushHint (state) {
 }
 export const PUSH_DENIED = 'Os avisos do sistema estão desligados neste aparelho.'
 export const PUSH_UNAVAILABLE = 'Os avisos ainda não estão disponíveis nesta associação.'
-export const PUSH_UNSUPPORTED = 'No iPhone e no iPad, os avisos só funcionam com o Varanda na Tela de Início.'
+export const PUSH_UNSUPPORTED = 'Este navegador não recebe avisos. Abra o Varanda no navegador padrão do aparelho.'
+export const PUSH_UNSUPPORTED_IOS = 'No iPhone e no iPad, os avisos só funcionam com o Varanda na Tela de Início.'
 export const PUSH_FAILED = 'Não foi possível mudar os avisos. Tente de novo.'
 export const PUSH_UNCERTAIN = 'incerto: pode ter sido aplicado; confira o botão antes de repetir'
 export const PUSH_RELOAD = 'Feche todas as janelas do Varanda e abra de novo para ligar os avisos.'
@@ -116,14 +117,16 @@ export function subscriptionJsonOf (value) {
   }
 }
 
+const unsupportedText = (ios) => ios === true ? PUSH_UNSUPPORTED_IOS : PUSH_UNSUPPORTED
+
 // `registered` is what the account service says about this subscription
 // (null: not known right now), `subscribed` what the browser says (null: its
 // read failed). The toggle reads "on" only when both the browser and the
 // service agree, so a lost row on either side is offered again instead of
-// shown as working.
-export function pushUiState ({ support, keyAvailable, permission, subscribed, registered = null, pending, swUpToDate = true } = {}) {
+// shown as working. `ios` picks the text of an unsupported browser.
+export function pushUiState ({ support, ios = false, keyAvailable, permission, subscribed, registered = null, pending, swUpToDate = true } = {}) {
   const on = subscribed === true && registered === true
-  if (support === 'unsupported') return { visible: true, on: false, disabled: true, note: PUSH_UNSUPPORTED }
+  if (support === 'unsupported') return { visible: true, on: false, disabled: true, note: unsupportedText(ios) }
   if (support !== 'ok') return { visible: false, on: false, disabled: true, note: null }
   if (keyAvailable !== true) return { visible: true, on: false, disabled: true, note: PUSH_UNAVAILABLE }
   // Before the reload note: reopening the app does not lift a browser block.
@@ -145,6 +148,7 @@ export function pushRowView ({ push, pending, error } = {}) {
   if (push === null || push === undefined) return { ui: null, row: false, trailing: null, note: '' }
   const ui = pushUiState({
     support: push.support,
+    ios: push.ios,
     keyAvailable: push.key !== null,
     permission: push.permission,
     subscribed: push.subscribed,
@@ -156,7 +160,7 @@ export function pushRowView ({ push, pending, error } = {}) {
   const trailing = ui.on ? 'Ligados' : (ui.note === PUSH_UNKNOWN ? null : 'Desligados')
   const note = row && ui.note && ui.note !== error
     ? ui.note
-    : push.support === 'unsupported' ? PUSH_UNSUPPORTED : ''
+    : push.support === 'unsupported' ? unsupportedText(push.ios) : ''
   return { ui, row, trailing, note }
 }
 

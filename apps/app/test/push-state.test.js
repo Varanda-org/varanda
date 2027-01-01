@@ -32,7 +32,8 @@ test('the fixed texts are the approved Portuguese', async (t) => {
   for (const state of [null, {}, { transport: 'web' }, 'apns']) t.is(m.pushHint(state), m.PUSH_HINT)
   t.is(m.PUSH_DENIED, 'Os avisos do sistema estão desligados neste aparelho.')
   t.is(m.PUSH_UNAVAILABLE, 'Os avisos ainda não estão disponíveis nesta associação.')
-  t.is(m.PUSH_UNSUPPORTED, 'No iPhone e no iPad, os avisos só funcionam com o Varanda na Tela de Início.')
+  t.is(m.PUSH_UNSUPPORTED, 'Este navegador não recebe avisos. Abra o Varanda no navegador padrão do aparelho.')
+  t.is(m.PUSH_UNSUPPORTED_IOS, 'No iPhone e no iPad, os avisos só funcionam com o Varanda na Tela de Início.')
   t.is(m.PUSH_FAILED, 'Não foi possível mudar os avisos. Tente de novo.')
   t.is(m.PUSH_UNCERTAIN, 'incerto: pode ter sido aplicado; confira o botão antes de repetir')
   t.is(m.PUSH_RELOAD, 'Feche todas as janelas do Varanda e abra de novo para ligar os avisos.')
@@ -111,9 +112,10 @@ test('subscriptionJsonOf refuses an invalid subscription', async (t) => {
 })
 
 test('pushUiState: hidden, unsupported and unavailable', async (t) => {
-  const { pushUiState, PUSH_UNSUPPORTED, PUSH_UNAVAILABLE } = await load()
+  const { pushUiState, PUSH_UNSUPPORTED, PUSH_UNSUPPORTED_IOS, PUSH_UNAVAILABLE } = await load()
   t.alike(pushUiState({ support: 'not-hosted' }), { visible: false, on: false, disabled: true, note: null })
   t.alike(pushUiState({ support: 'unsupported', keyAvailable: true }), { visible: true, on: false, disabled: true, note: PUSH_UNSUPPORTED })
+  t.alike(pushUiState({ support: 'unsupported', ios: true }), { visible: true, on: false, disabled: true, note: PUSH_UNSUPPORTED_IOS })
   t.alike(pushUiState({ support: 'ok', keyAvailable: false, permission: 'default', subscribed: false, registered: false, swUpToDate: true }),
     { visible: true, on: false, disabled: true, note: PUSH_UNAVAILABLE })
 })

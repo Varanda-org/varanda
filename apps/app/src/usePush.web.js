@@ -97,8 +97,9 @@ export function subscribePush (fn) {
   return store.subscribe(fn)
 }
 
-export function readPush (member) {
-  return store.read(member)
+// `node` lets the read renew a lost subscription; the Vitrine never does.
+export function readPush (member, node = null) {
+  return store.read(member, VITRINE ? null : node)
 }
 
 export function activatePush (arg) {

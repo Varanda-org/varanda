@@ -6,6 +6,9 @@ import { PUSH_DENIED, PUSH_FAILED, PUSH_UNCERTAIN, pushStateAfter, pushUiState }
 import { dismissedAtOf, dismissalActive } from './install-offer.js'
 
 export const PUSH_NOTE_KEY = 'varanda-push-dismissed'
+// The member whose notices this browser had on: what tells a subscription the
+// browser or the service dropped from one the person never made or turned off.
+export const PUSH_ON_KEY = 'varanda-push-on'
 export const PUSH_ERRORS = { denied: PUSH_DENIED, failed: PUSH_FAILED, uncertain: PUSH_UNCERTAIN }
 
 // Eligibility comes from `fresh`, the last read that really answered:
@@ -33,6 +36,16 @@ export function pushNoteKind ({ state = null, fresh = null, dismissedAt = null, 
     swUpToDate: fresh.swUpToDate === true
   })
   return ui.visible && !ui.on && !ui.disabled && ui.note === null ? 'offer' : 'none'
+}
+
+// Whether a turn-on may run without a tap: notices were on here for this
+// member, both sides answered that they are not any more, and the permission is
+// already given, so the browser asks nothing.
+export function pushLost ({ state = null, member = null, onFor = null } = {}) {
+  if (state === null || typeof state !== 'object' || member === null || onFor !== member) return false
+  if (state.support !== 'ok' || state.key == null || !state.registration || state.swUpToDate !== true) return false
+  if (state.permission !== 'granted') return false
+  return state.subscribed === false || (state.subscribed === true && state.registered === false)
 }
 
 // How long Sair waits for a turn-on still in flight (a permission prompt left
@@ -63,6 +76,10 @@ export function createPushStore ({ getPushState, pushKey, pushCheck, enablePush,
   let busy = false
   // Sair or Recomeçar is turning push off: the switch refuses new steps.
   let leaving = 0
+  // One renewal per app open, whatever its outcome.
+  let renewed = false
+  // Counts the turn-offs, so a read begun before one never marks it on again.
+  let offs = 0
   let snapshot
   const listeners = new Set()
 
@@ -87,6 +104,20 @@ export function createPushStore ({ getPushState, pushKey, pushCheck, enablePush,
     return () => { listeners.delete(fn) }
   }
 
+  function onFor () {
+    try { return storage().getItem(PUSH_ON_KEY) } catch { return null }
+  }
+
+  function markOn (view, who, before) {
+    if (leaving > 0 || before !== offs || view === null || view.subscribed !== true || view.registered !== true) return
+    try { if (storage().getItem(PUSH_ON_KEY) !== who) storage().setItem(PUSH_ON_KEY, who) } catch {}
+  }
+
+  function markOff () {
+    offs += 1
+    try { storage().removeItem(PUSH_ON_KEY) } catch {}
+  }
+
   const readPush = async (who) => {
     const s = await getPushState()
     if (s.support !== 'ok') return { ...s, key: null, registered: null }
@@ -107,8 +138,11 @@ export function createPushStore ({ getPushState, pushKey, pushCheck, enablePush,
     fresh = null
   }
 
-  async function read (who) {
+  // `node`: given only by the shell's read when the app opens; with it a
+  // lost subscription is made again (pushLost), at most once per app open.
+  async function read (who, node = null) {
     const mine = ++seq
+    const before = offs
     error = ''
     if (who == null) {
       member = null
@@ -141,6 +175,11 @@ export function createPushStore ({ getPushState, pushKey, pushCheck, enablePush,
       if (mine !== seq) return
       state = next
       fresh = next
+      markOn(next, who, before)
+      if (node !== null && !renewed && !busy && leaving === 0 && pushLost({ state: next, member: who, onFor: onFor() })) {
+        renewed = true
+        run(false, node, who, true)
+      }
     } catch {
     } finally {
       if (mine === seq) emit()
@@ -149,8 +188,12 @@ export function createPushStore ({ getPushState, pushKey, pushCheck, enablePush,
 
   // Must run straight from the press with nothing awaited and nothing emitted
   // before the step: the permission prompt needs the tap's user activation.
-  function run (turnOff, node, who) {
+  // `quiet`: nobody tapped, so a failure leaves the note offering the turn-on
+  // and no error.
+  function run (turnOff, node, who, quiet = false) {
     const before = state
+    if (turnOff) markOff()
+    const offsBefore = offs
     // enablePush drops a subscription it believes it created when a later step
     // fails. That belief needs a real browser read that saw none: without a
     // registration getPushState never asked the browser.
@@ -165,8 +208,9 @@ export function createPushStore ({ getPushState, pushKey, pushCheck, enablePush,
       let after = null
       try { after = await readPush(who) } catch {}
       const { error: reason, ...next } = pushStateAfter({ action: turnOff ? 'off' : 'on', result, before, after })
-      return { state: next, fresh: after, error: reason === null ? '' : (PUSH_ERRORS[reason] || PUSH_FAILED) }
-    }).catch(() => ({ state: before, fresh: null, error: PUSH_FAILED }))
+      markOn(next, who, offsBefore)
+      return { state: next, fresh: after, error: reason === null || quiet ? '' : (PUSH_ERRORS[reason] || PUSH_FAILED) }
+    }).catch(() => ({ state: before, fresh: null, error: quiet ? '' : PUSH_FAILED }))
     // Published before any listener runs, so a read a listener starts joins it.
     const current = { member: who, gen, promise }
     op = current
@@ -236,6 +280,7 @@ export function createPushStore ({ getPushState, pushKey, pushCheck, enablePush,
   // a late "Permitir" cannot leave this browser subscribed after the exit.
   async function offHere ({ node, member: who } = {}) {
     leaving += 1
+    markOff()
     // The late turn-off below keeps `leaving` up until it ends, so the switch
     // refuses taps meanwhile like it does during the wait.
     let late = false

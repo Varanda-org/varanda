@@ -83,7 +83,8 @@ function fixture (opts = {}) {
     if (f.storageThrows) throw new Error('storage')
     return {
       getItem: (k) => (f.stored.has(k) ? f.stored.get(k) : null),
-      setItem: (k, v) => { f.writes.push([k, v]); f.stored.set(k, v) }
+      setItem: (k, v) => { f.writes.push([k, v]); f.stored.set(k, v) },
+      removeItem: (k) => { f.stored.delete(k) }
     }
   }
   f.now = () => f.clock
@@ -767,4 +768,116 @@ test('an unknown subscription in the last real read never offers the note', asyn
   t.is(snap.state.subscribed, false, 'the reconciled state says off from the step alone')
   t.is(snap.note, 'none')
   t.is(store.activate({ member: A }), false)
+})
+
+const ON_KEY = 'varanda-push-on'
+const lostState = (extra = {}) => baseState({ permission: 'granted', ...extra })
+
+test('pushLost: only what was on here for this member, with the permission given', async (t) => {
+  const { pushLost } = await load()
+  const ok = { ...lostState(), key: 'K', registered: null }
+  const lost = (state, extra = {}) => pushLost({ state, member: A, onFor: A, ...extra })
+  t.ok(lost(ok), 'the browser dropped it')
+  t.ok(lost({ ...ok, subscribed: true, registered: false }), 'the browser replaced it')
+  t.absent(lost({ ...ok, subscribed: true, registered: true }), 'still on')
+  t.absent(lost({ ...ok, subscribed: true, registered: null }), 'the service did not answer')
+  t.absent(lost({ ...ok, subscribed: null }), 'the browser did not answer')
+  t.absent(lost(ok, { onFor: null }), 'never on here')
+  t.absent(lost(ok, { onFor: B }), 'on for another account')
+  for (const permission of ['default', 'denied', null]) t.absent(lost({ ...ok, permission }), String(permission))
+  for (const extra of [{ support: 'unsupported' }, { key: null }, { registration: null }, { swUpToDate: false }]) {
+    t.absent(lost({ ...ok, ...extra }), Object.keys(extra)[0])
+  }
+  t.absent(pushLost({ state: null, member: A, onFor: A }))
+})
+
+test('a lost subscription is made again when the app opens, once', async (t) => {
+  const f = fixture()
+  f.stored.set(ON_KEY, A)
+  f.state = lostState()
+  const store = await f.make()
+  const node = {}
+  await store.read(A, node)
+  t.is(f.enablePush.calls.length, 1)
+  t.is(f.enablePush.calls[0].node, node)
+  t.is(f.enablePush.calls[0].member, A)
+  t.ok(f.enablePush.calls[0].subscriptionKnown)
+  t.ok(store.getSnapshot().pending)
+  t.absent(store.toggle({ node, member: A }), 'a tap waits for it')
+  f.state = onState({ permission: 'granted' })
+  f.enableResults[0].resolve({ ok: true, permission: 'granted', subscription: { s: 1 }, endpoint: 'https://x/y' })
+  await tick()
+  t.ok(store.getSnapshot().state.registered)
+  t.is(f.stored.get(ON_KEY), A)
+  f.state = lostState()
+  await store.read(A, node)
+  t.is(f.enablePush.calls.length, 1, 'lost again in the same app open: left to the person')
+})
+
+test('a renewal that fails or stays uncertain is not repeated and shows no error', async (t) => {
+  for (const reason of ['failed', 'uncertain']) {
+    const f = fixture()
+    f.stored.set(ON_KEY, A)
+    f.state = lostState()
+    const store = await f.make()
+    await store.read(A, {})
+    f.enableResults[0].resolve({ ok: false, reason, permission: 'granted', subscription: null })
+    await tick()
+    t.absent(store.getSnapshot().pending)
+    t.is(store.getSnapshot().error, '', reason)
+    t.is(store.getSnapshot().note, 'offer', 'the note still offers it')
+    await store.read(A, {})
+    t.is(f.enablePush.calls.length, 1)
+  }
+})
+
+test('no renewal without the shell, without the mark or while leaving', async (t) => {
+  const f = fixture()
+  f.state = lostState()
+  const store = await f.make()
+  await store.read(A, {})
+  t.is(f.enablePush.calls.length, 0, 'never on here')
+  f.stored.set(ON_KEY, A)
+  await store.read(A)
+  t.is(f.enablePush.calls.length, 0, 'the Ajustes read never renews')
+  const off = store.offHere({ node: {}, member: A })
+  await store.read(A, {})
+  t.is(f.enablePush.calls.length, 0, 'Sair in progress')
+  await tick()
+  f.disableResults[0].resolve({ ok: true, unsubscribed: true })
+  await off
+  f.storageThrows = true
+  await store.read(A, {})
+  t.is(f.enablePush.calls.length, 0, 'storage blocked')
+})
+
+test('the mark follows the notices: set when on, gone when the person turns them off', async (t) => {
+  const f = fixture()
+  f.state = onState({ permission: 'granted' })
+  const store = await f.make()
+  await store.read(A)
+  t.is(f.stored.get(ON_KEY), A, 'notices on before this release are marked too')
+  t.ok(store.toggle({ node: {}, member: A }))
+  t.absent(f.stored.has(ON_KEY))
+  f.state = lostState()
+  f.disableResults[0].resolve({ ok: true, unsubscribed: true })
+  await tick()
+  t.absent(f.stored.has(ON_KEY))
+  await store.read(A, {})
+  t.is(f.enablePush.calls.length, 0, 'turned off by the person')
+})
+
+test('Sair: a read begun before it never marks the browser again', async (t) => {
+  const f = fixture()
+  f.state = onState({ permission: 'granted' })
+  const store = await f.make()
+  f.holdReads = true
+  const reading = store.read(A, {})
+  const off = store.offHere({ node: {}, member: A })
+  await tick()
+  f.disableResults[0].resolve({ ok: true, unsubscribed: true })
+  await off
+  f.held[0].resolve({ ...f.state })
+  await reading
+  t.absent(f.stored.has(ON_KEY))
 })
