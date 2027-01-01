@@ -7,6 +7,7 @@
 // and hasTag is a parameter so this file does not depend on hashtags.js.
 
 import { foldText, isLastSearchPage, mergeRefs, MAX_FUTURE_MS } from './topics.js'
+import { withEditRefs } from './postEdit.js'
 import { assembleMember, parseRef, planPeeks } from './thread.js'
 
 // A tag may need several index pages before one verified post shows up (a
@@ -62,10 +63,16 @@ function pageRefs (page, state) {
   return { refs, cut: false }
 }
 
+// The refs of one index page an action has to read, within its peek budget.
+export function topicRefs (page, state) {
+  return pageRefs(page, state).refs
+}
+
 // diary.peek params for one index page (a fetched topic value), within the
-// action's peek budget (see pageRefs).
-export function planTopicPeeks (page, state) {
-  return planPeeks({ refs: pageRefs(page, state).refs, authors: page && page.authors })
+// action's peek budget (see pageRefs). `edits`: the index's edit pointers of
+// those refs; the edit blocks ride along and do not use the budget.
+export function planTopicPeeks (page, state, edits = {}) {
+  return planPeeks({ refs: withEditRefs(pageRefs(page, state).refs, edits), authors: page && page.authors })
 }
 
 // The page without the refs of authors the member blocked, so they are

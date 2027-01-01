@@ -1042,6 +1042,11 @@ function indexSeeder ({ gate = null } = {}) {
     for (const ref of refs) if (ref.startsWith(A)) counts[ref] = { replies: 1, likes: 2, reposts: 3, quotes: 4 }
     return { counts, indexing: true, complete: false }
   }
+  stub.indexEdits = async (refs) => {
+    stub.calls.push(['indexEdits', refs])
+    await wait()
+    return { edits: { [A + ':1']: 9, [A + ':3']: null }, indexing: true, complete: false, extra: 'x' }
+  }
   stub.indexMember = async (author, before) => {
     stub.calls.push(['indexMember', author, before])
     await wait()
@@ -1339,6 +1344,27 @@ test('startSeedWs /index: duplicate refs collapse before the seeder is asked', a
   t.is(got.status, 200)
   t.alike(seeder.calls[0], ['indexCounts', [A + ':1', B + ':2']], '31 refs with duplicates -> two distinct refs, first occurrence order')
   t.alike(Object.keys(JSON.parse(got.body.toString()).counts), [A + ':1'])
+})
+
+test('GET /index/edits/<refs>: edit pointers of the asked refs, checked key by key', async (t) => {
+  const seeder = indexSeeder()
+  const server = await startSeedWs({ port: 0, seeder })
+  t.teardown(() => server.close(), { force: true })
+  const url = '/index/edits/' + A + ':1,' + B + ':2,' + A + ':3,' + A + ':1'
+  const got = await mediaRequest(server.port, url)
+  t.is(got.status, 200)
+  jsonHeaders(t, got)
+  t.alike(JSON.parse(got.body.toString()), { edits: { [A + ':1']: 9, [A + ':3']: null }, indexing: true, complete: false }, 'only the known keys')
+  t.alike(seeder.calls[0], ['indexEdits', [A + ':1', B + ':2', A + ':3']], 'duplicates collapse')
+  for (const edits of [{ [B + ':9']: 12 }, { [A + ':3']: 3 }, { [A + ':1']: '9' }, [], null]) {
+    seeder.indexEdits = async () => ({ edits, indexing: false, complete: true })
+    t.is((await mediaRequest(server.port, url)).status, 404, JSON.stringify(edits))
+  }
+  const calls = seeder.calls.length
+  for (const bad of ['', A, A + ':0', A + ':1,', A + ':1?x=1', Array.from({ length: 32 }, (_, n) => A + ':' + (n + 1)).join(',')]) {
+    t.is((await mediaRequest(server.port, '/index/edits/' + bad)).status, 404, bad.slice(-12))
+  }
+  t.is(seeder.calls.length, calls, 'a malformed path never reaches the seeder')
 })
 
 test('startSeedWs /index: the slot is held until the response closes and the call settles; a stalled answer hits the deadline', async (t) => {

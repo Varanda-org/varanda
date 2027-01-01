@@ -82,6 +82,9 @@ const { needsTranscode, coverSize } = require('./og-transcode')
 //   parent ref), next, total, authors, indexing, complete }`, checked key by
 //   key (anything else is the generic 404);
 // - /index/counts/<ref>,<ref>,... (1..INDEX_MAX_REFS refs) -> indexCounts;
+// - /index/edits/<ref>,<ref>,... (the same refs) -> indexEdits: `{ edits:
+//   { ref: seq | null }, indexing, complete }`, the seq of the newest edit of
+//   each edited post, null when that edit was deleted; a pointer only;
 // - /index/members/<author>,<author>,... (1..INDEX_MAX_MEMBERS distinct authors, duplicates
 //   collapse) -> { members: [...] } in request order, each the first page of indexMember(author,
 //   null) or null; one index token and one slot for the request; the leading authors that fit
@@ -471,6 +474,8 @@ const INDEX_MAX_MEMBERS = 16
 // authors than the cap are refused in indexCall).
 const INDEX_MEMBERS_RE = /^\/index\/members\/([0-9a-f]{64}(?:,[0-9a-f]{64}){0,31})$/
 const MEMBERS_BATCH = 'indexMembersBatch'
+// The same refs as INDEX_COUNTS_RE.
+const INDEX_EDITS_RE = /^\/index\/edits\/([0-9a-f]{64}:[1-9][0-9]{0,14}(?:,[0-9a-f]{64}:[1-9][0-9]{0,14}){0,30})$/
 const INDEX_MEMBER_RE = /^\/index\/member\/([0-9a-f]{64})(?:\/([1-9][0-9]{0,14}))?$/
 const INDEX_PAGE_END_RE = /^\/index\/page-end\/([0-9a-f]{64})$/
 // 1..4 lowercase ascii tokens of 1..20 chars joined by single '-'.
@@ -909,7 +914,7 @@ function refuse (socket, code, reason) {
 // deadlineMs }), for tests; index: the same for the /index limits
 // ({ maxInFlight, rate, burst }). sockets: optional socket cap of the
 // listener (see socketCap). The seeder's indexPost(authorHex, seq,
-// cursor), indexRoda(authorHex, seq, cursor), indexCounts(refs), indexMember(authorHex, before), indexPageEnd(authorHex),
+// cursor), indexRoda(authorHex, seq, cursor), indexCounts(refs), indexEdits(refs), indexMember(authorHex, before), indexPageEnd(authorHex),
 // indexSearch(segment), indexEngagers(kind, authorHex, seq, cursor), indexEvents(authorHex, before) and
 // indexTestimonials(ownerHex) ->
 // null | plain object back /index; indexSearch's
@@ -1019,6 +1024,11 @@ function startSeedWs ({ host = DEFAULT_HOST, port, seeder, origins = null, media
     if (m) return ['indexEngagers', [m[1], m[2], Number(m[3]), m[4] === undefined ? null : m[4]]]
     m = INDEX_COUNTS_RE.exec(url)
     if (m) return ['indexCounts', [[...new Set(m[1].split(','))]]] // duplicates collapse: each ref costs one lookup
+    m = INDEX_EDITS_RE.exec(url)
+    if (m) {
+      const refs = [...new Set(m[1].split(','))]
+      return ['indexEdits', [refs], (answer) => editsBody(answer, refs)]
+    }
     m = INDEX_MEMBERS_RE.exec(url)
     if (m) {
       const authors = m[1].split(',')
@@ -1115,6 +1125,18 @@ function startSeedWs ({ host = DEFAULT_HOST, port, seeder, origins = null, media
       return ['indexFeira', [m[1].toUpperCase(), m[2], m[3], m[4], m[5] === undefined ? null : m[5], m[6] === undefined ? null : m[6]]]
     }
     return null
+  }
+
+  // Only asked refs, each with an edit block after its post or null: anything
+  // else is a 404.
+  function editsBody ({ edits, indexing, complete }, refs) {
+    if (!isPlainObject(edits)) throw new Error('index')
+    const out = {}
+    for (const [ref, seq] of Object.entries(edits)) {
+      if (!refs.includes(ref) || (seq !== null && !(Number.isSafeInteger(seq) && seq > Number(ref.slice(65))))) throw new Error('index')
+      out[ref] = seq
+    }
+    return { edits: out, indexing: indexing === true, complete: complete === true }
   }
 
   // A rating row names only the rater's block; the reader fetches and
@@ -2733,6 +2755,7 @@ module.exports = {
   INDEX_POST_RE,
   INDEX_RODA_RE,
   INDEX_COUNTS_RE,
+  INDEX_EDITS_RE,
   INDEX_MEMBER_RE,
   INDEX_MEMBERS_RE,
   INDEX_SEARCH_RE,

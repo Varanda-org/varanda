@@ -13,13 +13,14 @@ import { displayText } from '@varanda/rpc'
 import { useBlocks } from '../blocksProvider'
 import { tagTitle } from '../hashtagNav'
 import { hasTag } from '../hashtags'
-import { fetchTopic } from '../indexClient'
+import { fetchTopic, readEdits } from '../indexClient'
 import { useNode } from '../node'
+import { applyEdits } from '../postEdit'
 import {
   SEARCH_BUSY, SEARCH_CONTINUE, SEARCH_CONTINUE_BODY, SEARCH_EMPTY_BODY, SEARCH_EMPTY_TITLE, SEARCH_END, SEARCH_ERROR,
   SEARCH_INCOMPLETE_NOTE, SEARCH_INDEXING_NOTE, SEARCH_OFFLINE_MESSAGE, SEARCH_UNAVAILABLE, searchNotice
 } from '../topics'
-import { dropBlocked, hasMore, initialTopic, isIncomplete, planTopicPeeks, refreshFailed, runAction, topicPath } from '../topicPage'
+import { dropBlocked, hasMore, initialTopic, isIncomplete, planTopicPeeks, refreshFailed, runAction, topicPath, topicRefs } from '../topicPage'
 import { refOf, socialRowProps, useRowPropsCache, useSocial } from './ARua'
 import { peekAll } from './Conversa'
 import { Btn, Soft, errorText, useBottomPad, useVisibleNow } from '../ui'
@@ -99,7 +100,8 @@ function AssuntoList ({ entry, ownKey, onBack, onReply, onReport, onQuote, onOpe
       return { ok: false, reason: SEARCH_ERROR }
     }
     const page = dropBlocked(res.value, blockedRef.current)
-    const plan = planTopicPeeks(page, state)
+    const edits = await readEdits(topicRefs(page, state))
+    const plan = planTopicPeeks(page, state, edits)
     const peeked = new Map()
     if (plan.length > 0) {
       try {
@@ -108,6 +110,7 @@ function AssuntoList ({ entry, ownKey, onBack, onReply, onReport, onQuote, onOpe
         return { ok: false, reason: errorText(err) }
       }
     }
+    applyEdits(peeked, edits)
     return { ok: true, page, peeked }
   }, [path, request])
 

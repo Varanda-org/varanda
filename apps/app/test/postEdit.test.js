@@ -153,3 +153,45 @@ test('edited record drops a link card whose url left the text', async (t) => {
   t.alike(record.preview, card, 'input not mutated')
   t.alike(editedRecord({ type: 'post', text: 'a', preview: null }, 'b').preview, null)
 })
+
+const A = 'a'.repeat(64)
+const B = 'b'.repeat(64)
+const AT = '2026-10-01T12:00:00.000Z'
+const post = (seq, text, over = {}) => ({ seq, record: { type: 'post', text, at: AT, replyTo: null, ...over } })
+const edit = (seq, to, text) => ({ seq, record: { type: 'post-edit', seq: to, text, at: AT } })
+const peek = (key, entries) => ({ key, entries, profile: null, username: null })
+
+test('withEditRefs adds the block of each known edit after the posts', async (t) => {
+  const { withEditRefs } = await load()
+  const refs = [A + ':1', A + ':2', B + ':1']
+  t.alike(withEditRefs(refs, { [A + ':1']: 9, [B + ':1']: null }), [...refs, A + ':9'])
+  t.alike(withEditRefs(refs, {}), refs)
+  t.is(refs.length, 3, 'the input is not mutated')
+})
+
+test('applyEdits: the verified edit gives the text, the mark and the link card rule', async (t) => {
+  const { applyEdits } = await load()
+  const preview = { url: 'https://example.com/a' }
+  const first = post(1, 'antes https://example.com/a', { preview })
+  const peeked = new Map([[A, peek(A, [first, post(2, 'igual'), edit(9, 1, 'depois')])], [B, peek(B, [post(1, 'outro diário')])]])
+  applyEdits(peeked, { [A + ':1']: 9 })
+  const [one, two] = peeked.get(A).entries
+  t.is(one.record.text, 'depois')
+  t.is(one.edited, true)
+  t.is(one.record.at, AT, 'the date stays')
+  t.absent('preview' in one.record, 'the card goes with its URL')
+  t.absent('edited' in two, 'a post with no edit keeps its entry')
+  t.is(peeked.get(B).entries[0].record.text, 'outro diário')
+  t.is(first.record.text, 'antes https://example.com/a', 'the peeked entry is not mutated')
+})
+
+test('applyEdits: an edit that cannot be read or does not match hides the old text', async (t) => {
+  const { applyEdits } = await load()
+  const shown = (entries, edits) => applyEdits(new Map([[A, peek(A, entries)]]), edits).get(A).entries.filter((e) => e.record.type === 'post')
+  t.alike(shown([post(1, 'velho')], { [A + ':1']: null }), [], 'the newest edit was deleted')
+  t.alike(shown([post(1, 'velho')], { [A + ':1']: 9 }), [], 'the edit block did not come')
+  t.alike(shown([post(1, 'velho'), edit(9, 2, 'de outra')], { [A + ':1']: 9 }), [], 'the block edits another post')
+  t.alike(shown([post(1, 'velho'), edit(9, 1, '')], { [A + ':1']: 9 }), [], 'an empty text needs a photo')
+  const poll = post(1, 'enquete', { poll: ['a', 'b'] })
+  t.alike(shown([poll, edit(9, 1, 'mudada')], { [A + ':1']: 9 }), [poll], 'a poll reads as written')
+})

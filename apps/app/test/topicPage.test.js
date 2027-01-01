@@ -174,6 +174,19 @@ test('planTopicPeeks takes only what is left of the action budget', async (t) =>
   t.is(count(planTopicPeeks(p, initialTopic())), 10)
 })
 
+test('an edited post: its edit block rides along off the budget and the page shows the current text', async (t) => {
+  const { planTopicPeeks, topicRefs, assembleTopic, initialTopic } = await load()
+  const { applyEdits } = await import('../src/postEdit.js')
+  const p = page([ref(A, 1), ref(A, 2)])
+  const edits = { [ref(A, 1)]: 9 }
+  t.alike(topicRefs(p, { ...initialTopic(), peeks: 29 }), [ref(A, 1)])
+  t.alike(planTopicPeeks(p, { ...initialTopic(), peeks: 29 }, edits), [{ author: A, seqs: [1, 9] }])
+  const edit = { seq: 9, record: { type: 'post-edit', seq: 1, text: '#ceu XYZ', at: new Date(NOW).toISOString() } }
+  const peeked = applyEdits(peekMap(peekOf(A, [post(1, '#ceu'), post(2, '#ceu'), edit])), edits)
+  const got = assembleTopic({ refs: p.items, peeked, token: 'ceu', hasTag, now: NOW })
+  t.alike(got.items.map((i) => [i.seq, i.text, i.edited]).sort(), [[1, '#ceu XYZ', true], [2, '#ceu', undefined]])
+})
+
 test('planTopicPeeks groups the page refs by author with the index hints', async (t) => {
   const { planTopicPeeks } = await load()
   const plan = planTopicPeeks({ items: [ref(A, 3), ref(A, 1), ref(B, 2), 'junk'], authors: { [A]: { profileSeq: 1, usernameSeq: 2 } } })

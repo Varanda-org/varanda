@@ -10278,6 +10278,33 @@ class Seeder {
     }
   }
 
+  // GET /index/edits/<ref,...>: where the newest edit of each asked post is,
+  // so a reader that holds only the post's block (diary.peek) can read and
+  // verify the edit too. null for a post whose newest edit is tombstoned: one
+  // pointer cannot tell which older edit is still live, as in postPublic. A
+  // ref with no recorded edit is omitted, and past the per-diary cap
+  // (`editsOverflow`) the answer says complete false.
+  indexEdits (refs) {
+    try {
+      if (!Array.isArray(refs)) return null
+      const edits = {}
+      let partial = false
+      for (const ref of refs) {
+        const at = ref.indexOf(':')
+        const author = ref.slice(0, at)
+        if (!this._indexVisible(author)) continue
+        const entry = this._served.get(author)
+        const editSeq = newestEdit(entry.edits, Number(ref.slice(at + 1)))
+        if (editSeq !== null) edits[ref] = this._effectiveDeleted(entry).has(editSeq) ? null : editSeq
+        else if (entry.editsOverflow) partial = true
+      }
+      const flags = this._indexFlags()
+      return { edits, indexing: flags.indexing, complete: flags.complete && !partial }
+    } catch {
+      return null
+    }
+  }
+
   // GET /index/member/<author>[/<before>]: the timeline page of a served
   // author (posts and reposts currently on, seqs descending), its hints and
   // the length the seeder holds (contiguous); null when not visible.

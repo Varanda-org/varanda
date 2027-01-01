@@ -52,7 +52,7 @@ function fakeClock (start = Date.parse('2026-10-26T12:00:00Z')) {
 
 // Fresh module state per test (no cache, pacer or cooldown leaks between
 // cases); the fetch* functions run on the fake clock.
-const DEPS_AT = { fetchPost: 2, fetchRoda: 2, fetchCounts: 1, fetchMember: 2, refetchMember: 1, fetchSearch: 1, fetchTopic: 2, fetchEngagers: 3, fetchFollowCounts: 1, fetchFollows: 3, fetchFans: 2, fetchEvents: 2, fetchPoll: 3, fetchPollVoters: 4, fetchGroup: 2, fetchGroups: 1, fetchCommunity: 1, fetchCommunityGroups: 2, fetchGroupImages: 1, fetchGroupAbouts: 1, fetchDiscoverGroups: 1, fetchDiscoverCommunities: 1, fetchDiscoverSearch: 1, fetchStandaloneGroupsOf: 2, fetchTopicTrend: 0, fetchTestimonials: 1, fetchFeira: 1, fetchFeiraAuthor: 2, fetchFeiraRatings: 2 }
+const DEPS_AT = { fetchPost: 2, fetchRoda: 2, fetchCounts: 1, fetchEdits: 1, readEdits: 1, fetchMember: 2, refetchMember: 1, fetchSearch: 1, fetchTopic: 2, fetchEngagers: 3, fetchFollowCounts: 1, fetchFollows: 3, fetchFans: 2, fetchEvents: 2, fetchPoll: 3, fetchPollVoters: 4, fetchGroup: 2, fetchGroups: 1, fetchCommunity: 1, fetchCommunityGroups: 2, fetchGroupImages: 1, fetchGroupAbouts: 1, fetchDiscoverGroups: 1, fetchDiscoverCommunities: 1, fetchDiscoverSearch: 1, fetchStandaloneGroupsOf: 2, fetchTopicTrend: 0, fetchTestimonials: 1, fetchFeira: 1, fetchFeiraAuthor: 2, fetchFeiraRatings: 2 }
 async function load () {
   const m = await import('../src/indexClient.js')
   m.resetIndexClient()
@@ -289,6 +289,32 @@ test('fetchCounts: exact shape, requested refs only', async (t) => {
     { counts: {}, indexing: false, complete: true, more: 1 }
   ]
   for (const body of bad) t.is((await fetchCounts([REF, B + ':1'], { fetch: json(body) })).reason, 'malformed', JSON.stringify(body).slice(0, 80))
+})
+
+test('fetchEdits: exact shape, requested refs only, each edit after its post', async (t) => {
+  const { fetchEdits, readEdits } = await load()
+  const urls = []
+  const good = { edits: { [REF]: 99, [B + ':1']: null }, indexing: false, complete: true }
+  const fetch = async (url) => { urls.push(url); return response(JSON.stringify(good)) }
+  t.alike(await fetchEdits([REF, B + ':1', REF], { fetch }), { ok: true, value: good })
+  t.alike(urls, ['/index/edits/' + REF + ',' + B + ':1'], 'deduped')
+  t.alike(await readEdits([REF, B + ':1'], { fetch }), good.edits)
+  const bad = [
+    { ...good, edits: { [B + ':7']: 99 } },
+    { ...good, edits: { [B + ':1']: 1 } },
+    { ...good, edits: { [B + ':1']: '9' } },
+    { ...good, edits: [] },
+    { ...good, more: 1 },
+    { edits: {}, indexing: false }
+  ]
+  for (const body of bad) {
+    t.is((await fetchEdits([REF, B + ':1'], { fetch: json(body) })).reason, 'malformed', JSON.stringify(body).slice(0, 80))
+    t.alike(await readEdits([REF, B + ':1'], { fetch: json(body) }), {}, 'no pointer from a bad answer')
+  }
+  t.is((await fetchEdits([], { fetch })).reason, 'invalid-input')
+  const before = urls.length
+  t.alike(await readEdits([], { fetch }), {})
+  t.is(urls.length, before, 'nothing is asked for an empty page')
 })
 
 test('fetchMember: exact shape, descending seqs under before and length', async (t) => {

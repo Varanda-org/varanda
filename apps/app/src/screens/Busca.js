@@ -9,8 +9,9 @@
 // come only from verified peek fields, never from the index or from a key.
 // The short note is HelpNote HELP.busca.
 //
-// Cost: one /index/topic plus one /index/counts per <= 31 refs per page
-// (useSocial), well within Caddy's 20 /index requests per 10 s per client;
+// Cost: one /index/topic, one /index/edits (where the newest edit of each
+// post is, so the row shows the current text) and one /index/counts per <= 31
+// refs per page (useSocial), well within Caddy's 20 /index requests per 10 s per client;
 // the peeks run one at a time (peekAll) as the node allows two in flight.
 // A query starts when BuscaGlobal hands one over: on submit, or after the
 // typing pause of its debouncePlan (src/buscaGlobal.js), never per keystroke.
@@ -32,7 +33,8 @@ import { displayText } from '@varanda/rpc'
 import { useNode } from '../node'
 import { shouldReloadOnShow } from '../paging'
 import { HELP, SHORT } from '../help'
-import { fetchTopic } from '../indexClient'
+import { fetchTopic, readEdits } from '../indexClient'
+import { applyEdits, withEditRefs } from '../postEdit'
 import { planPeeks } from '../thread'
 import { whoOf } from '../who'
 import {
@@ -126,7 +128,9 @@ function BuscaList ({ query, header, ownKey, avatarOf, active, scrollToTop, refr
       throw new Error(SEARCH_ERROR)
     }
     const peeked = new Map()
-    await peekAll(request, planPeeks({ refs: res.value.items, authors: res.value.authors }), peeked, alive, true)
+    const edits = await readEdits(res.value.items)
+    await peekAll(request, planPeeks({ refs: withEditRefs(res.value.items, edits), authors: res.value.authors }), peeked, alive, true)
+    applyEdits(peeked, edits)
     const { items: shown, unavailable: missing } = assembleSearch({
       refs: res.value.items,
       peeked,

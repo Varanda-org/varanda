@@ -755,6 +755,7 @@
 	# GET|HEAD /index/post/..., /index/counts/..., /index/member/...,
 	# /index/search/... (a busca de contas por nome ou @nome),
 	# /index/topic/... (a pesquisa por assunto da Espiadinha),
+	# /index/edits/... (onde está a edição mais nova de cada publicação),
 	# /index/likes/... e /index/reposts/... (quem curtiu e quem republicou),
 	# /index/follows/... (contagens e listas públicas de seguidores),
 	# /index/page-end/... (o seq do encerramento ou da mudança de chave

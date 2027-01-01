@@ -99,6 +99,17 @@ test('assembleSearch: a post keeps its stored link card, null without one', asyn
   t.is(items[1].preview, null)
 })
 
+test('assembleSearch shows an edited post with its current text and the mark', async (t) => {
+  const { assembleSearch } = await load()
+  const { applyEdits } = await import('../src/postEdit.js')
+  const edit = (seq, to, text) => ({ seq, record: { type: 'post-edit', seq: to, text, at: AT } })
+  const peeked = new Map([[A, peekOf(A, [post(1, 'ceu'), post(2, 'ceu'), post(3, 'ceu'), edit(8, 1, 'ceu XYZ'), edit(9, 2, 'mar')])]])
+  applyEdits(peeked, { [A + ':1']: 8, [A + ':2']: 9 })
+  const { items, unavailable } = assembleSearch({ refs: [A + ':1', A + ':2', A + ':3'], peeked, tokens: ['ceu'], now: NOW })
+  t.alike(items.map((i) => [i.seq, i.text, i.edited]), [[1, 'ceu XYZ', true], [3, 'ceu', undefined]])
+  t.is(unavailable, 1, 'a post whose current text lost the word is not a result')
+})
+
 test('assembleSearch passes entry thumbnails through to search rows', async (t) => {
   const { assembleSearch } = await load()
   const thumbs = Object.freeze([null, { untrusted: true }])

@@ -30,6 +30,7 @@ test('every index route and cursor returns a deterministic validated fixture bod
     [c.rodaUrl(refOf(reply)), (b) => c.validRoda(b, refOf(reply))],
     [c.rodaUrl(refOf(reply), cursor), (b) => c.validRoda(b, refOf(reply))],
     [c.countsUrl(f.feed.slice(0, 31).map(refOf)), (b) => c.validCounts(b, f.feed.slice(0, 31).map(refOf))],
+    [c.editsUrl(f.feed.slice(0, 31).map(refOf)), (b) => c.validEdits(b, f.feed.slice(0, 31).map(refOf))],
     [c.memberUrl(f.own), c.validMemberIndex],
     [c.memberUrl(f.own, 5), (b) => c.validMemberIndex(b, 5)],
     [c.memberUrl(f.pages[0].author), c.validMemberIndex],

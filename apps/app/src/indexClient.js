@@ -42,7 +42,8 @@ if (typeof __DEV__ !== 'undefined' && __DEV__ && process.env.EXPO_PUBLIC_VARANDA
 //
 // Routes: /index/post/<author>/<seq>[/<cursor>],
 // /index/roda/<author>/<seq>[/<cursor>], /index/counts/<ref>,...,
-// /index/member/<author>[/<before>], /index/topic/<tokens>[/<cursor>],
+// /index/edits/<ref>,..., /index/member/<author>[/<before>],
+// /index/topic/<tokens>[/<cursor>],
 // /index/likes/<author>/<seq>[/<cursor>] and
 // /index/reposts/<author>/<seq>[/<cursor>]. Each likes or reposts item is the
 // ref of a like or repost record, which the node still verifies (diary.peek).
@@ -174,6 +175,7 @@ const POST_KEYS = ['authors', 'complete', 'indexing', 'likes', 'next', 'parent',
 const RODA_KEYS = ['authors', 'complete', 'indexing', 'items', 'next', 'ref', 'root', 'top', 'total']
 const RODA_ITEM_KEYS = ['ref', 'to']
 const COUNTS_KEYS = ['complete', 'counts', 'indexing']
+const EDITS_KEYS = ['complete', 'edits', 'indexing']
 const COUNT_KEYS = ['likes', 'quotes', 'replies', 'reposts']
 const MEMBER_KEYS = ['complete', 'indexing', 'length', 'posts', 'postsTotal', 'profileSeq', 'usernameSeq']
 const HINT_KEYS = ['profileSeq', 'usernameSeq']
@@ -344,6 +346,12 @@ export function rodaUrl (ref, cursor = null) {
 export function countsUrl (refs) {
   const list = countsInput(refs)
   return list === null ? null : resolveUrl('/index/counts/' + list.join(','))
+}
+
+// Same refs as countsUrl.
+export function editsUrl (refs) {
+  const list = countsInput(refs)
+  return list === null ? null : resolveUrl('/index/edits/' + list.join(','))
 }
 
 function countsInput (refs) {
@@ -1049,6 +1057,21 @@ export function validCounts (body, asked) {
   }
   if (Object.keys(counts).length > COUNTS_MAX) return null
   return { counts, indexing: body.indexing, complete: body.complete }
+}
+
+// `asked` as in validCounts. Each value is the block of the post's newest
+// edit, after the post itself, or null when that edit was deleted.
+export function validEdits (body, asked) {
+  if (!hasExactKeys(body, EDITS_KEYS) || !isPlain(body.edits)) return null
+  if (typeof body.indexing !== 'boolean' || typeof body.complete !== 'boolean') return null
+  const edits = {}
+  for (const ref of Object.keys(body.edits)) {
+    const seq = body.edits[ref]
+    if (!isRef(ref) || !asked.includes(ref)) return null
+    if (seq !== null && (!isSeq(seq) || seq <= Number(ref.split(':')[1]))) return null
+    edits[ref] = seq
+  }
+  return { edits, indexing: body.indexing, complete: body.complete }
 }
 
 // Posts: <= 100 seqs, strictly descending, each below `length` and below
@@ -1964,6 +1987,20 @@ export function fetchCounts (refs, deps = {}) {
   const asked = countsInput(refs)
   const url = asked === null ? null : resolveUrl('/index/counts/' + asked.join(','))
   return run(url, (body) => validCounts(body, asked), deps)
+}
+
+// An older seeder answers 404 ('not-found').
+export function fetchEdits (refs, deps = {}) {
+  const asked = countsInput(refs)
+  return run(editsUrl(refs), (body) => validEdits(body, asked), deps)
+}
+
+// The edit pointers for a page of refs, or none when the index cannot say
+// (an older seeder, a failed read): the posts then show as first written.
+export async function readEdits (refs, deps = {}) {
+  if (refs.length === 0) return {}
+  const res = await fetchEdits(refs, deps)
+  return res.ok ? res.value.edits : {}
 }
 
 // --- member cache ---

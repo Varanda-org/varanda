@@ -627,6 +627,12 @@ export function vitrineIndex (url, request = currentRequest) {
     return { ...flags, counts: Object.fromEntries(refs.filter((ref) => posts.some((p) => refOf(p) === ref)).map((ref) => [ref, counts(ref, request)])) }
   }
 
+  if (route === 'edits' && part === undefined) {
+    const refs = key.split(',')
+    if (refs.length > 31 || !refs.every((ref) => isRef(ref))) notFound()
+    return { ...flags, edits: {} }
+  }
+
   if (route === 'member' && cursor === undefined) {
     requireProfile(key)
     if (part !== undefined && !/^[1-9][0-9]*$/.test(part)) notFound()
