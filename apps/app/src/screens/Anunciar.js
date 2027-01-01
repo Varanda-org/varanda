@@ -23,6 +23,7 @@ import { useSafeAreaInsets } from 'react-native-safe-area-context'
 import { sha256 } from '@noble/hashes/sha2.js'
 import rpc from '@varanda/rpc'
 import { useNode } from '../node'
+import { photoBlockText } from '../accountGate'
 import { actAs, pagesMedia, pagesOrigin, pagesStart } from '../pages'
 import { pagesOn } from '../pageGate'
 import { memberKeyOf, useActing } from './Conversa'
@@ -302,7 +303,7 @@ export default function Anunciar ({ initialPlace = null, onBack, registerBackGua
 
   const uploadOne = (p, to) => {
     if (to.kind === 'page') return uploadForPage(to.page, p)
-    if (media === null) throw new Error('mídia disponível só na versão web')
+    if (media === null) throw new Error(photoBlockText(nodeRef.current))
     const { encoded } = p
     return media.upload({ bytes: encoded.bytes, mime: encoded.mime, width: encoded.width, height: encoded.height })
   }
@@ -402,7 +403,7 @@ export default function Anunciar ({ initialPlace = null, onBack, registerBackGua
                 <>
                   <Label>Fotos</Label>
                   <ListingPhotoGrid photos={photos} max={MAX_PHOTOS} locked={locked} canAdd={canAttach && !encoding} onAdd={attach} onRemove={removePhoto} onMove={movePhoto} />
-                  {!canAttach && online && media === null && asPage === null ? <Soft>Fotos só podem ser publicadas na versão web.</Soft> : null}
+                  {!canAttach && online && media === null && asPage === null ? <Soft>{photoBlockText(node)}</Soft> : null}
                   {undo !== null && !locked
                     ? (
                       <View style={styles.undo} accessibilityLiveRegion='polite'>

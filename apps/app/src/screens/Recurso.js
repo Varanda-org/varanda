@@ -9,6 +9,7 @@
 
 import { useEffect, useRef, useState } from 'react'
 import { accountStatus } from '../account'
+import { accountBlock, accountBlockText } from '../accountGate'
 import { NOT_LINKED_MESSAGE, TEXT_MAX, appealSend, appealStart, validateAppealText, wellFormed } from '../appeal'
 import { countChars } from '../format'
 import { useNode } from '../node'
@@ -25,6 +26,7 @@ const EXPLAIN_DOC = Object.freeze({ title: 'Como funciona o recurso', paragraphs
 export default function Recurso ({ open, active }) {
   const node = useNode()
   const hosted = node.hosted === true && node.passkey !== null
+  const block = accountBlock(node)
   const member = hosted && node.passkey.status ? node.passkey.status.publicKey : null
   const [status, setStatus] = useState(null)
   const [statusError, setStatusError] = useState('')
@@ -70,8 +72,8 @@ export default function Recurso ({ open, active }) {
   }
 
   let body
-  if (!hosted) {
-    body = <Soft>{NOT_HOSTED_MESSAGE}</Soft>
+  if (block !== null) {
+    body = <Soft>{accountBlockText(block, { goal: 'recorrer', notHosted: NOT_HOSTED_MESSAGE })}</Soft>
   } else if (statusError) {
     body = <ErrorText>{statusError}</ErrorText>
   } else if (status === null) {
