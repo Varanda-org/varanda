@@ -408,7 +408,9 @@ function slotLoaded ({ cut = null, drop = [] } = {}) {
   }
   if (cut !== null) g.mark(X, ws[0], cut)
   g.add(X, ninth)
-  const input = g.input({ drop })
+  // The real clock, as in a session: probePosts stamps its probe with it, and
+  // the helper's fixed `now` would reject that stamp as a future one.
+  const input = { ...g.input({ drop }), now: Date.now() }
   const view = groupLib.buildGroup(input)
   const logs = input.writers.map((l) => ({ key: l.key, diary: l.diary, length: l.entries.length, signed: l.entries.length }))
   return { group: G1, logs, view, input }
