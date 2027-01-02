@@ -410,6 +410,8 @@ test('postPublic follows the latest edit in its own diary and hides a deleted ed
   await settled(seeder, A)
   const original = await seeder.postPublic(A.key, 1)
   t.absent(Object.hasOwn(original, 'edited'), 'an unedited post has no edited key')
+  const edits = (...refs) => seeder.indexEdits(refs).edits
+  t.alike(edits(A.key + ':1'), {}, 'no pointer for an unedited post')
 
   const B = await member(t, bootstrap, assoc, {
     records: () => [post('outro diário', 1), share(1, 2), postEditRecord({ seq: 1, text: 'só no outro diário', at: at(3) })]
@@ -418,6 +420,7 @@ test('postPublic follows the latest edit in its own diary and hides a deleted ed
   await settled(seeder, B)
   t.alike(await seeder.postPublic(A.key, 1), original, 'another diary cannot edit this post')
   t.is((await seeder.postPublic(B.key, 1)).record.text, 'só no outro diário', 'an edit present at the first scan is applied')
+  t.alike(edits(A.key + ':1', B.key + ':1', 'f'.repeat(64) + ':1'), { [B.key + ':1']: 3 }, 'the index points at the edit of its own diary only')
 
   await append(A, [postEditRecord({ seq: 1, text: 'primeira correção', at: at(3) })])
   await settled(seeder, A)
@@ -430,11 +433,19 @@ test('postPublic follows the latest edit in its own diary and hides a deleted ed
   const second = await seeder.postPublic(A.key, 1)
   t.is(second.record.text, 'segunda correção', 'one append replaces the old edit and tombstones it')
   t.is(second.edited, true)
+  t.alike(edits(A.key + ':1'), { [A.key + ':1']: 4 }, 'the pointer follows the newest edit')
 
   await append(A, [del(4, 6)])
   await settled(seeder, A)
   t.is(seeder._served.get(A.key).edits.get(1), 4, 'the highest pointer survives its tombstone')
   t.is(await seeder.postPublic(A.key, 1), null, 'a tombstoned highest edit hides the post')
+  t.alike(edits(A.key + ':1'), { [A.key + ':1']: null }, 'edited, but the current text is not known')
+  const entry = seeder._served.get(A.key)
+  t.is(seeder.indexEdits([A.key + ':2']).complete, true)
+  entry.editsOverflow = true
+  t.is(seeder.indexEdits([A.key + ':2']).complete, false, 'past the cap an edit may be missing')
+  entry.editsOverflow = false
+  t.is(seeder.indexEdits('x'), null)
 
   await append(A, [postEditRecord({ seq: 1, text: 'terceira correção', at: at(7) })])
   await settled(seeder, A)

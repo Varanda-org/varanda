@@ -93,7 +93,7 @@ test('Assunto: the effect depends on stable values, so it does not refetch on ev
 
 test('Assunto: blocked authors are dropped before peeking, a failed refresh keeps the list', (t) => {
   const code = src('screens', 'Assunto.js')
-  t.ok(/const page = dropBlocked\(res\.value, blockedRef\.current\)\s+const plan = planTopicPeeks\(page, state\)/.test(code), 'blocked refs are dropped before planning and folding')
+  t.ok(/const page = dropBlocked\(res\.value, blockedRef\.current\)\s+const edits = await readEdits\(topicRefs\(page, state\)\)\s+const plan = planTopicPeeks\(page, state, edits\)/.test(code), 'blocked refs are dropped before planning and folding')
   t.ok(/if \(plan\.length > 0\) \{\s+try \{\s+await peekAll\(/.test(code), 'no peek when every ref was already judged')
   t.ok(/if \(refreshFailed\(fresh, out\)\) \{\s+commit\(\{ loading: false, refreshing: false, error: out\.error, retryFresh: true \}\)\s+return\s+\}\s+ingest\(/.test(code), 'a refresh that folded nothing keeps the list and the social cache')
   t.ok(code.includes('const header = notice === null && notes.length > 0'), 'the indexing and incomplete notes show on an empty list too')

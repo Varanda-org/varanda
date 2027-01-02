@@ -104,6 +104,7 @@ function postItem (author, seq, record, peek) {
   return {
     ...(entry.thumbs !== undefined ? { thumbs: entry.thumbs } : {}),
     ...(entry.alt !== undefined ? { alt: entry.alt } : {}),
+    ...(entry.edited === true ? { edited: true } : {}),
     kind: 'post',
     author,
     seq,
